@@ -1,0 +1,1005 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Tantalum Project Contributors
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ */
+
+#include "ta_linker.hpp"
+#include "ta_packer.hpp"
+
+#include "ta/format_v0.h"
+#include "ta_runtime/crypto.h"
+#include "ta_runtime/elf_verify.h"
+#include "ta_runtime/format.h"
+#include "ta_runtime/obj.h"
+#include "ta_runtime/trust.h"
+
+#include <algorithm>
+#include <cstdlib>
+#include <cstring>
+#include <ctime>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <map>
+#include <set>
+#include <sstream>
+#include <string>
+#include <string_view>
+#include <unistd.h>
+#include <vector>
+
+namespace ta_tools {
+
+namespace {
+
+namespace fs = std::filesystem;
+
+std::string hex_str(const uint8_t *data, size_t len) {
+    std::vector<char> tmp(len * 2 + 1, '\0');
+    ta_hex_encode(data, len, tmp.data());
+    return std::string(tmp.data(), len * 2);
+}
+
+bool read_bytes(const std::string &path, std::vector<uint8_t> &out) {
+    std::ifstream ifs(path, std::ios::binary | std::ios::ate);
+    if (!ifs) return false;
+    auto sz = ifs.tellg();
+    if (sz < 0) return false;
+    out.resize(static_cast<size_t>(sz));
+    ifs.seekg(0, std::ios::beg);
+    return sz == 0 || static_cast<bool>(ifs.read(reinterpret_cast<char *>(out.data()), sz));
+}
+
+bool write_bytes(const std::string &path, const uint8_t *data, size_t len) {
+    std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+    if (!ofs) return false;
+    if (len > 0) ofs.write(reinterpret_cast<const char *>(data), static_cast<std::streamsize>(len));
+    return static_cast<bool>(ofs);
+}
+
+std::string pool_str(const ta_strpool_view_t &pool, uint32_t idx) {
+    ta_str_slice_t s{};
+    if (!ta_strpool_get(&pool, idx, &s)) return {};
+    return std::string(s.ptr, s.len);
+}
+
+std::vector<std::string> split_char(const std::string &s, char delim) {
+    std::vector<std::string> parts;
+    std::stringstream ss(s);
+    std::string item;
+    while (std::getline(ss, item, delim)) parts.push_back(item);
+    return parts;
+}
+
+fs::path make_scratch_dir(const char *tag) {
+    static unsigned counter = 0;
+    fs::path p = fs::temp_directory_path() /
+                 ("ta_" + std::string(tag) + "_" + std::to_string(getpid()) + "_" + std::to_string(++counter));
+    fs::create_directories(p);
+    return p;
+}
+
+int run_cmd(const std::string &cmd) {
+    return std::system(cmd.c_str());
+}
+
+struct OwnedExportFrag {
+    std::string block_name;
+    std::string abi_profile;
+    std::string export_fn_name;
+    std::string elf_sym;
+};
+
+struct OwnedImportReq {
+    std::string alias;
+    std::string block;
+    uint8_t     expected_api_hash[TA_HASH_SIZE]{};
+    uint32_t    fn_idx = 0;
+    std::string fn_name;
+    std::string local_sym;
+};
+
+struct OwnedLinkIdReq {
+    std::string domain_key;
+    std::string entity_key;
+    std::string target_sym;
+    uint64_t    target_offset = 0;
+    uint8_t     is_domain_count = 0;
+};
+
+struct LoadedObj {
+    std::string                 path;
+    std::vector<uint8_t>        raw;
+    uint8_t                     kind = 0;
+    std::string                 target_triplet;
+    std::string                 compiler_id;
+    std::string                 id;
+    std::vector<OwnedExportFrag> exports;
+    std::vector<OwnedImportReq>  imports;
+    std::vector<OwnedLinkIdReq>  link_ids;
+    std::vector<std::string>     dep_libs;
+};
+
+bool load_and_verify_obj(const std::string &path,
+                         const ta_elf_verify_opts_t *vopts,
+                         LoadedObj &out) {
+    out.path = path;
+    if (!read_bytes(path, out.raw)) {
+        std::cerr << "error: cannot read object file: " << path << "\n";
+        return false;
+    }
+    ta_obj_verify_result_t vres{};
+    ta_status_t st = ta_verify_obj_bytes(out.raw.data(), out.raw.size(), vopts, &vres);
+    if (st != TA_OK) {
+        std::cerr << "error: object verification failed (" << path << "): " << ta_status_str(st) << "\n";
+        return false;
+    }
+
+    out.kind = vres.meta.header.kind;
+    out.target_triplet = vres.meta.header.target_triplet;
+    out.compiler_id = vres.meta.header.compiler_id;
+    out.id = pool_str(vres.meta.strings, vres.meta.header.module_or_lib_str);
+
+    for (uint32_t i = 0; i < vres.meta.header.export_frag_count; ++i) {
+        const auto &e = vres.meta.export_frags[i];
+        out.exports.push_back({
+            pool_str(vres.meta.strings, e.block_name_str),
+            e.abi_profile,
+            pool_str(vres.meta.strings, e.export_fn_name_str),
+            pool_str(vres.meta.strings, e.elf_sym_str)
+        });
+    }
+    for (uint32_t i = 0; i < vres.meta.header.import_req_count; ++i) {
+        const auto &r = vres.meta.import_reqs[i];
+        OwnedImportReq oir;
+        oir.alias = pool_str(vres.meta.strings, r.alias_str);
+        oir.block = pool_str(vres.meta.strings, r.block_str);
+        std::memcpy(oir.expected_api_hash, r.expected_api_hash, TA_HASH_SIZE);
+        oir.fn_idx = r.fn_idx;
+        oir.fn_name = pool_str(vres.meta.strings, r.fn_name_str);
+        oir.local_sym = pool_str(vres.meta.strings, r.local_sym_str);
+        out.imports.push_back(std::move(oir));
+    }
+    for (uint32_t i = 0; i < vres.meta.header.link_id_req_count; ++i) {
+        const auto &l = vres.meta.link_id_reqs[i];
+        out.link_ids.push_back({
+            pool_str(vres.meta.strings, l.domain_key_str),
+            l.is_domain_count ? std::string() : pool_str(vres.meta.strings, l.entity_key_str),
+            pool_str(vres.meta.strings, l.target_sym_str),
+            l.target_offset,
+            l.is_domain_count
+        });
+    }
+    for (uint32_t i = 0; i < vres.meta.header.dep_lib_count; ++i) {
+        out.dep_libs.push_back(pool_str(vres.meta.strings, vres.meta.dep_lib_strs[i]));
+    }
+
+    ta_obj_verify_result_free(&vres);
+    return true;
+}
+
+} // namespace
+
+/* ============================================================================
+ * ta obj-pack: raw .o -> .taobj
+ * ============================================================================ */
+
+int cmd_obj_pack(int argc, char **argv) {
+    std::string in_path, out_path, mod_name;
+    std::string target_triplet = TA_TRIPLET_LINUX_X86_64_V1;
+    std::string compiler_id = "ta-proto-0.1";
+    std::vector<OwnedExportFrag> exports;
+    std::vector<OwnedImportReq> imports;
+    std::vector<OwnedLinkIdReq> link_ids;
+    std::vector<std::string> deps;
+
+    for (int i = 2; i < argc; ++i) {
+        std::string_view arg = argv[i];
+        if (arg == "--in" && i + 1 < argc) in_path = argv[++i];
+        else if (arg == "--out" && i + 1 < argc) out_path = argv[++i];
+        else if (arg == "--module" && i + 1 < argc) mod_name = argv[++i];
+        else if (arg == "--target" && i + 1 < argc) target_triplet = argv[++i];
+        else if (arg == "--compiler" && i + 1 < argc) compiler_id = argv[++i];
+        else if (arg == "--dep" && i + 1 < argc) deps.emplace_back(argv[++i]);
+        else if (arg == "--export" && i + 1 < argc) {
+            auto p = split_char(argv[++i], ':');
+            if (p.size() != 4) {
+                std::cerr << "error: --export format is block:abi:export_fn:elf_sym\n";
+                return 1;
+            }
+            exports.push_back({p[0], p[1], p[2], p[3]});
+        }
+        else if (arg == "--import" && i + 1 < argc) {
+            auto p = split_char(argv[++i], ':');
+            if (p.size() != 6) {
+                std::cerr << "error: --import format is alias:block:api_hash_hex:fn_idx:fn_name:local_sym\n";
+                return 1;
+            }
+            OwnedImportReq r;
+            r.alias = p[0];
+            r.block = p[1];
+            if (!ta_hex_decode(p[2].c_str(), r.expected_api_hash, TA_HASH_SIZE)) {
+                std::cerr << "error: invalid 64-hex api_hash in --import\n";
+                return 1;
+            }
+            r.fn_idx = static_cast<uint32_t>(std::stoul(p[3]));
+            r.fn_name = p[4];
+            r.local_sym = p[5];
+            imports.push_back(std::move(r));
+        }
+        else if (arg == "--link-id" && i + 1 < argc) {
+            auto p = split_char(argv[++i], ':');
+            if (p.size() < 3 || p.size() > 4) {
+                std::cerr << "error: --link-id format is domain:entity:target_sym[:offset]\n";
+                return 1;
+            }
+            OwnedLinkIdReq l;
+            l.domain_key = p[0];
+            l.entity_key = p[1];
+            l.target_sym = p[2];
+            l.target_offset = (p.size() == 4) ? std::stoull(p[3]) : 0;
+            l.is_domain_count = 0;
+            link_ids.push_back(std::move(l));
+        }
+        else if (arg == "--link-count" && i + 1 < argc) {
+            auto p = split_char(argv[++i], ':');
+            if (p.size() < 2 || p.size() > 3) {
+                std::cerr << "error: --link-count format is domain:target_sym[:offset]\n";
+                return 1;
+            }
+            OwnedLinkIdReq l;
+            l.domain_key = p[0];
+            l.target_sym = p[1];
+            l.target_offset = (p.size() == 3) ? std::stoull(p[2]) : 0;
+            l.is_domain_count = 1;
+            link_ids.push_back(std::move(l));
+        }
+        else {
+            std::cerr << "error: unexpected argument in obj-pack: " << arg << "\n";
+            return 1;
+        }
+    }
+
+    if (in_path.empty() || out_path.empty() || mod_name.empty()) {
+        std::cerr << "error: obj-pack requires --in, --out, and --module\n";
+        return 1;
+    }
+
+    std::vector<uint8_t> in_o;
+    if (!read_bytes(in_path, in_o)) {
+        std::cerr << "error: cannot read input .o: " << in_path << "\n";
+        return 1;
+    }
+
+    std::vector<ta_obj_export_frag_spec_t> ef_specs;
+    for (const auto &e : exports) {
+        ef_specs.push_back({e.block_name.c_str(), e.abi_profile.c_str(),
+                            e.export_fn_name.c_str(), e.elf_sym.c_str()});
+    }
+    std::vector<ta_obj_import_req_spec_t> ir_specs;
+    for (const auto &r : imports) {
+        ta_obj_import_req_spec_t s{};
+        s.alias = r.alias.c_str();
+        s.block = r.block.c_str();
+        std::memcpy(s.expected_api_hash, r.expected_api_hash, TA_HASH_SIZE);
+        s.fn_idx = r.fn_idx;
+        s.fn_name = r.fn_name.c_str();
+        s.local_sym = r.local_sym.c_str();
+        ir_specs.push_back(s);
+    }
+    std::vector<ta_obj_link_id_req_spec_t> lr_specs;
+    for (const auto &l : link_ids) {
+        lr_specs.push_back({l.domain_key.c_str(),
+                            l.is_domain_count ? nullptr : l.entity_key.c_str(),
+                            l.target_sym.c_str(), l.target_offset, l.is_domain_count});
+    }
+    std::vector<const char *> dep_ptrs;
+    for (const auto &d : deps) dep_ptrs.push_back(d.c_str());
+
+    ta_obj_meta_build_input_t min{};
+    min.kind = TA_OBJ_KIND_TAOBJ;
+    min.target_triplet = target_triplet.c_str();
+    min.compiler_id = compiler_id.c_str();
+    min.module_or_lib_id = mod_name.c_str();
+    min.export_frags = ef_specs.empty() ? nullptr : ef_specs.data();
+    min.export_frag_count = static_cast<uint32_t>(ef_specs.size());
+    min.import_reqs = ir_specs.empty() ? nullptr : ir_specs.data();
+    min.import_req_count = static_cast<uint32_t>(ir_specs.size());
+    min.link_id_reqs = lr_specs.empty() ? nullptr : lr_specs.data();
+    min.link_id_req_count = static_cast<uint32_t>(lr_specs.size());
+    min.dep_libs = dep_ptrs.empty() ? nullptr : dep_ptrs.data();
+    min.dep_lib_count = static_cast<uint32_t>(dep_ptrs.size());
+
+    ta_buf_t meta_buf{};
+    ta_status_t st = ta_build_obj_meta(&min, &meta_buf);
+    if (st != TA_OK) {
+        std::cerr << "error: failed to build .ta.obj: " << ta_status_str(st) << "\n";
+        return 1;
+    }
+
+    std::vector<uint8_t> packed;
+    std::string err;
+    ElfAddedSection sec{TA_SEC_OBJ, 1, 0, {meta_buf.data, meta_buf.data + meta_buf.len}};
+    ta_buf_free(&meta_buf);
+    if (!elf_upsert_sections(in_o, {sec}, packed, err)) {
+        std::cerr << "error: obj-pack failed: " << err << "\n";
+        return 1;
+    }
+
+    ta_obj_verify_result_t vres{};
+    st = ta_verify_obj_bytes(packed.data(), packed.size(), nullptr, &vres);
+    if (st != TA_OK) {
+        std::cerr << "error: packed .taobj failed self-verification: " << ta_status_str(st) << "\n";
+        return 1;
+    }
+    std::string phash = hex_str(vres.payload_hash, TA_HASH_SIZE);
+    ta_obj_verify_result_free(&vres);
+
+    if (!write_bytes(out_path, packed.data(), packed.size())) {
+        std::cerr << "error: cannot write .taobj: " << out_path << "\n";
+        return 1;
+    }
+    std::cout << "OK obj-pack module=" << mod_name << " payload_hash=" << phash << "\n";
+    return 0;
+}
+
+/* ============================================================================
+ * ta lib-pack: .taobj... -> sealed smart static library .talib
+ * ============================================================================ */
+
+int cmd_lib_pack(int argc, char **argv) {
+    std::vector<std::string> inputs;
+    std::string out_path, lib_id, sec_path;
+    uint8_t role = TA_SIG_ROLE_PUBLISHER;
+
+    for (int i = 2; i < argc; ++i) {
+        std::string_view arg = argv[i];
+        if (arg == "--in" && i + 1 < argc) inputs.emplace_back(argv[++i]);
+        else if (arg == "--out" && i + 1 < argc) out_path = argv[++i];
+        else if (arg == "--id" && i + 1 < argc) lib_id = argv[++i];
+        else if (arg == "--sec" && i + 1 < argc) sec_path = argv[++i];
+        else if (arg == "--role" && i + 1 < argc) {
+            std::string_view r = argv[++i];
+            if (r == "publisher") role = TA_SIG_ROLE_PUBLISHER;
+            else if (r == "builder") role = TA_SIG_ROLE_BUILDER_ATTESTATION;
+            else { std::cerr << "error: invalid --role\n"; return 1; }
+        }
+        else {
+            std::cerr << "error: unexpected argument in lib-pack: " << arg << "\n";
+            return 1;
+        }
+    }
+    if (inputs.empty() || out_path.empty() || lib_id.empty()) {
+        std::cerr << "error: lib-pack requires --in, --out, and --id\n";
+        return 1;
+    }
+
+    std::vector<LoadedObj> objs(inputs.size());
+    for (size_t i = 0; i < inputs.size(); ++i) {
+        if (!load_and_verify_obj(inputs[i], nullptr, objs[i])) return 1;
+        if (objs[i].target_triplet != objs[0].target_triplet) {
+            std::cerr << "error: target_triplet mismatch across lib-pack inputs\n";
+            return 1;
+        }
+    }
+
+    fs::path scratch = make_scratch_dir("libpack");
+    std::string combined_o = (scratch / "combined.o").string();
+    std::string sealed_o   = (scratch / "sealed.o").string();
+    std::string keep_file  = (scratch / "keep.syms").string();
+
+    /* Strip .ta.* sections from scratch copies and combine via ld -r */
+    std::string ld_cmd = "ld -r -o \"" + combined_o + "\"";
+    for (size_t i = 0; i < objs.size(); ++i) {
+        std::string raw_o = (scratch / ("in_" + std::to_string(i) + ".o")).string();
+        if (!write_bytes(raw_o, objs[i].raw.data(), objs[i].raw.size())) {
+            fs::remove_all(scratch);
+            return 1;
+        }
+        std::string clean_o = (scratch / ("clean_" + std::to_string(i) + ".o")).string();
+        if (run_cmd("objcopy --remove-section=.ta.* \"" + raw_o + "\" \"" + clean_o + "\"") != 0) {
+            fs::remove_all(scratch);
+            std::cerr << "error: objcopy strip failed\n";
+            return 1;
+        }
+        ld_cmd += " \"" + clean_o + "\"";
+    }
+
+    if (objs.size() == 1) {
+        fs::copy_file(scratch / "clean_0.o", combined_o, fs::copy_options::overwrite_existing);
+    } else if (run_cmd(ld_cmd) != 0) {
+        fs::remove_all(scratch);
+        std::cerr << "error: ld -r failed during lib-pack\n";
+        return 1;
+    }
+
+    /* Seal internal symbols: keep ONLY exported symbols, import symbols, and link-id targets global */
+    std::set<std::string> keep_syms;
+    std::vector<OwnedExportFrag> all_exports;
+    std::vector<OwnedImportReq>  all_imports;
+    std::vector<OwnedLinkIdReq>  all_link_ids;
+    std::set<std::string>        all_deps;
+
+    for (const auto &o : objs) {
+        for (const auto &e : o.exports) {
+            all_exports.push_back(e);
+            keep_syms.insert(e.elf_sym);
+        }
+        for (const auto &r : o.imports) {
+            all_imports.push_back(r);
+            keep_syms.insert(r.local_sym);
+        }
+        for (const auto &l : o.link_ids) {
+            all_link_ids.push_back(l);
+            keep_syms.insert(l.target_sym);
+        }
+        for (const auto &d : o.dep_libs) all_deps.insert(d);
+    }
+
+    {
+        std::ofstream kfs(keep_file);
+        for (const auto &s : keep_syms) kfs << s << "\n";
+    }
+
+    if (run_cmd("objcopy --keep-global-symbols=\"" + keep_file + "\" \"" + combined_o + "\" \"" + sealed_o + "\"") != 0) {
+        fs::remove_all(scratch);
+        std::cerr << "error: objcopy symbol sealing failed\n";
+        return 1;
+    }
+
+    std::vector<uint8_t> sealed_bytes;
+    if (!read_bytes(sealed_o, sealed_bytes)) {
+        fs::remove_all(scratch);
+        return 1;
+    }
+    fs::remove_all(scratch);
+
+    /* Build combined TA_OBJ_KIND_TALIB metadata */
+    std::vector<ta_obj_export_frag_spec_t> ef_specs;
+    for (const auto &e : all_exports) {
+        ef_specs.push_back({e.block_name.c_str(), e.abi_profile.c_str(),
+                            e.export_fn_name.c_str(), e.elf_sym.c_str()});
+    }
+    std::vector<ta_obj_import_req_spec_t> ir_specs;
+    for (const auto &r : all_imports) {
+        ta_obj_import_req_spec_t s{};
+        s.alias = r.alias.c_str();
+        s.block = r.block.c_str();
+        std::memcpy(s.expected_api_hash, r.expected_api_hash, TA_HASH_SIZE);
+        s.fn_idx = r.fn_idx;
+        s.fn_name = r.fn_name.c_str();
+        s.local_sym = r.local_sym.c_str();
+        ir_specs.push_back(s);
+    }
+    std::vector<ta_obj_link_id_req_spec_t> lr_specs;
+    for (const auto &l : all_link_ids) {
+        lr_specs.push_back({l.domain_key.c_str(),
+                            l.is_domain_count ? nullptr : l.entity_key.c_str(),
+                            l.target_sym.c_str(), l.target_offset, l.is_domain_count});
+    }
+    std::vector<const char *> dep_ptrs;
+    for (const auto &d : all_deps) dep_ptrs.push_back(d.c_str());
+
+    ta_obj_meta_build_input_t min{};
+    min.kind = TA_OBJ_KIND_TALIB;
+    min.target_triplet = objs[0].target_triplet.c_str();
+    min.compiler_id = objs[0].compiler_id.c_str();
+    min.module_or_lib_id = lib_id.c_str();
+    min.export_frags = ef_specs.empty() ? nullptr : ef_specs.data();
+    min.export_frag_count = static_cast<uint32_t>(ef_specs.size());
+    min.import_reqs = ir_specs.empty() ? nullptr : ir_specs.data();
+    min.import_req_count = static_cast<uint32_t>(ir_specs.size());
+    min.link_id_reqs = lr_specs.empty() ? nullptr : lr_specs.data();
+    min.link_id_req_count = static_cast<uint32_t>(lr_specs.size());
+    min.dep_libs = dep_ptrs.empty() ? nullptr : dep_ptrs.data();
+    min.dep_lib_count = static_cast<uint32_t>(dep_ptrs.size());
+
+    ta_buf_t meta_buf{};
+    ta_status_t st = ta_build_obj_meta(&min, &meta_buf);
+    if (st != TA_OK) {
+        std::cerr << "error: failed to build .talib meta: " << ta_status_str(st) << "\n";
+        return 1;
+    }
+
+    std::vector<uint8_t> talib_bytes;
+    std::string err;
+    ElfAddedSection sec{TA_SEC_OBJ, 1, 0, {meta_buf.data, meta_buf.data + meta_buf.len}};
+    ta_buf_free(&meta_buf);
+    if (!elf_upsert_sections(sealed_bytes, {sec}, talib_bytes, err)) {
+        std::cerr << "error: lib-pack upsert failed: " << err << "\n";
+        return 1;
+    }
+
+    ta_obj_verify_result_t vres{};
+    st = ta_verify_obj_bytes(talib_bytes.data(), talib_bytes.size(), nullptr, &vres);
+    if (st != TA_OK) {
+        std::cerr << "error: .talib self-verification failed: " << ta_status_str(st) << "\n";
+        return 1;
+    }
+    uint8_t phash[TA_HASH_SIZE]{};
+    std::memcpy(phash, vres.payload_hash, TA_HASH_SIZE);
+    ta_obj_verify_result_free(&vres);
+
+    if (!sec_path.empty()) {
+        std::vector<uint8_t> sec_bytes;
+        uint8_t pk[TA_PUBKEY_SIZE]{}, sk[TA_SECKEY_SIZE]{};
+        if (!read_bytes(sec_path, sec_bytes) ||
+            ta_decode_seckey_file(sec_bytes.data(), sec_bytes.size(), pk, sk) != TA_OK) {
+            std::cerr << "error: invalid .tasec file\n";
+            return 1;
+        }
+        ta_sig_entry_t se{};
+        se.alg = TA_SIG_ALG_ED25519;
+        se.role = role;
+        ta_ed25519_key_id(pk, se.key_id);
+        se.timestamp_unix = static_cast<uint64_t>(std::time(nullptr));
+        st = ta_ed25519_sign_artifact(phash, pk, sk, role, se.signature);
+        if (st != TA_OK) { std::cerr << "error: signing .talib failed\n"; return 1; }
+        ta_buf_t sig_buf{};
+        st = ta_build_sig_section(phash, &se, 1, &sig_buf);
+        if (st != TA_OK) { std::cerr << "error: build .ta.sig failed\n"; return 1; }
+        std::vector<uint8_t> signed_bytes;
+        ElfAddedSection ssec{TA_SEC_SIG, 1, 0, {sig_buf.data, sig_buf.data + sig_buf.len}};
+        ta_buf_free(&sig_buf);
+        if (!elf_upsert_sections(talib_bytes, {ssec}, signed_bytes, err)) {
+            std::cerr << "error: failed to embed .ta.sig: " << err << "\n";
+            return 1;
+        }
+        talib_bytes = std::move(signed_bytes);
+    }
+
+    if (!write_bytes(out_path, talib_bytes.data(), talib_bytes.size())) {
+        std::cerr << "error: cannot write .talib: " << out_path << "\n";
+        return 1;
+    }
+
+    std::cout << "OK lib-pack id=" << lib_id << " payload_hash=" << hex_str(phash, TA_HASH_SIZE)
+              << (sec_path.empty() ? " unsigned\n" : " signed\n");
+    return 0;
+}
+
+/* ============================================================================
+ * ta link: .taobj + .talib -> verified, signed TAELF .tadyn
+ *   - verifies .talib trust signatures before linking
+ *   - isolates internal symbols & redirects service imports transitively
+ *   - deduplicates and patches dense 0..N-1 link-time ID domains + counts
+ * ============================================================================ */
+
+int cmd_link(int argc, char **argv) {
+    std::vector<std::string> inputs;
+    std::string out_path, lib_id, sec_path, init_sym, fini_sym;
+    std::string version_tag = "0.1.0";
+    std::string export_name = "v1";
+    std::string abi_profile = TA_ABI_PROFILE_STD;
+    std::string target_cc = TA_CC_SYSV_AMD64;
+    bool embed_export = true;
+    uint8_t role = TA_SIG_ROLE_PUBLISHER;
+    std::vector<std::string> root_paths;
+    std::vector<std::string> trust_paths;
+
+    struct ProviderDef {
+        uint8_t api_hash[TA_HASH_SIZE]{};
+        std::map<uint32_t, std::string> fn_syms; /* fn_idx -> target ELF symbol */
+    };
+    std::map<std::string, ProviderDef> providers;
+    /* (scope_id, alias) -> provider_name */
+    std::map<std::pair<std::string, std::string>, std::string> explicit_binds;
+
+    for (int i = 2; i < argc; ++i) {
+        std::string_view arg = argv[i];
+        if (arg == "--in" && i + 1 < argc) inputs.emplace_back(argv[++i]);
+        else if (arg == "--out" && i + 1 < argc) out_path = argv[++i];
+        else if (arg == "--id" && i + 1 < argc) lib_id = argv[++i];
+        else if (arg == "--version" && i + 1 < argc) version_tag = argv[++i];
+        else if (arg == "--export-name" && i + 1 < argc) export_name = argv[++i];
+        else if (arg == "--abi" && i + 1 < argc) abi_profile = argv[++i];
+        else if (arg == "--cc" && i + 1 < argc) target_cc = argv[++i];
+        else if (arg == "--init" && i + 1 < argc) init_sym = argv[++i];
+        else if (arg == "--fini" && i + 1 < argc) fini_sym = argv[++i];
+        else if (arg == "--sec" && i + 1 < argc) sec_path = argv[++i];
+        else if (arg == "--root" && i + 1 < argc) root_paths.emplace_back(argv[++i]);
+        else if (arg == "--trust" && i + 1 < argc) trust_paths.emplace_back(argv[++i]);
+        else if (arg == "--no-embed-export") embed_export = false;
+        else if (arg == "--provider" && i + 1 < argc) {
+            /* Format: prov_name:api_hash_hex:fn_idx:target_elf_sym */
+            auto p = split_char(argv[++i], ':');
+            if (p.size() != 4) {
+                std::cerr << "error: --provider format is prov_name:api_hash_hex:fn_idx:target_elf_sym\n";
+                return 1;
+            }
+            auto &pr = providers[p[0]];
+            if (!ta_hex_decode(p[1].c_str(), pr.api_hash, TA_HASH_SIZE)) {
+                std::cerr << "error: invalid api_hash in --provider\n";
+                return 1;
+            }
+            pr.fn_syms[static_cast<uint32_t>(std::stoul(p[2]))] = p[3];
+        }
+        else if (arg == "--bind" && i + 1 < argc) {
+            /* Format: scope_id:alias=prov_name */
+            std::string spec = argv[++i];
+            auto eq = spec.find('=');
+            auto col = spec.find(':');
+            if (eq == std::string::npos || col == std::string::npos || col > eq) {
+                std::cerr << "error: --bind format is scope_id:alias=prov_name\n";
+                return 1;
+            }
+            explicit_binds[{spec.substr(0, col), spec.substr(col + 1, eq - col - 1)}] =
+                spec.substr(eq + 1);
+        }
+        else {
+            std::cerr << "error: unexpected argument in link: " << arg << "\n";
+            return 1;
+        }
+    }
+
+    if (inputs.empty() || out_path.empty() || lib_id.empty()) {
+        std::cerr << "error: link requires --in, --out, and --id\n";
+        return 1;
+    }
+
+    /* Build offline trust store if --root given (enforced on all .talib inputs!) */
+    ta_trust_store_t *store = nullptr;
+    if (!root_paths.empty()) {
+        store = ta_trust_store_create();
+        for (const auto &rp : root_paths) {
+            std::vector<uint8_t> kb;
+            uint8_t rpk[TA_PUBKEY_SIZE]{};
+            if (!read_bytes(rp, kb) || ta_decode_pubkey_file(kb.data(), kb.size(), rpk) != TA_OK) {
+                std::cerr << "error: invalid --root .takey: " << rp << "\n";
+                ta_trust_store_destroy(store);
+                return 1;
+            }
+            ta_trust_store_add_root(store, rpk);
+        }
+        for (const auto &tp : trust_paths) {
+            std::vector<uint8_t> tb;
+            if (!read_bytes(tp, tb) || ta_trust_store_add_doc(store, tb.data(), tb.size(), 0) != TA_OK) {
+                std::cerr << "error: invalid --trust doc: " << tp << "\n";
+                ta_trust_store_destroy(store);
+                return 1;
+            }
+        }
+    }
+
+    std::vector<LoadedObj> objs(inputs.size());
+    for (size_t i = 0; i < inputs.size(); ++i) {
+        /* First inspect kind; enforce trust store on all .talib inputs */
+        if (!load_and_verify_obj(inputs[i], nullptr, objs[i])) {
+            ta_trust_store_destroy(store);
+            return 1;
+        }
+        if (store && objs[i].kind == TA_OBJ_KIND_TALIB) {
+            ta_elf_verify_opts_t vopts{};
+            vopts.required_role = TA_SIG_ROLE_PUBLISHER;
+            vopts.trust_store = store;
+            ta_obj_verify_result_t tv{};
+            ta_status_t st = ta_verify_obj_bytes(objs[i].raw.data(), objs[i].raw.size(), &vopts, &tv);
+            ta_obj_verify_result_free(&tv);
+            if (st != TA_OK) {
+                std::cerr << "error: untrusted .talib input (" << inputs[i] << "): " << ta_status_str(st) << "\n";
+                ta_trust_store_destroy(store);
+                return 1;
+            }
+        }
+        if (objs[i].target_triplet != objs[0].target_triplet) {
+            std::cerr << "error: target_triplet mismatch across link inputs\n";
+            ta_trust_store_destroy(store);
+            return 1;
+        }
+    }
+    ta_trust_store_destroy(store);
+
+    /* Compute transitive service bindings (parent --bind propagates to dep_libs unless overridden) */
+    std::map<std::string, std::vector<std::string>> dep_graph;
+    for (const auto &o : objs) {
+        dep_graph[o.id] = o.dep_libs;
+    }
+
+    std::map<std::pair<std::string, std::string>, std::string> effective_binds = explicit_binds;
+    bool changed = true;
+    while (changed) {
+        changed = false;
+        for (const auto &o : objs) {
+            for (const auto &dep_id : o.dep_libs) {
+                for (const auto &[k, prov_name] : effective_binds) {
+                    if (k.first != o.id) continue;
+                    std::pair<std::string, std::string> child_key{dep_id, k.second};
+                    if (effective_binds.find(child_key) == effective_binds.end()) {
+                        effective_binds[child_key] = prov_name;
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+
+    /* Prepare rewritten scratch objects: rebind service imports & unique link-id targets */
+    fs::path scratch = make_scratch_dir("link");
+    std::string ld_cmd = "ld -shared -nostdlib -Bsymbolic -z norelro --hash-style=sysv --build-id=none";
+    std::string linked_so = (scratch / "linked.so").string();
+    ld_cmd += " -o \"" + linked_so + "\"";
+
+    struct PendingPatch {
+        std::string domain_key;
+        std::string entity_key;
+        std::string unique_sym;
+        uint64_t    offset = 0;
+        uint8_t     is_count = 0;
+    };
+    std::vector<PendingPatch> patches;
+    std::map<std::string, std::set<std::string>> domain_entities;
+    std::map<std::string, std::string> export_fn_to_sym; /* export_fn_name -> elf_sym */
+
+    for (size_t i = 0; i < objs.size(); ++i) {
+        const auto &o = objs[i];
+        std::string raw_o = (scratch / ("raw_" + std::to_string(i) + ".o")).string();
+        std::string rew_o = (scratch / ("rew_" + std::to_string(i) + ".o")).string();
+        if (!write_bytes(raw_o, o.raw.data(), o.raw.size())) {
+            fs::remove_all(scratch);
+            return 1;
+        }
+
+        std::string oc_cmd = "objcopy --remove-section=.ta.*";
+
+        /* Validate & rebind every service import of this object */
+        for (const auto &imp : o.imports) {
+            auto bit = effective_binds.find({o.id, imp.alias});
+            if (bit == effective_binds.end()) {
+                fs::remove_all(scratch);
+                std::cerr << "error: unresolved static import '" << imp.alias
+                          << "' for '" << o.id << "'\n";
+                return 1;
+            }
+            auto pit = providers.find(bit->second);
+            if (pit == providers.end()) {
+                fs::remove_all(scratch);
+                std::cerr << "error: unknown provider '" << bit->second << "'\n";
+                return 1;
+            }
+            if (std::memcmp(pit->second.api_hash, imp.expected_api_hash, TA_HASH_SIZE) != 0) {
+                fs::remove_all(scratch);
+                std::cerr << "error: API hash mismatch binding '" << o.id << ":" << imp.alias
+                          << "' to provider '" << bit->second << "'\n";
+                return 1;
+            }
+            auto fit = pit->second.fn_syms.find(imp.fn_idx);
+            if (fit == pit->second.fn_syms.end()) {
+                fs::remove_all(scratch);
+                std::cerr << "error: provider '" << bit->second << "' missing fn_idx " << imp.fn_idx << "\n";
+                return 1;
+            }
+            oc_cmd += " --redefine-sym \"" + imp.local_sym + "=" + fit->second + "\"";
+        }
+
+        /* Uniquify link-time ID target symbols so static names never collide across objects */
+        std::map<std::string, std::string> renamed_lids;
+        for (const auto &l : o.link_ids) {
+            std::string usym;
+            auto rit = renamed_lids.find(l.target_sym);
+            if (rit == renamed_lids.end()) {
+                usym = "__ta_lid_" + std::to_string(i) + "_" + l.target_sym;
+                renamed_lids[l.target_sym] = usym;
+                oc_cmd += " --redefine-sym \"" + l.target_sym + "=" + usym + "\"";
+            } else {
+                usym = rit->second;
+            }
+            if (!l.is_domain_count) {
+                domain_entities[l.domain_key].insert(l.entity_key);
+            }
+            patches.push_back({l.domain_key, l.entity_key, usym, l.target_offset, l.is_domain_count});
+        }
+
+        for (const auto &e : o.exports) {
+            if (e.block_name == export_name) {
+                if (export_fn_to_sym.count(e.export_fn_name)) {
+                    fs::remove_all(scratch);
+                    std::cerr << "error: duplicate exported function in block '" << export_name
+                              << "': " << e.export_fn_name << "\n";
+                    return 1;
+                }
+                export_fn_to_sym[e.export_fn_name] = e.elf_sym;
+            }
+        }
+
+        oc_cmd += " \"" + raw_o + "\" \"" + rew_o + "\"";
+        if (run_cmd(oc_cmd) != 0) {
+            fs::remove_all(scratch);
+            std::cerr << "error: objcopy rewrite failed for " << o.path << "\n";
+            return 1;
+        }
+        ld_cmd += " \"" + rew_o + "\"";
+    }
+
+    /* Link rewritten objects into a clean PIC ELF64 ET_DYN */
+    if (run_cmd(ld_cmd) != 0) {
+        fs::remove_all(scratch);
+        std::cerr << "error: ld -shared failed\n";
+        return 1;
+    }
+
+    std::vector<uint8_t> elf_bytes;
+    if (!read_bytes(linked_so, elf_bytes)) {
+        fs::remove_all(scratch);
+        return 1;
+    }
+    fs::remove_all(scratch);
+
+    /* Assign dense 0..N-1 per link-time ID domain and patch u64 cells in ELF */
+    std::map<std::pair<std::string, std::string>, uint64_t> assigned_ids;
+    std::map<std::string, uint64_t> domain_counts;
+    for (const auto &[dom, ents] : domain_entities) {
+        uint64_t next_id = 0;
+        for (const auto &ent : ents) {
+            assigned_ids[{dom, ent}] = next_id++;
+        }
+        domain_counts[dom] = next_id;
+    }
+
+    std::string patch_err;
+    for (const auto &p : patches) {
+        uint64_t val = 0;
+        if (p.is_count) {
+            auto cit = domain_counts.find(p.domain_key);
+            val = (cit != domain_counts.end()) ? cit->second : 0;
+        } else {
+            val = assigned_ids.at({p.domain_key, p.entity_key});
+        }
+        if (!elf_patch_symbol_u64(elf_bytes, p.unique_sym, p.offset, val, patch_err)) {
+            std::cerr << "error: " << patch_err << "\n";
+            return 1;
+        }
+    }
+
+    /* Build unified TAEX, .ta.manifest, .ta.bindings */
+    std::vector<ta_fn_spec_t> fn_specs;
+    std::vector<ta_fn_binding_t> fn_binds;
+    uint32_t fidx = 0;
+    for (const auto &[exp_fn, elf_sym] : export_fn_to_sym) {
+        uint64_t rva = 0;
+        if (!elf_find_symbol_rva(elf_bytes, elf_sym, rva)) {
+            std::cerr << "error: exported ELF symbol not found in linked output: " << elf_sym << "\n";
+            return 1;
+        }
+        ta_fn_spec_t fs{};
+        fs.name = exp_fn.c_str();
+        fs.calling_conv = nullptr;
+        fs.ret_type_id = TA_TYPE_UNIT;
+        fn_specs.push_back(fs);
+
+        ta_fn_binding_t fb{};
+        fb.export_idx = 0;
+        fb.fn_idx = fidx++;
+        fb.code_rva = rva;
+        fn_binds.push_back(fb);
+    }
+
+    ta_export_build_input_t ein{};
+    ein.target_triplet = objs[0].target_triplet.c_str();
+    ein.abi_profile = abi_profile.c_str();
+    ein.target_cc = target_cc.c_str();
+    ein.fns = fn_specs.empty() ? nullptr : fn_specs.data();
+    ein.fn_count = static_cast<uint32_t>(fn_specs.size());
+
+    ta_buf_t taex_buf{}, man_buf{}, bind_buf{};
+    uint8_t api_hash[TA_HASH_SIZE]{};
+    ta_status_t st = ta_build_export_block(&ein, &taex_buf, api_hash);
+    if (st != TA_OK) {
+        std::cerr << "error: build TAEX failed: " << ta_status_str(st) << "\n";
+        return 1;
+    }
+
+    uint16_t mflags = 0;
+    uint64_t init_rva = 0, fini_rva = 0;
+    if (!init_sym.empty()) {
+        if (!elf_find_symbol_rva(elf_bytes, init_sym, init_rva)) {
+            ta_buf_free(&taex_buf);
+            std::cerr << "error: init symbol not found: " << init_sym << "\n";
+            return 1;
+        }
+        mflags |= TA_MANIFEST_FLAG_HAS_INIT;
+    }
+    if (!fini_sym.empty()) {
+        if (!elf_find_symbol_rva(elf_bytes, fini_sym, fini_rva)) {
+            ta_buf_free(&taex_buf);
+            std::cerr << "error: fini symbol not found: " << fini_sym << "\n";
+            return 1;
+        }
+        mflags |= TA_MANIFEST_FLAG_HAS_FINI;
+    }
+
+    std::string exp_sec = std::string(TA_SEC_EXPORT_PFX) + export_name;
+    ta_manifest_export_spec_t mexp{};
+    mexp.name = export_name.c_str();
+    mexp.section_name = embed_export ? exp_sec.c_str() : nullptr;
+    mexp.abi_profile = abi_profile.c_str();
+    mexp.is_embedded = embed_export ? 1 : 0;
+    std::memcpy(mexp.exec_api_hash, api_hash, TA_HASH_SIZE);
+
+    ta_manifest_build_input_t min{};
+    min.flags = mflags;
+    min.target_triplet = objs[0].target_triplet.c_str();
+    min.library_id = lib_id.c_str();
+    min.version_tag = version_tag.c_str();
+    min.init_rva = init_rva;
+    min.fini_rva = fini_rva;
+    min.exports = &mexp;
+    min.export_count = 1;
+
+    st = ta_build_manifest(&min, &man_buf);
+    if (st == TA_OK) {
+        st = ta_build_bindings(fn_binds.empty() ? nullptr : fn_binds.data(),
+                               static_cast<uint32_t>(fn_binds.size()), nullptr, 0, &bind_buf);
+    }
+    if (st != TA_OK) {
+        ta_buf_free(&taex_buf); ta_buf_free(&man_buf); ta_buf_free(&bind_buf);
+        std::cerr << "error: build manifest/bindings failed: " << ta_status_str(st) << "\n";
+        return 1;
+    }
+
+    std::vector<ElfAddedSection> added;
+    added.push_back({TA_SEC_MANIFEST, 1, 0, {man_buf.data, man_buf.data + man_buf.len}});
+    added.push_back({TA_SEC_BINDINGS, 1, 0, {bind_buf.data, bind_buf.data + bind_buf.len}});
+    if (embed_export) {
+        added.push_back({exp_sec, 1, 0, {taex_buf.data, taex_buf.data + taex_buf.len}});
+    }
+    ta_buf_free(&taex_buf); ta_buf_free(&man_buf); ta_buf_free(&bind_buf);
+
+    std::vector<uint8_t> final_tadyn;
+    std::string uerr;
+    if (!elf_upsert_sections(elf_bytes, added, final_tadyn, uerr)) {
+        std::cerr << "error: link section embed failed: " << uerr << "\n";
+        return 1;
+    }
+
+    ta_elf_verify_result_t vres{};
+    st = ta_verify_tadyn_bytes(final_tadyn.data(), final_tadyn.size(), nullptr, &vres);
+    if (st != TA_OK) {
+        std::cerr << "error: linked .tadyn failed self-verification: " << ta_status_str(st) << "\n";
+        return 1;
+    }
+    uint8_t phash[TA_HASH_SIZE]{};
+    std::memcpy(phash, vres.payload_hash, TA_HASH_SIZE);
+    ta_elf_verify_result_free(&vres);
+
+    if (!sec_path.empty()) {
+        std::vector<uint8_t> sec_bytes;
+        uint8_t pk[TA_PUBKEY_SIZE]{}, sk[TA_SECKEY_SIZE]{};
+        if (!read_bytes(sec_path, sec_bytes) ||
+            ta_decode_seckey_file(sec_bytes.data(), sec_bytes.size(), pk, sk) != TA_OK) {
+            std::cerr << "error: invalid .tasec file\n";
+            return 1;
+        }
+        ta_sig_entry_t se{};
+        se.alg = TA_SIG_ALG_ED25519;
+        se.role = role;
+        ta_ed25519_key_id(pk, se.key_id);
+        se.timestamp_unix = static_cast<uint64_t>(std::time(nullptr));
+        st = ta_ed25519_sign_artifact(phash, pk, sk, role, se.signature);
+        if (st != TA_OK) { std::cerr << "error: signing linked .tadyn failed\n"; return 1; }
+        ta_buf_t sig_buf{};
+        st = ta_build_sig_section(phash, &se, 1, &sig_buf);
+        if (st != TA_OK) { std::cerr << "error: build .ta.sig failed\n"; return 1; }
+        std::vector<uint8_t> signed_bytes;
+        ElfAddedSection ssec{TA_SEC_SIG, 1, 0, {sig_buf.data, sig_buf.data + sig_buf.len}};
+        ta_buf_free(&sig_buf);
+        if (!elf_upsert_sections(final_tadyn, {ssec}, signed_bytes, uerr)) {
+            std::cerr << "error: failed to embed .ta.sig: " << uerr << "\n";
+            return 1;
+        }
+        final_tadyn = std::move(signed_bytes);
+    }
+
+    if (!write_bytes(out_path, final_tadyn.data(), final_tadyn.size())) {
+        std::cerr << "error: cannot write linked .tadyn: " << out_path << "\n";
+        return 1;
+    }
+
+    std::cout << "OK link id=" << lib_id
+              << " exports=" << export_fn_to_sym.size()
+              << " link_id_domains=" << domain_counts.size()
+              << " payload_hash=" << hex_str(phash, TA_HASH_SIZE)
+              << (sec_path.empty() ? " unsigned\n" : " signed\n");
+    return 0;
+}
+
+} // namespace ta_tools

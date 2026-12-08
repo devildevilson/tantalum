@@ -61,6 +61,74 @@ bool elf_find_symbol_rva(const std::vector<uint8_t> &elf_bytes,
     return false;
 }
 
+bool elf_patch_symbol_u64(std::vector<uint8_t> &elf_bytes,
+                          const std::string &sym_name,
+                          uint64_t offset,
+                          uint64_t value,
+                          std::string &out_err) {
+    if (elf_bytes.size() < sizeof(Elf64_Ehdr)) {
+        out_err = "ELF too small";
+        return false;
+    }
+    Elf64_Ehdr ehdr{};
+    std::memcpy(&ehdr, elf_bytes.data(), sizeof(ehdr));
+    if (ehdr.e_shnum == 0 || ehdr.e_shentsize != sizeof(Elf64_Shdr) ||
+        !in_bounds(ehdr.e_shoff, static_cast<uint64_t>(ehdr.e_shnum) * sizeof(Elf64_Shdr),
+                   elf_bytes.size())) {
+        out_err = "invalid section table";
+        return false;
+    }
+
+    for (uint16_t i = 1; i < ehdr.e_shnum; ++i) {
+        Elf64_Shdr sh{};
+        std::memcpy(&sh, elf_bytes.data() + ehdr.e_shoff + i * sizeof(Elf64_Shdr), sizeof(sh));
+        if (sh.sh_type != SHT_SYMTAB && sh.sh_type != SHT_DYNSYM) continue;
+        if (sh.sh_link >= ehdr.e_shnum || !in_bounds(sh.sh_offset, sh.sh_size, elf_bytes.size())) continue;
+
+        Elf64_Shdr str_sh{};
+        std::memcpy(&str_sh, elf_bytes.data() + ehdr.e_shoff + sh.sh_link * sizeof(Elf64_Shdr),
+                    sizeof(str_sh));
+        if (!in_bounds(str_sh.sh_offset, str_sh.sh_size, elf_bytes.size())) continue;
+        const char *strtab = reinterpret_cast<const char *>(elf_bytes.data() + str_sh.sh_offset);
+
+        size_t count = static_cast<size_t>(sh.sh_size / sizeof(Elf64_Sym));
+        for (size_t s = 0; s < count; ++s) {
+            Elf64_Sym sym{};
+            std::memcpy(&sym, elf_bytes.data() + sh.sh_offset + s * sizeof(Elf64_Sym), sizeof(sym));
+            if (sym.st_shndx == SHN_UNDEF || sym.st_shndx >= ehdr.e_shnum ||
+                sym.st_name >= str_sh.sh_size) {
+                continue;
+            }
+            if (sym_name != (strtab + sym.st_name)) continue;
+
+            Elf64_Shdr sec_sh{};
+            std::memcpy(&sec_sh, elf_bytes.data() + ehdr.e_shoff + sym.st_shndx * sizeof(Elf64_Shdr),
+                        sizeof(sec_sh));
+            if (sec_sh.sh_type == SHT_NOBITS) {
+                out_err = "link-time ID target symbol '" + sym_name + "' cannot be in SHT_NOBITS (.bss); place in .data/.rodata";
+                return false;
+            }
+            uint64_t sec_rel = (ehdr.e_type == ET_DYN) ? (sym.st_value - sec_sh.sh_addr) : sym.st_value;
+            if (offset > UINT64_MAX - sec_rel || sec_rel + offset + 8 > sec_sh.sh_size) {
+                out_err = "link-time ID target offset out of section bounds for '" + sym_name + "'";
+                return false;
+            }
+            uint64_t file_off = sec_sh.sh_offset + sec_rel + offset;
+            if (!in_bounds(file_off, 8, elf_bytes.size())) {
+                out_err = "link-time ID file offset out of bounds";
+                return false;
+            }
+            for (int b = 0; b < 8; ++b) {
+                elf_bytes[static_cast<size_t>(file_off) + b] = static_cast<uint8_t>((value >> (b * 8)) & 0xFFu);
+            }
+            return true;
+        }
+    }
+
+    out_err = "link-time ID target symbol not found: " + sym_name;
+    return false;
+}
+
 bool elf_upsert_sections(const std::vector<uint8_t> &in_elf,
                          const std::vector<ElfAddedSection> &sections,
                          std::vector<uint8_t> &out_elf,
@@ -74,9 +142,9 @@ bool elf_upsert_sections(const std::vector<uint8_t> &in_elf,
     if (std::memcmp(ehdr.e_ident, ELFMAG, SELFMAG) != 0 ||
         ehdr.e_ident[EI_CLASS] != ELFCLASS64 ||
         ehdr.e_ident[EI_DATA] != ELFDATA2LSB ||
-        ehdr.e_type != ET_DYN ||
+        (ehdr.e_type != ET_DYN && ehdr.e_type != ET_REL) ||
         ehdr.e_machine != EM_X86_64) {
-        out_err = "input is not a little-endian x86-64 ELF64 ET_DYN";
+        out_err = "input is not a little-endian x86-64 ELF64 ET_DYN/ET_REL";
         return false;
     }
     if (ehdr.e_shnum == 0 || ehdr.e_shentsize != sizeof(Elf64_Shdr) ||
@@ -118,7 +186,6 @@ bool elf_upsert_sections(const std::vector<uint8_t> &in_elf,
         Elf64_Off data_off = out_elf.size();
         out_elf.insert(out_elf.end(), sec.data.begin(), sec.data.end());
 
-        /* Check if section with same name already exists */
         int existing_idx = -1;
         for (size_t i = 1; i < shdrs.size(); ++i) {
             if (i < ehdr.e_shnum && shdrs[i].sh_name < old_shstr_hdr.sh_size) {
@@ -151,13 +218,11 @@ bool elf_upsert_sections(const std::vector<uint8_t> &in_elf,
         }
     }
 
-    /* Append updated .shstrtab */
     align8();
     shdrs[ehdr.e_shstrndx].sh_offset = out_elf.size();
     shdrs[ehdr.e_shstrndx].sh_size = new_shstrtab.size();
     out_elf.insert(out_elf.end(), new_shstrtab.begin(), new_shstrtab.end());
 
-    /* Append new section header table */
     align8();
     ehdr.e_shoff = out_elf.size();
     ehdr.e_shnum = static_cast<Elf64_Half>(shdrs.size());
@@ -166,7 +231,6 @@ bool elf_upsert_sections(const std::vector<uint8_t> &in_elf,
     out_elf.resize(sht_pos + sht_bytes);
     std::memcpy(out_elf.data() + sht_pos, shdrs.data(), sht_bytes);
 
-    /* Update ELF header */
     std::memcpy(out_elf.data(), &ehdr, sizeof(ehdr));
     return true;
 }

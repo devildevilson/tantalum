@@ -6,11 +6,11 @@
 
 ## Статус
 
-- **Этап 0 (в работе):** черновики нормативных спецификаций v0 для базового триплета `linux-x86_64-v1` — [spec/00-artifacts-v0.md](spec/00-artifacts-v0.md) (таксономия артефактов) и [spec/01-artifact-format-v0.md](spec/01-artifact-format-v0.md) (формат `TAELF`/`.tadyn` и `"TAEX"`).
-- **Этап 1 (работающий прототип):**
-  - библиотека форматов, диспетчер ошибок (`error_registry`) и доверенный загрузчик `ta_lib_read`/`ta_lib_open` без `dlopen` (`mmap` + RELRO `mprotect`, строгий `W^X`, подмена импортов, интернирование ошибок, `init`/`fini`) в `runtime/`;
-  - CLI `ta` (`keygen`, `pack`, `sign`, `inspect`, `verify`) в `tools/`;
-  - conformance-тесты формата и сквозной тест Этапа 1 на реальном PIC `.so` (подмена аллокатора с бюджетом, запрос 100 ГиБ → `error`, два изолированных экземпляра) в `conformance/`.
+- **Этап 0 (в работе):** черновики нормативных спецификаций v0 для базового триплета `linux-x86_64-v1` — [spec/00-artifacts-v0.md](spec/00-artifacts-v0.md), [spec/01-artifact-format-v0.md](spec/01-artifact-format-v0.md), [spec/03-trust-and-package-v0.md](spec/03-trust-and-package-v0.md), [spec/04-object-and-linking-v0.md](spec/04-object-and-linking-v0.md).
+- **Этап 1 (завершён):** кодек форматов `TAEX`/`TAMN`/`TABD`/`TAIM`/`TAER`/`TASG`, диспетчер ошибок (`error_registry`), доверенный загрузчик `ta_lib_read`/`ta_lib_open` без `dlopen` (`mmap` + RELRO `mprotect`, строгий `W^X`), CLI `ta keygen`/`pack`/`sign`/`inspect`/`verify`, сквозной тест с подменой аллокатора и двумя экземплярами.
+- **Этап 2 (завершён):**
+  - офлайн-хранилище доверия `.tatrust` (многоуровневое сужающееся делегирование + отзывы `key_id`/`payload_hash`) и пакет разработки `.tapkg` (канонический `tar+zstd`, `cfg/` в формате TAVL);
+  - стык `Компилятор → Линковщик`: `.taobj` (`"TAOB"`), «умная» статика `.talib` (изоляция внутренних символов + подпись), прототип линковщика `ta link` (транзитивная статическая подмена сервисов для подзависимостей и плотные домены link-time ID `0..N-1`).
 
 ## Структура репозитория
 
@@ -23,7 +23,7 @@
 
 ## Сборка и проверка
 
-Требования (Linux x86-64): компилятор C11/C++20 (`gcc` или `clang`), `cmake` ≥ 3.20, `ninja` (или `make`), `libsodium`.
+Требования (Linux x86-64): компилятор C11/C++20 (`gcc` или `clang`), `cmake` ≥ 3.20, `ninja` (или `make`), `binutils` (`ld`, `objcopy`), `libsodium`, `libzstd`.
 
 ```bash
 cmake -B build -G Ninja
@@ -31,14 +31,17 @@ cmake --build build
 ctest --test-dir build --output-on-failure
 ```
 
-Запуск CLI после сборки:
+Основные команды CLI после сборки:
 
 ```bash
-./build/tools/ta keygen  --pub pub.takey --sec sec.tasec
-./build/tools/ta pack    --in raw.so --out lib.tadyn --id org.example.lib --embed-export --fn my_fn --sec sec.tasec
-./build/tools/ta sign    --in lib.tadyn --out lib.signed.tadyn --sec sec.tasec
-./build/tools/ta inspect <file.taexp | file.tadyn>
-./build/tools/ta verify  <file.taexp | file.tadyn> [--key pub.takey | --pubkey <64-hex-chars>]
+./build/tools/ta keygen      --pub pub.takey --sec sec.tasec
+./build/tools/ta trust-grant --issuer-sec root.tasec --grant pub.takey:prefix:org.example.:publisher --out org.tatrust
+./build/tools/ta obj-pack    --in mod.o --out mod.taobj --module mod ...
+./build/tools/ta lib-pack    --in mod.taobj --out lib.talib --id org.example.lib --sec sec.tasec
+./build/tools/ta link        --in app.taobj --in lib.talib --out app.tadyn --id org.example.app --root root.takey --trust org.tatrust ...
+./build/tools/ta pkg-pack    --family example --name app --version 0.1.0 --dir stage/ --out example--app@0.1.0.tapkg --sec sec.tasec
+./build/tools/ta inspect     <file.taexp | file.taobj | file.talib | file.tadyn | file.tatrust | file.tapkg>
+./build/tools/ta verify      <file> [--key pub.takey | --root root.takey --trust org.tatrust]
 ```
 
 ## Лицензия

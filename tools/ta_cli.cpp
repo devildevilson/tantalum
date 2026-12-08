@@ -4,12 +4,16 @@
  */
 
 #include "ta/format_v0.h"
+#include "ta_linker.hpp"
 #include "ta_packer.hpp"
 #include "ta_runtime/crypto.h"
 #include "ta_runtime/elf_verify.h"
 #include "ta_runtime/format.h"
+#include "ta_runtime/obj.h"
 #include "ta_runtime/pkg.h"
 #include "ta_runtime/trust.h"
+
+#include <elf.h>
 
 #include <algorithm>
 #include <cstdio>
@@ -74,6 +78,13 @@ bool is_elf_magic(const std::vector<uint8_t> &bytes) {
            bytes[0] == 0x7Fu && bytes[1] == 'E' && bytes[2] == 'L' && bytes[3] == 'F';
 }
 
+bool is_elf_rel(const std::vector<uint8_t> &bytes) {
+    if (!is_elf_magic(bytes) || bytes.size() < sizeof(Elf64_Ehdr)) return false;
+    Elf64_Ehdr ehdr{};
+    std::memcpy(&ehdr, bytes.data(), sizeof(ehdr));
+    return ehdr.e_type == ET_REL;
+}
+
 bool is_taex_magic(const std::vector<uint8_t> &bytes) {
     return bytes.size() >= 4 && std::memcmp(bytes.data(), TA_MAGIC_EXPORT, 4) == 0;
 }
@@ -132,8 +143,11 @@ void print_usage() {
         << "                 [--seq <n>] [--expires <unix>]\n"
         << "  ta pkg-pack    --family <fam> --name <name> --version <tag> --dir <staging> --out <out.tapkg>\n"
         << "                 [--sec <key.tasec>] [--role publisher|builder]\n"
-        << "  ta inspect     <file.taexp | file.tadyn | file.tatrust | file.tapkg>\n"
-        << "  ta verify      <file.taexp | file.tadyn | file.tatrust | file.tapkg>\n"
+        << "  ta obj-pack    --in <in.o> --out <out.taobj> --module <name> [options]\n"
+        << "  ta lib-pack    --in <a.taobj>... --out <out.talib> --id <library_id> [--sec <key.tasec>]\n"
+        << "  ta link        --in <a.taobj|b.talib>... --out <out.tadyn> --id <library_id> [options]\n"
+        << "  ta inspect     <file.taexp | file.taobj | file.talib | file.tadyn | file.tatrust | file.tapkg>\n"
+        << "  ta verify      <file.taexp | file.taobj | file.talib | file.tadyn | file.tatrust | file.tapkg>\n"
         << "                 [--key <pub.takey> | --pubkey <64-hex>]\n"
         << "                 [--root <root.takey>]... [--trust <doc.tatrust>]... [--now <unix>]\n"
         << "                 [--role publisher|builder]\n"
@@ -717,6 +731,27 @@ int cmd_inspect_tadyn(const std::vector<uint8_t> &bytes) {
     return 0;
 }
 
+int cmd_inspect_obj(const std::vector<uint8_t> &bytes) {
+    ta_obj_verify_result_t res{};
+    ta_status_t st = ta_verify_obj_bytes(bytes.data(), bytes.size(), nullptr, &res);
+    if (st != TA_OK) {
+        std::cerr << "error: invalid .taobj/.talib artifact: " << ta_status_str(st) << "\n";
+        return 1;
+    }
+    const char *kname = (res.meta.header.kind == TA_OBJ_KIND_TALIB) ? ".talib (static library)" : ".taobj (object)";
+    std::cout << "Artifact:     TAELF " << kname << "\n";
+    std::cout << "ID / Module:  " << pool_sv(res.meta.strings, res.meta.header.module_or_lib_str) << "\n";
+    std::cout << "Target:       " << res.meta.header.target_triplet << "\n";
+    std::cout << "Compiler ID:  " << res.meta.header.compiler_id << "\n";
+    std::cout << "Payload hash: " << hex_str(res.payload_hash, TA_HASH_SIZE) << "\n";
+    std::cout << "Counts:       exports=" << res.meta.header.export_frag_count
+              << " imports=" << res.meta.header.import_req_count
+              << " link_ids=" << res.meta.header.link_id_req_count
+              << " deps=" << res.meta.header.dep_lib_count << "\n";
+    ta_obj_verify_result_free(&res);
+    return 0;
+}
+
 int cmd_inspect_trust(const std::vector<uint8_t> &bytes) {
     ta_trust_doc_view_t doc{};
     ta_status_t st = ta_parse_trust_doc(bytes.data(), bytes.size(), &doc);
@@ -1035,6 +1070,9 @@ int main(int argc, char **argv) {
     if (cmd == "sign")        return cmd_sign(argc, argv);
     if (cmd == "trust-grant") return cmd_trust_grant(argc, argv);
     if (cmd == "pkg-pack")    return cmd_pkg_pack(argc, argv);
+    if (cmd == "obj-pack")    return ta_tools::cmd_obj_pack(argc, argv);
+    if (cmd == "lib-pack")    return ta_tools::cmd_lib_pack(argc, argv);
+    if (cmd == "link")        return ta_tools::cmd_link(argc, argv);
 
     if ((cmd == "inspect" || cmd == "verify") && argc >= 3) {
         std::string path = argv[2];
@@ -1046,10 +1084,11 @@ int main(int argc, char **argv) {
 
         if (cmd == "inspect") {
             if (is_taex_magic(bytes))  return cmd_inspect_taexp(bytes);
+            if (is_elf_rel(bytes))     return cmd_inspect_obj(bytes);
             if (is_elf_magic(bytes))   return cmd_inspect_tadyn(bytes);
             if (is_trust_magic(bytes)) return cmd_inspect_trust(bytes);
             if (is_zstd_magic(bytes))  return cmd_inspect_pkg(bytes);
-            std::cerr << "error: unrecognized file format (expected .taexp, .tadyn, .tatrust or .tapkg)\n";
+            std::cerr << "error: unrecognized file format (expected .taexp, .taobj, .talib, .tadyn, .tatrust or .tapkg)\n";
             return 1;
         }
 
@@ -1165,6 +1204,28 @@ int main(int argc, char **argv) {
                 return 1;
             }
             std::cout << "OK tatrust verified\n";
+            return 0;
+        }
+
+        if (is_elf_rel(bytes)) {
+            ta_elf_verify_opts_t opts{};
+            opts.required_pubkey = has_pubkey ? pubkey : nullptr;
+            opts.required_role = req_role;
+            opts.trust_store = store;
+            opts.now_unix = now_unix;
+
+            ta_obj_verify_result_t res{};
+            ta_status_t st = ta_verify_obj_bytes(bytes.data(), bytes.size(), &opts, &res);
+            ta_trust_store_destroy(store);
+            if (st != TA_OK) {
+                std::cerr << "FAIL: " << ta_status_str(st) << "\n";
+                return 1;
+            }
+            const char *tag = (res.meta.header.kind == TA_OBJ_KIND_TALIB) ? "talib" : "taobj";
+            std::cout << "OK " << tag << " payload_hash=" << hex_str(res.payload_hash, TA_HASH_SIZE)
+                      << " sig=" << (res.sig_verified ? "verified" : (res.has_sig ? "present-unchecked" : "unsigned"))
+                      << "\n";
+            ta_obj_verify_result_free(&res);
             return 0;
         }
 

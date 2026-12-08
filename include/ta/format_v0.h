@@ -34,6 +34,10 @@ extern "C" {
 #define TA_MAGIC_SECKEY   "TASK" /* .tasec (never allowed in .tapkg) */
 #define TA_MAGIC_TRUST    "TATR" /* .tatrust */
 #define TA_MAGIC_PKGMN    "TAPM" /* pkg.manifest inside .tapkg */
+#define TA_MAGIC_OBJ      "TAOB" /* .ta.obj inside .taobj / .talib */
+
+#define TA_SEC_OBJ        ".ta.obj"
+#define TA_COMPILER_ID_SIZE 32u
 
 /* Standard ELF64 section names */
 #define TA_SEC_MANIFEST     ".ta.manifest"
@@ -202,6 +206,12 @@ typedef enum ta_pkg_file_role_e {
     TA_PKG_ROLE_KEY = 8u  /* key/ (.takey, .tatrust) */
 } ta_pkg_file_role_t;
 
+/* .ta.obj ("TAOB") object kind */
+typedef enum ta_obj_kind_e {
+    TA_OBJ_KIND_TAOBJ = 1u, /* compiler output object (.taobj) */
+    TA_OBJ_KIND_TALIB = 2u  /* sealed smart static library (.talib) */
+} ta_obj_kind_t;
+
 /* Exact canonical wire sizes (in bytes, little-endian, no tail padding) */
 enum {
     TA_WIRE_MANIFEST_HEADER_SIZE = 92u,
@@ -227,7 +237,12 @@ enum {
     TA_WIRE_TRUST_SIG_TAIL_SIZE  = 68u,
     TA_WIRE_PKG_HEADER_SIZE      = 32u,
     TA_WIRE_PKG_FILE_ENTRY_SIZE  = 48u,
-    TA_WIRE_PKG_DEP_ENTRY_SIZE   = 48u
+    TA_WIRE_PKG_DEP_ENTRY_SIZE   = 48u,
+    TA_WIRE_OBJ_HEADER_SIZE      = 96u,
+    TA_WIRE_OBJ_EXPORT_FRAG_SIZE = 28u,
+    TA_WIRE_OBJ_IMPORT_REQ_SIZE  = 52u,
+    TA_WIRE_OBJ_LINK_ID_REQ_SIZE = 28u,
+    TA_WIRE_OBJ_DEP_LIB_SIZE     = 4u
 };
 
 /*
@@ -426,6 +441,45 @@ typedef struct ta_pkg_dep_entry_s {
     uint8_t  has_api_hash;
     uint8_t  reserved[3];
 } ta_pkg_dep_entry_t;
+
+typedef struct ta_obj_header_s {
+    uint16_t format_version;
+    uint8_t  kind;
+    uint8_t  reserved;
+    char     target_triplet[TA_TRIPLET_SIZE + 1];
+    char     compiler_id[TA_COMPILER_ID_SIZE + 1];
+    uint32_t module_or_lib_str;
+    uint32_t export_frag_count;
+    uint32_t import_req_count;
+    uint32_t link_id_req_count;
+    uint32_t dep_lib_count;
+    uint32_t string_count;
+} ta_obj_header_t;
+
+typedef struct ta_obj_export_frag_s {
+    uint32_t block_name_str;
+    char     abi_profile[TA_ABI_PROFILE_SIZE + 1];
+    uint32_t export_fn_name_str;
+    uint32_t elf_sym_str;
+} ta_obj_export_frag_t;
+
+typedef struct ta_obj_import_req_s {
+    uint32_t alias_str;
+    uint32_t block_str;
+    uint8_t  expected_api_hash[TA_HASH_SIZE];
+    uint32_t fn_idx;
+    uint32_t fn_name_str;
+    uint32_t local_sym_str;
+} ta_obj_import_req_t;
+
+typedef struct ta_obj_link_id_req_s {
+    uint32_t domain_key_str;
+    uint32_t entity_key_str;
+    uint32_t target_sym_str;
+    uint64_t target_offset;
+    uint8_t  is_domain_count;
+    uint8_t  reserved[7];
+} ta_obj_link_id_req_t;
 
 /* Verification & error codes (shared contract across runtime & validators) */
 typedef enum ta_status_e {

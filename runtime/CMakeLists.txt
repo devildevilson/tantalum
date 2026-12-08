@@ -13,6 +13,7 @@ add_library(ta_runtime STATIC
     src/loader.c
     src/trust.c
     src/pkg.c
+    src/obj.c
 )
 
 target_include_directories(ta_runtime

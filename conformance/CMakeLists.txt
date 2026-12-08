@@ -60,4 +60,35 @@ if(TA_BUILD_TOOLS)
         NAME conformance_stage2_trust_pkg
         COMMAND test_stage2_trust_pkg $<TARGET_FILE:ta> $<TARGET_FILE:sample_lib_raw>
     )
+
+    # Stage 2B freestanding PIC object fixtures for .taobj / .talib / ta link
+    add_library(link_fix_c OBJECT fixtures/link_lib_c.c)
+    add_library(link_fix_b OBJECT fixtures/link_lib_b.c)
+    add_library(link_fix_app OBJECT fixtures/link_app.c)
+    foreach(t link_fix_c link_fix_b link_fix_app)
+        target_compile_options(${t} PRIVATE
+            -fPIC
+            -fno-plt
+            -fno-asynchronous-unwind-tables
+            -fno-stack-protector
+            -Wall -Wextra -Wpedantic -Werror
+        )
+    endforeach()
+
+    add_executable(test_stage2b_linker
+        test_stage2b_linker.cpp
+    )
+    target_link_libraries(test_stage2b_linker PRIVATE ta_runtime)
+    target_compile_features(test_stage2b_linker PRIVATE cxx_std_20)
+    target_compile_options(test_stage2b_linker PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    add_dependencies(test_stage2b_linker ta link_fix_c link_fix_b link_fix_app)
+
+    add_test(
+        NAME conformance_stage2b_linker
+        COMMAND test_stage2b_linker
+            $<TARGET_FILE:ta>
+            $<TARGET_OBJECTS:link_fix_c>
+            $<TARGET_OBJECTS:link_fix_b>
+            $<TARGET_OBJECTS:link_fix_app>
+    )
 endif()

@@ -22,7 +22,7 @@ struct ElfAddedSection {
 };
 
 /*
- * Looks up a defined symbol's st_value (RVA) in an ELF64 ET_DYN image
+ * Looks up a defined symbol's st_value (RVA) in an ELF64 ET_DYN/ET_REL image
  * (searches .symtab and .dynsym). Returns true if found.
  */
 bool elf_find_symbol_rva(const std::vector<uint8_t> &elf_bytes,
@@ -30,8 +30,18 @@ bool elf_find_symbol_rva(const std::vector<uint8_t> &elf_bytes,
                          uint64_t &out_rva);
 
 /*
- * Appends or replaces named non-PT_LOAD sections in an ELF64 image without
- * modifying any existing PT_LOAD segment offsets or virtual addresses.
+ * Patches a little-endian uint64_t value directly at (sym + offset) inside an
+ * ELF64 ET_DYN image's section data (used by ta link for link-time ID domains).
+ */
+bool elf_patch_symbol_u64(std::vector<uint8_t> &elf_bytes,
+                          const std::string &sym_name,
+                          uint64_t offset,
+                          uint64_t value,
+                          std::string &out_err);
+
+/*
+ * Appends or replaces named non-PT_LOAD sections in an ELF64 ET_DYN or ET_REL
+ * image without modifying any existing PT_LOAD offsets or virtual addresses.
  */
 bool elf_upsert_sections(const std::vector<uint8_t> &in_elf,
                          const std::vector<ElfAddedSection> &sections,
