@@ -1,0 +1,174 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Tantalum Project Contributors
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ */
+
+#include "ta_packer.hpp"
+
+#include <elf.h>
+#include <cstring>
+
+namespace ta_tools {
+
+namespace {
+
+bool in_bounds(uint64_t off, uint64_t sz, size_t total) {
+    return off <= total && sz <= total - off;
+}
+
+} // namespace
+
+bool elf_find_symbol_rva(const std::vector<uint8_t> &elf_bytes,
+                         const std::string &sym_name,
+                         uint64_t &out_rva) {
+    if (elf_bytes.size() < sizeof(Elf64_Ehdr)) return false;
+    Elf64_Ehdr ehdr{};
+    std::memcpy(&ehdr, elf_bytes.data(), sizeof(ehdr));
+    if (std::memcmp(ehdr.e_ident, ELFMAG, SELFMAG) != 0 ||
+        ehdr.e_ident[EI_CLASS] != ELFCLASS64 ||
+        ehdr.e_shentsize != sizeof(Elf64_Shdr) ||
+        ehdr.e_shnum == 0 ||
+        !in_bounds(ehdr.e_shoff, static_cast<uint64_t>(ehdr.e_shnum) * sizeof(Elf64_Shdr),
+                   elf_bytes.size())) {
+        return false;
+    }
+
+    for (uint16_t i = 1; i < ehdr.e_shnum; ++i) {
+        Elf64_Shdr sh{};
+        std::memcpy(&sh, elf_bytes.data() + ehdr.e_shoff + i * sizeof(Elf64_Shdr), sizeof(sh));
+        if (sh.sh_type != SHT_SYMTAB && sh.sh_type != SHT_DYNSYM) continue;
+        if (sh.sh_link >= ehdr.e_shnum) continue;
+        if (!in_bounds(sh.sh_offset, sh.sh_size, elf_bytes.size())) continue;
+
+        Elf64_Shdr str_sh{};
+        std::memcpy(&str_sh, elf_bytes.data() + ehdr.e_shoff + sh.sh_link * sizeof(Elf64_Shdr),
+                    sizeof(str_sh));
+        if (!in_bounds(str_sh.sh_offset, str_sh.sh_size, elf_bytes.size())) continue;
+        const char *strtab = reinterpret_cast<const char *>(elf_bytes.data() + str_sh.sh_offset);
+
+        size_t count = static_cast<size_t>(sh.sh_size / sizeof(Elf64_Sym));
+        for (size_t s = 0; s < count; ++s) {
+            Elf64_Sym sym{};
+            std::memcpy(&sym, elf_bytes.data() + sh.sh_offset + s * sizeof(Elf64_Sym), sizeof(sym));
+            if (sym.st_shndx == SHN_UNDEF || sym.st_name >= str_sh.sh_size) continue;
+            const char *name = strtab + sym.st_name;
+            if (sym_name == name) {
+                out_rva = sym.st_value;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool elf_upsert_sections(const std::vector<uint8_t> &in_elf,
+                         const std::vector<ElfAddedSection> &sections,
+                         std::vector<uint8_t> &out_elf,
+                         std::string &out_err) {
+    if (in_elf.size() < sizeof(Elf64_Ehdr)) {
+        out_err = "input file too small for ELF64 header";
+        return false;
+    }
+    Elf64_Ehdr ehdr{};
+    std::memcpy(&ehdr, in_elf.data(), sizeof(ehdr));
+    if (std::memcmp(ehdr.e_ident, ELFMAG, SELFMAG) != 0 ||
+        ehdr.e_ident[EI_CLASS] != ELFCLASS64 ||
+        ehdr.e_ident[EI_DATA] != ELFDATA2LSB ||
+        ehdr.e_type != ET_DYN ||
+        ehdr.e_machine != EM_X86_64) {
+        out_err = "input is not a little-endian x86-64 ELF64 ET_DYN";
+        return false;
+    }
+    if (ehdr.e_shnum == 0 || ehdr.e_shentsize != sizeof(Elf64_Shdr) ||
+        ehdr.e_shstrndx >= ehdr.e_shnum ||
+        !in_bounds(ehdr.e_shoff, static_cast<uint64_t>(ehdr.e_shnum) * sizeof(Elf64_Shdr),
+                   in_elf.size())) {
+        out_err = "invalid ELF64 section header table";
+        return false;
+    }
+
+    std::vector<Elf64_Shdr> shdrs(ehdr.e_shnum);
+    std::memcpy(shdrs.data(), in_elf.data() + ehdr.e_shoff,
+                static_cast<size_t>(ehdr.e_shnum) * sizeof(Elf64_Shdr));
+
+    const Elf64_Shdr &old_shstr_hdr = shdrs[ehdr.e_shstrndx];
+    if (!in_bounds(old_shstr_hdr.sh_offset, old_shstr_hdr.sh_size, in_elf.size()) ||
+        old_shstr_hdr.sh_size == 0) {
+        out_err = "invalid .shstrtab section";
+        return false;
+    }
+
+    std::vector<uint8_t> new_shstrtab(
+        in_elf.begin() + static_cast<std::ptrdiff_t>(old_shstr_hdr.sh_offset),
+        in_elf.begin() + static_cast<std::ptrdiff_t>(old_shstr_hdr.sh_offset + old_shstr_hdr.sh_size));
+    if (new_shstrtab.back() != '\0') {
+        new_shstrtab.push_back('\0');
+    }
+
+    out_elf = in_elf;
+
+    auto align8 = [&]() {
+        while (out_elf.size() % 8 != 0) out_elf.push_back(0);
+    };
+
+    const char *old_shstr = reinterpret_cast<const char *>(in_elf.data() + old_shstr_hdr.sh_offset);
+
+    for (const auto &sec : sections) {
+        align8();
+        Elf64_Off data_off = out_elf.size();
+        out_elf.insert(out_elf.end(), sec.data.begin(), sec.data.end());
+
+        /* Check if section with same name already exists */
+        int existing_idx = -1;
+        for (size_t i = 1; i < shdrs.size(); ++i) {
+            if (i < ehdr.e_shnum && shdrs[i].sh_name < old_shstr_hdr.sh_size) {
+                if (sec.name == (old_shstr + shdrs[i].sh_name)) {
+                    existing_idx = static_cast<int>(i);
+                    break;
+                }
+            }
+        }
+
+        if (existing_idx >= 0) {
+            shdrs[static_cast<size_t>(existing_idx)].sh_type = sec.sh_type;
+            shdrs[static_cast<size_t>(existing_idx)].sh_flags = sec.sh_flags;
+            shdrs[static_cast<size_t>(existing_idx)].sh_offset = data_off;
+            shdrs[static_cast<size_t>(existing_idx)].sh_size = sec.data.size();
+            shdrs[static_cast<size_t>(existing_idx)].sh_addralign = 8;
+        } else {
+            Elf64_Word name_off = static_cast<Elf64_Word>(new_shstrtab.size());
+            new_shstrtab.insert(new_shstrtab.end(), sec.name.begin(), sec.name.end());
+            new_shstrtab.push_back('\0');
+
+            Elf64_Shdr nsh{};
+            nsh.sh_name = name_off;
+            nsh.sh_type = sec.sh_type;
+            nsh.sh_flags = sec.sh_flags;
+            nsh.sh_offset = data_off;
+            nsh.sh_size = sec.data.size();
+            nsh.sh_addralign = 8;
+            shdrs.push_back(nsh);
+        }
+    }
+
+    /* Append updated .shstrtab */
+    align8();
+    shdrs[ehdr.e_shstrndx].sh_offset = out_elf.size();
+    shdrs[ehdr.e_shstrndx].sh_size = new_shstrtab.size();
+    out_elf.insert(out_elf.end(), new_shstrtab.begin(), new_shstrtab.end());
+
+    /* Append new section header table */
+    align8();
+    ehdr.e_shoff = out_elf.size();
+    ehdr.e_shnum = static_cast<Elf64_Half>(shdrs.size());
+    size_t sht_bytes = shdrs.size() * sizeof(Elf64_Shdr);
+    size_t sht_pos = out_elf.size();
+    out_elf.resize(sht_pos + sht_bytes);
+    std::memcpy(out_elf.data() + sht_pos, shdrs.data(), sht_bytes);
+
+    /* Update ELF header */
+    std::memcpy(out_elf.data(), &ehdr, sizeof(ehdr));
+    return true;
+}
+
+} // namespace ta_tools

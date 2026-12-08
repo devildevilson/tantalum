@@ -1,0 +1,257 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Tantalum Project Contributors
+ * SPDX-License-Identifier: MPL-2.0
+ */
+
+#ifndef TA_RUNTIME_FORMAT_H
+#define TA_RUNTIME_FORMAT_H
+
+#include "ta/format_v0.h"
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+const char *ta_status_str(ta_status_t st);
+
+/* Borrowed view over a validated canonical string pool */
+typedef struct ta_strpool_view_s {
+    const uint8_t *offs_bytes; /* little-endian u32[count + 1] */
+    const uint8_t *str_bytes;
+    uint32_t       count;
+    uint32_t       total_bytes;
+} ta_strpool_view_t;
+
+typedef struct ta_str_slice_s {
+    const char *ptr; /* NOT guaranteed NUL-terminated */
+    uint32_t    len;
+} ta_str_slice_t;
+
+ta_status_t ta_strpool_parse(const uint8_t *buf, size_t len,
+                             uint32_t string_count,
+                             ta_strpool_view_t *out_pool);
+
+bool ta_strpool_get(const ta_strpool_view_t *pool, uint32_t idx,
+                    ta_str_slice_t *out_str);
+
+/* Decoded summary of a validated TAEX export block */
+typedef struct ta_export_fn_info_s {
+    uint32_t name_str;
+    uint16_t calling_conv;
+    uint16_t flags;
+    uint32_t ret_type_id;
+    uint32_t param_count;
+} ta_export_fn_info_t;
+
+typedef struct ta_export_type_info_s {
+    uint8_t  kind;
+    uint32_t name_str;
+    uint32_t size;
+    uint32_t align;
+} ta_export_type_info_t;
+
+typedef struct ta_export_view_s {
+    ta_export_header_t     header;
+    uint8_t                exec_api_hash[TA_HASH_SIZE];
+    ta_dep_api_ref_t      *dep_apis;
+    ta_export_type_info_t *types;
+    uint32_t              *iface_name_strs;
+    ta_export_fn_info_t   *fns;
+    uint32_t              *pub_error_strs;
+    ta_strpool_view_t      strings;
+} ta_export_view_t;
+
+ta_status_t ta_parse_export_block(const uint8_t *data, size_t len,
+                                  ta_export_view_t *out_view);
+void ta_export_view_free(ta_export_view_t *view);
+
+/* Decoded view of a validated TAMN manifest section */
+typedef struct ta_manifest_view_s {
+    ta_manifest_header_t header;
+    ta_export_entry_t   *exports;
+    ta_strpool_view_t    strings;
+} ta_manifest_view_t;
+
+ta_status_t ta_parse_manifest(const uint8_t *data, size_t len,
+                              ta_manifest_view_t *out_view);
+void ta_manifest_view_free(ta_manifest_view_t *view);
+
+/* Decoded view of a validated TASG signature section */
+typedef struct ta_sig_view_s {
+    ta_sig_header_t header;
+    ta_sig_entry_t *entries;
+} ta_sig_view_t;
+
+ta_status_t ta_parse_sig_section(const uint8_t *data, size_t len,
+                                 ta_sig_view_t *out_view);
+void ta_sig_view_free(ta_sig_view_t *view);
+
+/* Decoded view of TABD (.ta.bindings) */
+typedef struct ta_bindings_view_s {
+    ta_binding_header_t header;
+    ta_fn_binding_t    *fn_bindings;
+    ta_meta_binding_t  *meta_bindings;
+} ta_bindings_view_t;
+
+ta_status_t ta_parse_bindings(const uint8_t *data, size_t len,
+                              ta_bindings_view_t *out_view);
+void ta_bindings_view_free(ta_bindings_view_t *view);
+
+/* Decoded view of TAIM (.ta.imports) */
+typedef struct ta_imports_view_s {
+    ta_import_header_t header;
+    ta_import_lib_t   *libs;
+    ta_import_sym_t   *syms;
+    uint8_t           *exact_hashes; /* exact_hash_count * TA_HASH_SIZE */
+    ta_strpool_view_t  strings;
+} ta_imports_view_t;
+
+ta_status_t ta_parse_imports(const uint8_t *data, size_t len,
+                             ta_imports_view_t *out_view);
+void ta_imports_view_free(ta_imports_view_t *view);
+
+/* Decoded view of TAER (.ta.errors) */
+typedef struct ta_errors_view_s {
+    ta_error_header_t     header;
+    ta_error_key_entry_t *entries;
+    ta_strpool_view_t     strings;
+} ta_errors_view_t;
+
+ta_status_t ta_parse_errors(const uint8_t *data, size_t len,
+                            ta_errors_view_t *out_view);
+void ta_errors_view_free(ta_errors_view_t *view);
+
+/* Key file (.takey / .tasec) codecs */
+ta_status_t ta_encode_pubkey_file(const uint8_t pk[TA_PUBKEY_SIZE],
+                                  uint8_t out_buf[TA_WIRE_PUBKEY_FILE_SIZE]);
+ta_status_t ta_decode_pubkey_file(const uint8_t *data, size_t len,
+                                  uint8_t out_pk[TA_PUBKEY_SIZE]);
+
+ta_status_t ta_encode_seckey_file(const uint8_t pk[TA_PUBKEY_SIZE],
+                                  const uint8_t sk[TA_SECKEY_SIZE],
+                                  uint8_t out_buf[TA_WIRE_SECKEY_FILE_SIZE]);
+ta_status_t ta_decode_seckey_file(const uint8_t *data, size_t len,
+                                  uint8_t out_pk[TA_PUBKEY_SIZE],
+                                  uint8_t out_sk[TA_SECKEY_SIZE]);
+
+/* Canonical builders for tooling & conformance tests */
+typedef struct ta_buf_s {
+    uint8_t *data;
+    size_t   len;
+    size_t   cap;
+} ta_buf_t;
+
+void ta_buf_free(ta_buf_t *buf);
+
+typedef struct ta_fn_param_spec_s {
+    uint32_t type_id;
+    uint8_t  pass_mode;
+} ta_fn_param_spec_t;
+
+typedef struct ta_fn_spec_s {
+    const char               *name;
+    uint16_t                  calling_conv;
+    uint16_t                  flags;
+    uint32_t                  ret_type_id;
+    const ta_fn_param_spec_t *params;
+    uint32_t                  param_count;
+} ta_fn_spec_t;
+
+typedef struct ta_export_build_input_s {
+    uint8_t             abi_profile;
+    uint16_t            target_platform;
+    uint16_t            target_arch;
+    uint16_t            target_abi_ver;
+    uint16_t            target_cc;
+    const ta_fn_spec_t *fns;
+    uint32_t            fn_count;
+    const char *const  *pub_errors;
+    uint32_t            pub_error_count;
+} ta_export_build_input_t;
+
+/* Builds a strictly canonical TAEX block (sorts strings, fns, errors automatically) */
+ta_status_t ta_build_export_block(const ta_export_build_input_t *in,
+                                  ta_buf_t *out_buf,
+                                  uint8_t out_api_hash[TA_HASH_SIZE]);
+
+typedef struct ta_manifest_export_spec_s {
+    const char *name;
+    const char *section_name; /* NULL if is_embedded == 0 */
+    uint8_t     abi_profile;
+    uint8_t     is_embedded;
+    uint8_t     has_compile_layer;
+    uint8_t     exec_api_hash[TA_HASH_SIZE];
+    uint8_t     compile_api_hash[TA_HASH_SIZE];
+} ta_manifest_export_spec_t;
+
+typedef struct ta_manifest_build_input_s {
+    uint16_t                         flags;
+    uint16_t                         target_platform;
+    uint16_t                         target_arch;
+    uint16_t                         target_abi_ver;
+    uint64_t                         cpu_features_required;
+    const char                      *library_id;
+    const char                      *version_tag;
+    uint64_t                         init_rva;
+    uint64_t                         fini_rva;
+    const ta_manifest_export_spec_t *exports;
+    uint32_t                         export_count;
+    uint32_t                         import_lib_count;
+    uint32_t                         import_slot_count;
+    uint32_t                         error_slot_count;
+} ta_manifest_build_input_t;
+
+ta_status_t ta_build_manifest(const ta_manifest_build_input_t *in,
+                              ta_buf_t *out_buf);
+
+ta_status_t ta_build_sig_section(const uint8_t payload_hash[TA_HASH_SIZE],
+                                 const ta_sig_entry_t *entries,
+                                 uint16_t sig_count,
+                                 ta_buf_t *out_buf);
+
+ta_status_t ta_build_bindings(const ta_fn_binding_t *fn_bindings,
+                              uint32_t fn_bind_count,
+                              const ta_meta_binding_t *meta_bindings,
+                              uint32_t meta_bind_count,
+                              ta_buf_t *out_buf);
+
+typedef struct ta_import_sym_spec_s {
+    uint32_t    fn_idx;
+    const char *fn_name;
+    uint32_t    slot_idx;
+} ta_import_sym_spec_t;
+
+typedef struct ta_import_lib_spec_s {
+    const char                 *alias;
+    const char                 *block;
+    uint8_t                     expected_api_hash[TA_HASH_SIZE];
+    uint8_t                     policy_kind;
+    const char                 *required_lib_id; /* NULL if any */
+    const ta_import_sym_spec_t *syms;
+    uint32_t                    sym_count;
+} ta_import_lib_spec_t;
+
+ta_status_t ta_build_imports(const ta_import_lib_spec_t *libs,
+                             uint32_t lib_count,
+                             ta_buf_t *out_buf);
+
+typedef struct ta_error_key_spec_s {
+    uint8_t     kind;
+    uint32_t    owner_idx;
+    const char *path;
+    uint32_t    slot_idx;
+} ta_error_key_spec_t;
+
+ta_status_t ta_build_errors(const ta_error_key_spec_t *entries,
+                            uint32_t entry_count,
+                            ta_buf_t *out_buf);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* TA_RUNTIME_FORMAT_H */

@@ -1,0 +1,50 @@
+# SPDX-FileCopyrightText: 2026 Tantalum Project Contributors
+# SPDX-License-Identifier: Apache-2.0
+
+add_executable(test_format_v0
+    test_format_v0.cpp
+)
+
+target_link_libraries(test_format_v0 PRIVATE ta_runtime)
+target_compile_features(test_format_v0 PRIVATE cxx_std_20)
+target_compile_options(test_format_v0 PRIVATE -Wall -Wextra -Wpedantic -Werror)
+
+add_test(NAME conformance_format_v0 COMMAND test_format_v0)
+
+# Freestanding PIC native fixture compiled without libc / init_array / IFUNC
+add_library(sample_lib_raw SHARED
+    fixtures/sample_lib.c
+)
+set_target_properties(sample_lib_raw PROPERTIES
+    PREFIX ""
+    SUFFIX ".so"
+    LINKER_LANGUAGE C
+)
+target_compile_options(sample_lib_raw PRIVATE
+    -fPIC
+    -fno-plt
+    -fno-asynchronous-unwind-tables
+    -fno-stack-protector
+    -Wall -Wextra -Wpedantic -Werror
+)
+target_link_options(sample_lib_raw PRIVATE
+    -nostdlib
+    -Wl,-z,norelro
+    -Wl,--hash-style=sysv
+    -Wl,--build-id=none
+)
+
+if(TA_BUILD_TOOLS)
+    add_executable(test_stage1_e2e
+        test_stage1_e2e.cpp
+    )
+    target_link_libraries(test_stage1_e2e PRIVATE ta_runtime)
+    target_compile_features(test_stage1_e2e PRIVATE cxx_std_20)
+    target_compile_options(test_stage1_e2e PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    add_dependencies(test_stage1_e2e ta sample_lib_raw)
+
+    add_test(
+        NAME conformance_stage1_e2e
+        COMMAND test_stage1_e2e $<TARGET_FILE:ta> $<TARGET_FILE:sample_lib_raw>
+    )
+endif()

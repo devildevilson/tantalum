@@ -1,0 +1,27 @@
+version = 1
+SPDX-PackageName = "Tantalum"
+SPDX-PackageSupplier = "Tantalum Project Contributors"
+
+[[annotations]]
+path = ["README.md", "LICENSE.md", "spec/**"]
+precedence = "aggregate"
+SPDX-FileCopyrightText = "2026 Tantalum Project Contributors"
+SPDX-License-Identifier = "CC-BY-4.0"
+
+[[annotations]]
+path = ["include/**", "conformance/**", "CMakeLists.txt", "*/CMakeLists.txt", "REUSE.toml"]
+precedence = "aggregate"
+SPDX-FileCopyrightText = "2026 Tantalum Project Contributors"
+SPDX-License-Identifier = "Apache-2.0"
+
+[[annotations]]
+path = ["runtime/**"]
+precedence = "aggregate"
+SPDX-FileCopyrightText = "2026 Tantalum Project Contributors"
+SPDX-License-Identifier = "MPL-2.0"
+
+[[annotations]]
+path = ["tools/**"]
+precedence = "aggregate"
+SPDX-FileCopyrightText = "2026 Tantalum Project Contributors"
+SPDX-License-Identifier = "GPL-3.0-or-later"

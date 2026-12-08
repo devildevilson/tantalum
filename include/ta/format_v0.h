@@ -1,0 +1,384 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Tantalum Project Contributors
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+#ifndef TA_FORMAT_V0_H
+#define TA_FORMAT_V0_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* ============================================================================
+ * Tantalum (ta) Binary Artifact & Export Block Contract — Draft v0
+ * Normative reference: spec/01-artifact-format-v0.md
+ * Target base triplet: linux-x86_64-v1
+ * Wire byte order: strictly little-endian, fixed-width integers, zero reserved.
+ * ============================================================================ */
+
+#define TA_FORMAT_VERSION_V1 1u
+
+/* 4-byte section/file magics */
+#define TA_MAGIC_LEN 4u
+#define TA_MAGIC_MANIFEST "TAMN"
+#define TA_MAGIC_EXPORT   "TAEX"
+#define TA_MAGIC_BINDINGS "TABD"
+#define TA_MAGIC_IMPORTS  "TAIM"
+#define TA_MAGIC_ERRORS   "TAER"
+#define TA_MAGIC_SIG      "TASG"
+#define TA_MAGIC_PUBKEY   "TAKY" /* .takey */
+#define TA_MAGIC_SECKEY   "TASK" /* .tasec (never allowed in .tapkg) */
+
+/* Standard ELF64 section names */
+#define TA_SEC_MANIFEST     ".ta.manifest"
+#define TA_SEC_EXPORT_PFX   ".ta.export."
+#define TA_SEC_BINDINGS     ".ta.bindings"
+#define TA_SEC_IMPORTS      ".ta.imports"
+#define TA_SEC_IMPORT_SLOTS ".ta.import_slots"
+#define TA_SEC_META         ".ta.meta"
+#define TA_SEC_ERRORS       ".ta.errors"
+#define TA_SEC_ERROR_SLOTS  ".ta.error_slots"
+#define TA_SEC_SIG          ".ta.sig"
+#define TA_SEC_DOC          ".ta.doc"
+#define TA_SEC_HINTS        ".ta.hints"
+
+/* Domain separation prefixes (include trailing NUL byte in hash/signature input) */
+#define TA_DOMAIN_PAYLOAD_V1     "tantalum-payload-v1"
+#define TA_DOMAIN_PAYLOAD_V1_LEN 20u /* includes '\0' */
+
+#define TA_DOMAIN_SIG_V1     "tantalum-artifact-sig-v1"
+#define TA_DOMAIN_SIG_V1_LEN 25u /* includes '\0' */
+
+/* Cryptographic primitive sizes */
+#define TA_HASH_SIZE   32u /* SHA-256 */
+#define TA_PUBKEY_SIZE 32u /* Ed25519 public key */
+#define TA_SECKEY_SIZE 64u /* Ed25519 expanded secret key (libsodium format) */
+#define TA_SIG_SIZE    64u /* Ed25519 detached signature */
+
+/* Target triplet components (linux-x86_64-v1) */
+typedef enum ta_platform_e {
+    TA_PLATFORM_LINUX = 1u
+} ta_platform_t;
+
+typedef enum ta_arch_e {
+    TA_ARCH_X86_64 = 1u
+} ta_arch_t;
+
+typedef enum ta_abi_ver_e {
+    TA_ABI_VER_V1 = 1u
+} ta_abi_ver_t;
+
+typedef enum ta_calling_conv_e {
+    TA_CC_SYSV_AMD64 = 1u
+} ta_calling_conv_t;
+
+/* abi(...) layout/calling profiles */
+typedef enum ta_abi_profile_e {
+    TA_ABI_NATIVE = 0u, /* forbidden for public export blocks */
+    TA_ABI_STD    = 1u,
+    TA_ABI_C      = 2u
+} ta_abi_profile_t;
+
+/* ManifestHeader.flags */
+typedef enum ta_manifest_flags_e {
+    TA_MANIFEST_FLAG_HAS_INIT      = 1u << 0,
+    TA_MANIFEST_FLAG_HAS_FINI      = 1u << 1,
+    TA_MANIFEST_FLAG_HAS_TLS       = 1u << 2,
+    TA_MANIFEST_FLAG_VERIFIED_MODE = 1u << 3,
+    TA_MANIFEST_FLAGS_KNOWN_MASK   = 0x000Fu
+} ta_manifest_flags_t;
+
+/* Built-in TypeId values (0..63); user TypeDef[i] has TypeId = 64 + i */
+typedef enum ta_builtin_type_id_e {
+    TA_TYPE_UNIT    = 0u,
+    TA_TYPE_BOOL    = 1u,
+    TA_TYPE_I8      = 2u,
+    TA_TYPE_U8      = 3u,
+    TA_TYPE_I16     = 4u,
+    TA_TYPE_U16     = 5u,
+    TA_TYPE_I32     = 6u,
+    TA_TYPE_U32     = 7u,
+    TA_TYPE_I64     = 8u,
+    TA_TYPE_U64     = 9u,
+    TA_TYPE_F32     = 10u,
+    TA_TYPE_F64     = 11u,
+    TA_TYPE_USIZE   = 12u,
+    TA_TYPE_ISIZE   = 13u,
+    TA_TYPE_POINTER = 14u,
+    TA_TYPE_ERROR   = 15u,
+    TA_TYPE_BUILTIN_MAX_DEFINED = 15u,
+    TA_TYPE_USER_BASE = 64u
+} ta_builtin_type_id_t;
+
+/* TypeDef.kind */
+typedef enum ta_type_kind_e {
+    TA_TYPE_KIND_CLASS         = 1u,
+    TA_TYPE_KIND_OPAQUE        = 2u,
+    TA_TYPE_KIND_TUPLE         = 3u,
+    TA_TYPE_KIND_UNION         = 4u,
+    TA_TYPE_KIND_VARIANT       = 5u,
+    TA_TYPE_KIND_VIEW          = 6u,
+    TA_TYPE_KIND_REF           = 7u,
+    TA_TYPE_KIND_UNIQUE        = 8u,
+    TA_TYPE_KIND_SHARED        = 9u,
+    TA_TYPE_KIND_RUNTIME_IFACE = 10u,
+    TA_TYPE_KIND_EXTERNAL_TYPE = 11u
+} ta_type_kind_t;
+
+/* runtime I ownership kind */
+typedef enum ta_runtime_iface_ownership_e {
+    TA_OWN_BORROW = 0u,
+    TA_OWN_UNIQUE = 1u,
+    TA_OWN_SHARED = 2u
+} ta_runtime_iface_ownership_t;
+
+/* Parameter / receiver pass mode */
+typedef enum ta_pass_mode_e {
+    TA_PASS_BORROW     = 0u, /* default immutable borrow (a : T) */
+    TA_PASS_MUT_BORROW = 1u, /* mutable borrow (a : mut T) */
+    TA_PASS_MOVE       = 2u, /* ownership transfer (a : move T) */
+    TA_PASS_COPY       = 3u  /* explicit copy (a : copy T) */
+} ta_pass_mode_t;
+
+/* FnDef.flags */
+typedef enum ta_fn_flags_e {
+    TA_FN_FLAG_PURE            = 1u << 0,
+    TA_FN_FLAG_UNSAFE_BOUNDARY = 1u << 1,
+    TA_FN_FLAG_DROP_HAS_ERROR  = 1u << 2,
+    TA_FN_FLAGS_KNOWN_MASK     = 0x0007u
+} ta_fn_flags_t;
+
+/* ImportLib.policy_kind */
+typedef enum ta_import_policy_e {
+    TA_POLICY_ANY_COMPATIBLE     = 0u,
+    TA_POLICY_PUBLISHER_ONLY     = 1u,
+    TA_POLICY_EXACT_PAYLOAD_HASH = 2u
+} ta_import_policy_t;
+
+/* ErrorKeyEntry.kind */
+typedef enum ta_error_key_kind_e {
+    TA_ERR_OWN_EXPORT    = 0u,
+    TA_ERR_IMPORTED_API  = 1u,
+    TA_ERR_INTERNAL_FILE = 2u
+} ta_error_key_kind_t;
+
+/* SigEntry.alg & SigEntry.role */
+typedef enum ta_sig_alg_e {
+    TA_SIG_ALG_ED25519 = 1u
+} ta_sig_alg_t;
+
+typedef enum ta_sig_role_e {
+    TA_SIG_ROLE_PUBLISHER           = 1u,
+    TA_SIG_ROLE_BUILDER_ATTESTATION = 2u
+} ta_sig_role_t;
+
+/* Exact canonical wire sizes (in bytes, little-endian, no tail padding) */
+enum {
+    TA_WIRE_MANIFEST_HEADER_SIZE = 68u,
+    TA_WIRE_EXPORT_ENTRY_SIZE    = 76u,
+    TA_WIRE_EXPORT_HEADER_SIZE   = 40u,
+    TA_WIRE_DEP_API_REF_SIZE     = 36u,
+    TA_WIRE_PUB_ERROR_DEF_SIZE   = 4u,
+    TA_WIRE_BINDING_HEADER_SIZE  = 16u,
+    TA_WIRE_FN_BINDING_SIZE      = 24u,
+    TA_WIRE_META_BINDING_SIZE    = 16u,
+    TA_WIRE_IMPORT_HEADER_SIZE   = 24u,
+    TA_WIRE_IMPORT_LIB_SIZE      = 64u,
+    TA_WIRE_IMPORT_SYM_SIZE      = 12u,
+    TA_WIRE_ERROR_HEADER_SIZE    = 16u,
+    TA_WIRE_ERROR_KEY_ENTRY_SIZE = 16u,
+    TA_WIRE_SIG_HEADER_SIZE      = 40u,
+    TA_WIRE_SIG_ENTRY_SIZE       = 108u,
+    TA_WIRE_PUBKEY_FILE_SIZE     = 40u,  /* "TAKY" + u16 ver + u8 alg + u8 res + pk[32] */
+    TA_WIRE_SECKEY_FILE_SIZE     = 104u  /* "TASK" + u16 ver + u8 alg + u8 res + pk[32] + sk[64] */
+};
+
+/*
+ * String pool convention (v0):
+ *   - Stored at the end of a section as:
+ *       u32 str_offs[string_count + 1]
+ *       u8  str_bytes[str_offs[string_count]]
+ *   - str_offs[0] == 0, strictly non-decreasing, str_offs[string_count] == exact
+ *     number of remaining bytes in the section.
+ *   - When string_count > 0, entry 0 is reserved for the canonical empty string ""
+ *     (str_offs[0] == 0 && str_offs[1] == 0), so index 0 unambiguously means
+ *     empty/absent everywhere (e.g. section_name_str == 0 when is_embedded == 0).
+ *   - All entries are valid UTF-8 and strictly sorted in ascending raw byte order
+ *     (which guarantees both canonical ordering and deduplication).
+ */
+
+/* Host-endian decoded header structures */
+
+typedef struct ta_manifest_header_s {
+    uint16_t format_version;
+    uint16_t flags;
+    uint16_t target_platform;
+    uint16_t target_arch;
+    uint16_t target_abi_ver;
+    uint16_t reserved0;
+    uint64_t cpu_features_required;
+    uint32_t library_id_str;
+    uint32_t version_tag_str;
+    uint64_t init_rva;
+    uint64_t fini_rva;
+    uint32_t export_count;
+    uint32_t import_lib_count;
+    uint32_t import_slot_count;
+    uint32_t error_slot_count;
+    uint32_t string_count;
+} ta_manifest_header_t;
+
+typedef struct ta_export_entry_s {
+    uint32_t name_str;
+    uint32_t section_name_str;
+    uint8_t  abi_profile;
+    uint8_t  is_embedded;
+    uint8_t  has_compile_layer;
+    uint8_t  reserved;
+    uint8_t  exec_api_hash[TA_HASH_SIZE];
+    uint8_t  compile_api_hash[TA_HASH_SIZE];
+} ta_export_entry_t;
+
+typedef struct ta_export_header_s {
+    uint16_t format_version;
+    uint8_t  abi_profile;
+    uint8_t  reserved;
+    uint16_t target_platform;
+    uint16_t target_arch;
+    uint16_t target_abi_ver;
+    uint16_t target_cc;
+    uint32_t dep_api_count;
+    uint32_t type_count;
+    uint32_t iface_count;
+    uint32_t fn_count;
+    uint32_t pub_error_count;
+    uint32_t string_count;
+} ta_export_header_t;
+
+typedef struct ta_dep_api_ref_s {
+    uint8_t  api_hash[TA_HASH_SIZE];
+    uint32_t block_name_str;
+} ta_dep_api_ref_t;
+
+typedef struct ta_binding_header_s {
+    uint16_t format_version;
+    uint16_t reserved;
+    uint32_t fn_bind_count;
+    uint32_t meta_bind_count;
+} ta_binding_header_t;
+
+typedef struct ta_fn_binding_s {
+    uint32_t export_idx;
+    uint32_t fn_idx;
+    uint64_t code_rva;
+    uint64_t unified_rva;
+} ta_fn_binding_t;
+
+typedef struct ta_meta_binding_s {
+    uint32_t export_idx;
+    uint32_t type_idx;
+    uint64_t meta_rva;
+} ta_meta_binding_t;
+
+typedef struct ta_import_header_s {
+    uint16_t format_version;
+    uint16_t reserved;
+    uint32_t lib_count;
+    uint32_t sym_count;
+    uint32_t exact_hash_count;
+    uint32_t string_count;
+} ta_import_header_t;
+
+typedef struct ta_import_lib_s {
+    uint32_t alias_str;
+    uint32_t block_str;
+    uint8_t  expected_api_hash[TA_HASH_SIZE];
+    uint8_t  policy_kind;
+    uint8_t  reserved[3];
+    uint32_t required_lib_id;
+    uint32_t exact_hash_off;
+    uint32_t exact_hash_cnt;
+    uint32_t sym_off;
+    uint32_t sym_cnt;
+} ta_import_lib_t;
+
+typedef struct ta_import_sym_s {
+    uint32_t fn_idx;
+    uint32_t fn_name_str;
+    uint32_t slot_idx;
+} ta_import_sym_t;
+
+typedef struct ta_error_header_s {
+    uint16_t format_version;
+    uint16_t reserved;
+    uint32_t entry_count;
+    uint32_t string_count;
+} ta_error_header_t;
+
+typedef struct ta_error_key_entry_s {
+    uint8_t  kind;
+    uint8_t  reserved[3];
+    uint32_t owner_idx;
+    uint32_t path_str;
+    uint32_t slot_idx;
+} ta_error_key_entry_t;
+
+typedef struct ta_sig_header_s {
+    uint16_t format_version;
+    uint16_t sig_count;
+    uint8_t  payload_hash[TA_HASH_SIZE];
+} ta_sig_header_t;
+
+typedef struct ta_sig_entry_s {
+    uint8_t  alg;
+    uint8_t  role;
+    uint16_t reserved;
+    uint8_t  key_id[TA_HASH_SIZE];
+    uint64_t timestamp_unix;
+    uint8_t  signature[TA_SIG_SIZE];
+} ta_sig_entry_t;
+
+/* Verification & error codes (shared contract across runtime & validators) */
+typedef enum ta_status_e {
+    TA_OK = 0,
+    TA_ERR_INVALID_ARG = 1,
+    TA_ERR_OUT_OF_MEMORY = 2,
+    TA_ERR_TRUNCATED = 3,
+    TA_ERR_TRAILING_BYTES = 4,
+    TA_ERR_BAD_MAGIC = 5,
+    TA_ERR_UNSUPPORTED_VERSION = 6,
+    TA_ERR_NONZERO_RESERVED = 7,
+    TA_ERR_BAD_TARGET = 8,
+    TA_ERR_BAD_ABI_PROFILE = 9,
+    TA_ERR_BAD_STRING_POOL = 10,
+    TA_ERR_BAD_UTF8 = 11,
+    TA_ERR_UNSORTED_TABLE = 12,
+    TA_ERR_INVALID_INDEX = 13,
+    TA_ERR_INVALID_KIND = 14,
+    TA_ERR_INVALID_FLAGS = 15,
+    TA_ERR_ELF_FORMAT = 16,
+    TA_ERR_ELF_WX_SEGMENT = 17,
+    TA_ERR_ELF_FORBIDDEN_INIT_FINI = 18,
+    TA_ERR_ELF_FORBIDDEN_IFUNC = 19,
+    TA_ERR_ELF_OVERLAP_OR_OOB = 20,
+    TA_ERR_MISSING_REQUIRED_SECTION = 21,
+    TA_ERR_HASH_MISMATCH = 22,
+    TA_ERR_SIG_INVALID = 23,
+    TA_ERR_SIG_NOT_FOUND = 24,
+    TA_ERR_CRYPTO_INIT = 25,
+    TA_ERR_MAP_FAILED = 26,
+    TA_ERR_UNSUPPORTED_RELOC = 27,
+    TA_ERR_UNRESOLVED_IMPORT = 28,
+    TA_ERR_INIT_FAILED = 29,
+    TA_ERR_IO = 30
+} ta_status_t;
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* TA_FORMAT_V0_H */

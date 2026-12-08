@@ -1,0 +1,587 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Tantalum Project Contributors
+ * SPDX-License-Identifier: MPL-2.0
+ */
+
+#define _GNU_SOURCE
+
+#include "ta_runtime/loader.h"
+#include "ta_runtime/crypto.h"
+#include "ta_runtime/format.h"
+
+#include <elf.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+typedef uint32_t (*ta_lifecycle_fn_t)(void);
+
+typedef struct embedded_export_rec_s {
+    uint32_t         export_idx;
+    uint8_t         *raw_copy;
+    ta_export_view_t view;
+} embedded_export_rec_t;
+
+struct ta_lib_handle_s {
+    void                  *map_base;
+    size_t                 map_span;
+    uintptr_t              load_bias;
+    uint8_t               *manifest_raw;
+    ta_manifest_view_t     manifest;
+    ta_bindings_view_t     bindings;
+    embedded_export_rec_t *embedded_exports;
+    uint32_t               embedded_export_count;
+    uint8_t                payload_hash[TA_HASH_SIZE];
+};
+
+static size_t page_align_down(size_t v, size_t pg) {
+    return v & ~(pg - 1u);
+}
+
+static size_t page_align_up(size_t v, size_t pg) {
+    return (v + pg - 1u) & ~(pg - 1u);
+}
+
+static bool vaddr_in_segment(uint64_t va, uint64_t sz,
+                             const Elf64_Phdr *loads, uint32_t load_cnt,
+                             Elf64_Word required_flags) {
+    if (sz > UINT64_MAX - va) return false;
+    uint64_t end = va + sz;
+    for (uint32_t i = 0; i < load_cnt; ++i) {
+        if ((loads[i].p_flags & required_flags) != required_flags) continue;
+        if (loads[i].p_memsz > UINT64_MAX - loads[i].p_vaddr) continue;
+        uint64_t seg_end = loads[i].p_vaddr + loads[i].p_memsz;
+        if (va >= loads[i].p_vaddr && end <= seg_end) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool find_section(const uint8_t *bytes, const Elf64_Ehdr *ehdr,
+                         const char *shstrtab, const char *wanted_name,
+                         Elf64_Shdr *out_shdr) {
+    for (uint16_t i = 1; i < ehdr->e_shnum; ++i) {
+        Elf64_Shdr sh;
+        memcpy(&sh, bytes + ehdr->e_shoff + (size_t)i * sizeof(Elf64_Shdr), sizeof(sh));
+        const char *sname = shstrtab + sh.sh_name;
+        if (strcmp(sname, wanted_name) == 0) {
+            *out_shdr = sh;
+            return true;
+        }
+    }
+    return false;
+}
+
+static void handle_destroy_internal(ta_lib_handle_t *h) {
+    if (!h) return;
+    if (h->embedded_exports) {
+        for (uint32_t i = 0; i < h->embedded_export_count; ++i) {
+            ta_export_view_free(&h->embedded_exports[i].view);
+            free(h->embedded_exports[i].raw_copy);
+        }
+        free(h->embedded_exports);
+    }
+    ta_bindings_view_free(&h->bindings);
+    ta_manifest_view_free(&h->manifest);
+    free(h->manifest_raw);
+    if (h->map_base && h->map_span > 0) {
+        munmap(h->map_base, h->map_span);
+    }
+    free(h);
+}
+
+ta_status_t ta_lib_read(const uint8_t *bytes, size_t len,
+                        const ta_lib_read_opts_t *opts,
+                        ta_lib_handle_t **out_handle,
+                        uint32_t *out_init_error) {
+    if (out_init_error) *out_init_error = 0;
+    if (!bytes || !out_handle) {
+        return TA_ERR_INVALID_ARG;
+    }
+    *out_handle = NULL;
+
+    /* Steps 1-4: Pure-data container, hash, signature & embedded export verification */
+    ta_elf_verify_result_t vres;
+    ta_status_t st = ta_verify_tadyn_bytes(bytes, len,
+                                           opts ? opts->verify_opts : NULL,
+                                           &vres);
+    if (st != TA_OK) {
+        return st;
+    }
+
+    Elf64_Ehdr ehdr;
+    memcpy(&ehdr, bytes, sizeof(ehdr));
+
+    Elf64_Shdr shstr_hdr;
+    memcpy(&shstr_hdr,
+           bytes + ehdr.e_shoff + (size_t)ehdr.e_shstrndx * sizeof(Elf64_Shdr),
+           sizeof(shstr_hdr));
+    const char *shstrtab = (const char *)(bytes + shstr_hdr.sh_offset);
+
+    long pg_l = sysconf(_SC_PAGESIZE);
+    size_t pg = (pg_l > 0) ? (size_t)pg_l : 4096u;
+
+    Elf64_Phdr *loads = NULL;
+    uint32_t load_cnt = 0;
+    ta_imports_view_t imports;
+    memset(&imports, 0, sizeof(imports));
+    bool has_imports = false;
+    ta_errors_view_t errors;
+    memset(&errors, 0, sizeof(errors));
+    bool has_errors = false;
+
+    ta_lib_handle_t *h = calloc(1, sizeof(*h));
+    if (!h) {
+        st = TA_ERR_OUT_OF_MEMORY;
+        goto fail;
+    }
+    memcpy(h->payload_hash, vres.payload_hash, TA_HASH_SIZE);
+
+    /* Keep owned copy of .ta.manifest so handle does not borrow caller's bytes */
+    Elf64_Shdr man_shdr;
+    if (!find_section(bytes, &ehdr, shstrtab, TA_SEC_MANIFEST, &man_shdr)) {
+        st = TA_ERR_MISSING_REQUIRED_SECTION;
+        goto fail;
+    }
+    h->manifest_raw = malloc((size_t)man_shdr.sh_size);
+    if (!h->manifest_raw) { st = TA_ERR_OUT_OF_MEMORY; goto fail; }
+    memcpy(h->manifest_raw, bytes + man_shdr.sh_offset, (size_t)man_shdr.sh_size);
+    st = ta_parse_manifest(h->manifest_raw, (size_t)man_shdr.sh_size, &h->manifest);
+    if (st != TA_OK) goto fail;
+
+    /* Parse .ta.bindings */
+    Elf64_Shdr bind_shdr;
+    if (!find_section(bytes, &ehdr, shstrtab, TA_SEC_BINDINGS, &bind_shdr)) {
+        st = TA_ERR_MISSING_REQUIRED_SECTION;
+        goto fail;
+    }
+    st = ta_parse_bindings(bytes + bind_shdr.sh_offset, (size_t)bind_shdr.sh_size, &h->bindings);
+    if (st != TA_OK) goto fail;
+
+    /* Copy & parse embedded exports for name lookup */
+    if (h->manifest.header.export_count > 0) {
+        h->embedded_exports = calloc(h->manifest.header.export_count, sizeof(embedded_export_rec_t));
+        if (!h->embedded_exports) { st = TA_ERR_OUT_OF_MEMORY; goto fail; }
+        for (uint32_t i = 0; i < h->manifest.header.export_count; ++i) {
+            const ta_export_entry_t *e = &h->manifest.exports[i];
+            if (!e->is_embedded) continue;
+            ta_str_slice_t sec_s;
+            if (!ta_strpool_get(&h->manifest.strings, e->section_name_str, &sec_s)) {
+                st = TA_ERR_INVALID_INDEX; goto fail;
+            }
+            char sec_name[256];
+            if (sec_s.len >= sizeof(sec_name)) { st = TA_ERR_INVALID_INDEX; goto fail; }
+            memcpy(sec_name, sec_s.ptr, sec_s.len);
+            sec_name[sec_s.len] = '\0';
+
+            Elf64_Shdr eshdr;
+            if (!find_section(bytes, &ehdr, shstrtab, sec_name, &eshdr)) {
+                st = TA_ERR_MISSING_REQUIRED_SECTION; goto fail;
+            }
+            embedded_export_rec_t *rec = &h->embedded_exports[h->embedded_export_count];
+            rec->export_idx = i;
+            rec->raw_copy = malloc((size_t)eshdr.sh_size);
+            if (!rec->raw_copy) { st = TA_ERR_OUT_OF_MEMORY; goto fail; }
+            memcpy(rec->raw_copy, bytes + eshdr.sh_offset, (size_t)eshdr.sh_size);
+            st = ta_parse_export_block(rec->raw_copy, (size_t)eshdr.sh_size, &rec->view);
+            if (st != TA_OK) {
+                free(rec->raw_copy);
+                rec->raw_copy = NULL;
+                goto fail;
+            }
+            h->embedded_export_count++;
+        }
+    }
+
+    /* Collect PT_LOAD segments and compute address span */
+    loads = calloc(ehdr.e_phnum ? ehdr.e_phnum : 1u, sizeof(Elf64_Phdr));
+    if (!loads) { st = TA_ERR_OUT_OF_MEMORY; goto fail; }
+
+    uint64_t min_va = UINT64_MAX;
+    uint64_t max_va = 0;
+    for (uint16_t i = 0; i < ehdr.e_phnum; ++i) {
+        Elf64_Phdr ph;
+        memcpy(&ph, bytes + ehdr.e_phoff + (size_t)i * sizeof(Elf64_Phdr), sizeof(ph));
+        if (ph.p_type != PT_LOAD || ph.p_memsz == 0) continue;
+        loads[load_cnt++] = ph;
+        uint64_t s_lo = page_align_down((size_t)ph.p_vaddr, pg);
+        uint64_t s_hi = page_align_up((size_t)(ph.p_vaddr + ph.p_memsz), pg);
+        if (s_lo < min_va) min_va = s_lo;
+        if (s_hi > max_va) max_va = s_hi;
+    }
+    if (load_cnt == 0 || max_va <= min_va) {
+        st = TA_ERR_ELF_FORMAT;
+        goto fail;
+    }
+
+    /* Verify all executable entry RVAs lie strictly inside PF_X PT_LOAD segments */
+    if ((h->manifest.header.flags & TA_MANIFEST_FLAG_HAS_INIT) &&
+        !vaddr_in_segment(h->manifest.header.init_rva, 1, loads, load_cnt, PF_X)) {
+        st = TA_ERR_ELF_OVERLAP_OR_OOB; goto fail;
+    }
+    if ((h->manifest.header.flags & TA_MANIFEST_FLAG_HAS_FINI) &&
+        !vaddr_in_segment(h->manifest.header.fini_rva, 1, loads, load_cnt, PF_X)) {
+        st = TA_ERR_ELF_OVERLAP_OR_OOB; goto fail;
+    }
+    for (uint32_t i = 0; i < h->bindings.header.fn_bind_count; ++i) {
+        const ta_fn_binding_t *fb = &h->bindings.fn_bindings[i];
+        if (fb->export_idx >= h->manifest.header.export_count ||
+            !vaddr_in_segment(fb->code_rva, 1, loads, load_cnt, PF_X)) {
+            st = TA_ERR_INVALID_INDEX; goto fail;
+        }
+    }
+
+    /* Step 5: Map contiguous virtual span and copy PT_LOAD segments (strict W^X) */
+    size_t span = (size_t)(max_va - min_va);
+    void *base = mmap(NULL, span, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (base == MAP_FAILED) {
+        st = TA_ERR_MAP_FAILED;
+        goto fail;
+    }
+    h->map_base = base;
+    h->map_span = span;
+    h->load_bias = (uintptr_t)base - (uintptr_t)min_va;
+
+    for (uint32_t i = 0; i < load_cnt; ++i) {
+        const Elf64_Phdr *ph = &loads[i];
+        size_t seg_lo = page_align_down((size_t)ph->p_vaddr, pg);
+        size_t seg_hi = page_align_up((size_t)(ph->p_vaddr + ph->p_memsz), pg);
+        void *seg_ptr = (void *)(h->load_bias + seg_lo);
+        size_t seg_len = seg_hi - seg_lo;
+
+        if (mprotect(seg_ptr, seg_len, PROT_READ | PROT_WRITE) != 0) {
+            st = TA_ERR_MAP_FAILED; goto fail;
+        }
+        if (ph->p_filesz > 0) {
+            memcpy((void *)(h->load_bias + (uintptr_t)ph->p_vaddr),
+                   bytes + ph->p_offset, (size_t)ph->p_filesz);
+        }
+
+        /* Lock RX and RO segments immediately; RW segments stay RW for relocs/slots */
+        if ((ph->p_flags & PF_X) != 0) {
+            int prot = ((ph->p_flags & PF_R) ? PROT_READ : 0) | PROT_EXEC;
+            if (mprotect(seg_ptr, seg_len, prot) != 0) {
+                st = TA_ERR_MAP_FAILED; goto fail;
+            }
+        } else if ((ph->p_flags & PF_W) == 0) {
+            int prot = (ph->p_flags & PF_R) ? PROT_READ : PROT_NONE;
+            if (mprotect(seg_ptr, seg_len, prot) != 0) {
+                st = TA_ERR_MAP_FAILED; goto fail;
+            }
+        }
+    }
+
+    /* Step 6a: Apply allowed PIC relocations (R_X86_64_RELATIVE only, strictly in RW segments) */
+    for (uint16_t i = 1; i < ehdr.e_shnum; ++i) {
+        Elf64_Shdr sh;
+        memcpy(&sh, bytes + ehdr.e_shoff + (size_t)i * sizeof(Elf64_Shdr), sizeof(sh));
+        if (sh.sh_type != SHT_RELA && sh.sh_type != SHT_REL) continue;
+        if ((sh.sh_flags & SHF_ALLOC) == 0) continue;
+
+        if (sh.sh_type == SHT_REL) {
+            st = TA_ERR_UNSUPPORTED_RELOC; goto fail;
+        }
+        size_t rcnt = (size_t)(sh.sh_size / sizeof(Elf64_Rela));
+        for (size_t r = 0; r < rcnt; ++r) {
+            Elf64_Rela rela;
+            memcpy(&rela, bytes + sh.sh_offset + r * sizeof(Elf64_Rela), sizeof(rela));
+            uint32_t rtype = (uint32_t)ELF64_R_TYPE(rela.r_info);
+            if (rtype == R_X86_64_NONE) continue;
+            if (rtype != R_X86_64_RELATIVE) {
+                st = TA_ERR_UNSUPPORTED_RELOC; goto fail;
+            }
+            if (!vaddr_in_segment(rela.r_offset, 8, loads, load_cnt, PF_W)) {
+                st = TA_ERR_UNSUPPORTED_RELOC; goto fail;
+            }
+            uint64_t val = (uint64_t)(h->load_bias + (uintptr_t)rela.r_addend);
+            memcpy((void *)(h->load_bias + (uintptr_t)rela.r_offset), &val, sizeof(val));
+        }
+    }
+
+    /* Step 6b: Bind .ta.imports -> .ta.import_slots and seal RELRO */
+    Elf64_Shdr imp_shdr;
+    if (find_section(bytes, &ehdr, shstrtab, TA_SEC_IMPORTS, &imp_shdr)) {
+        st = ta_parse_imports(bytes + imp_shdr.sh_offset, (size_t)imp_shdr.sh_size, &imports);
+        if (st != TA_OK) goto fail;
+        has_imports = true;
+    } else if (h->manifest.header.import_lib_count > 0 || h->manifest.header.import_slot_count > 0) {
+        st = TA_ERR_MISSING_REQUIRED_SECTION; goto fail;
+    }
+
+    if (has_imports && imports.header.sym_count > 0) {
+        Elf64_Shdr islot_shdr;
+        if (!find_section(bytes, &ehdr, shstrtab, TA_SEC_IMPORT_SLOTS, &islot_shdr)) {
+            st = TA_ERR_MISSING_REQUIRED_SECTION; goto fail;
+        }
+        uint64_t need_bytes = (uint64_t)h->manifest.header.import_slot_count * 8u;
+        if (islot_shdr.sh_size < need_bytes ||
+            !vaddr_in_segment(islot_shdr.sh_addr, islot_shdr.sh_size, loads, load_cnt, PF_W)) {
+            st = TA_ERR_ELF_OVERLAP_OR_OOB; goto fail;
+        }
+        uint64_t *slots = (uint64_t *)(h->load_bias + (uintptr_t)islot_shdr.sh_addr);
+
+        for (uint32_t li = 0; li < imports.header.lib_count; ++li) {
+            const ta_import_lib_t *lb = &imports.libs[li];
+            ta_str_slice_t alias_s, block_s;
+            if (!ta_strpool_get(&imports.strings, lb->alias_str, &alias_s) ||
+                !ta_strpool_get(&imports.strings, lb->block_str, &block_s)) {
+                st = TA_ERR_INVALID_INDEX; goto fail;
+            }
+
+            const ta_import_provider_t *prov = NULL;
+            if (opts && opts->providers) {
+                for (uint32_t pi = 0; pi < opts->provider_count; ++pi) {
+                    const ta_import_provider_t *cand = &opts->providers[pi];
+                    if (!cand->alias || !cand->block || !cand->api_hash) continue;
+                    if (strlen(cand->alias) == alias_s.len &&
+                        memcmp(cand->alias, alias_s.ptr, alias_s.len) == 0 &&
+                        strlen(cand->block) == block_s.len &&
+                        memcmp(cand->block, block_s.ptr, block_s.len) == 0) {
+                        prov = cand;
+                        break;
+                    }
+                }
+            }
+            if (!prov) {
+                st = TA_ERR_UNRESOLVED_IMPORT; goto fail;
+            }
+            if (memcmp(prov->api_hash, lb->expected_api_hash, TA_HASH_SIZE) != 0) {
+                st = TA_ERR_HASH_MISMATCH; goto fail;
+            }
+
+            for (uint32_t si = 0; si < lb->sym_cnt; ++si) {
+                const ta_import_sym_t *sym = &imports.syms[lb->sym_off + si];
+                if (sym->slot_idx >= h->manifest.header.import_slot_count ||
+                    sym->fn_idx >= prov->fn_count ||
+                    !prov->fn_ptrs || !prov->fn_ptrs[sym->fn_idx]) {
+                    st = TA_ERR_UNRESOLVED_IMPORT; goto fail;
+                }
+                slots[sym->slot_idx] = (uint64_t)(uintptr_t)prov->fn_ptrs[sym->fn_idx];
+            }
+        }
+
+        /* RELRO: seal .ta.import_slots as RO when page-isolated */
+        if ((islot_shdr.sh_addr % pg) == 0 && (islot_shdr.sh_size % pg) == 0) {
+            if (mprotect((void *)(h->load_bias + (uintptr_t)islot_shdr.sh_addr),
+                         (size_t)islot_shdr.sh_size, PROT_READ) != 0) {
+                st = TA_ERR_MAP_FAILED; goto fail;
+            }
+        }
+    }
+
+    /* Step 7: Intern .ta.errors -> .ta.error_slots and seal RELRO */
+    Elf64_Shdr err_shdr;
+    if (find_section(bytes, &ehdr, shstrtab, TA_SEC_ERRORS, &err_shdr)) {
+        st = ta_parse_errors(bytes + err_shdr.sh_offset, (size_t)err_shdr.sh_size, &errors);
+        if (st != TA_OK) goto fail;
+        has_errors = true;
+    } else if (h->manifest.header.error_slot_count > 0) {
+        st = TA_ERR_MISSING_REQUIRED_SECTION; goto fail;
+    }
+
+    if (has_errors && errors.header.entry_count > 0) {
+        if (!opts || !opts->error_registry) {
+            st = TA_ERR_INVALID_ARG; goto fail;
+        }
+        Elf64_Shdr eslot_shdr;
+        if (!find_section(bytes, &ehdr, shstrtab, TA_SEC_ERROR_SLOTS, &eslot_shdr)) {
+            st = TA_ERR_MISSING_REQUIRED_SECTION; goto fail;
+        }
+        uint64_t need_bytes = (uint64_t)h->manifest.header.error_slot_count * 4u;
+        if (eslot_shdr.sh_size < need_bytes ||
+            !vaddr_in_segment(eslot_shdr.sh_addr, eslot_shdr.sh_size, loads, load_cnt, PF_W)) {
+            st = TA_ERR_ELF_OVERLAP_OR_OOB; goto fail;
+        }
+        uint32_t *eslots = (uint32_t *)(h->load_bias + (uintptr_t)eslot_shdr.sh_addr);
+
+        for (uint32_t i = 0; i < errors.header.entry_count; ++i) {
+            const ta_error_key_entry_t *e = &errors.entries[i];
+            if (e->slot_idx >= h->manifest.header.error_slot_count) {
+                st = TA_ERR_INVALID_INDEX; goto fail;
+            }
+            ta_str_slice_t path_s;
+            if (!ta_strpool_get(&errors.strings, e->path_str, &path_s)) {
+                st = TA_ERR_INVALID_INDEX; goto fail;
+            }
+
+            char key_buf[512];
+            if (e->kind == TA_ERR_OWN_EXPORT) {
+                if (e->owner_idx >= h->manifest.header.export_count) {
+                    st = TA_ERR_INVALID_INDEX; goto fail;
+                }
+                const ta_export_entry_t *ex = &h->manifest.exports[e->owner_idx];
+                ta_str_slice_t blk_s;
+                if (!ta_strpool_get(&h->manifest.strings, ex->name_str, &blk_s)) {
+                    st = TA_ERR_INVALID_INDEX; goto fail;
+                }
+                st = ta_error_format_public_key(blk_s.ptr, blk_s.len,
+                                                ex->exec_api_hash,
+                                                path_s.ptr, path_s.len,
+                                                key_buf, sizeof(key_buf));
+                if (st != TA_OK) goto fail;
+            } else if (e->kind == TA_ERR_IMPORTED_API) {
+                if (!has_imports || e->owner_idx >= imports.header.lib_count) {
+                    st = TA_ERR_INVALID_INDEX; goto fail;
+                }
+                const ta_import_lib_t *lb = &imports.libs[e->owner_idx];
+                ta_str_slice_t blk_s;
+                if (!ta_strpool_get(&imports.strings, lb->block_str, &blk_s)) {
+                    st = TA_ERR_INVALID_INDEX; goto fail;
+                }
+                st = ta_error_format_public_key(blk_s.ptr, blk_s.len,
+                                                lb->expected_api_hash,
+                                                path_s.ptr, path_s.len,
+                                                key_buf, sizeof(key_buf));
+                if (st != TA_OK) goto fail;
+            } else { /* TA_ERR_INTERNAL_FILE */
+                st = ta_error_format_internal_key(h->payload_hash,
+                                                  path_s.ptr, path_s.len,
+                                                  key_buf, sizeof(key_buf));
+                if (st != TA_OK) goto fail;
+            }
+
+            uint32_t err_id = 0;
+            st = ta_error_intern(opts->error_registry, key_buf, &err_id);
+            if (st != TA_OK) goto fail;
+            eslots[e->slot_idx] = err_id;
+        }
+
+        /* RELRO: seal .ta.error_slots as RO when page-isolated */
+        if ((eslot_shdr.sh_addr % pg) == 0 && (eslot_shdr.sh_size % pg) == 0) {
+            if (mprotect((void *)(h->load_bias + (uintptr_t)eslot_shdr.sh_addr),
+                         (size_t)eslot_shdr.sh_size, PROT_READ) != 0) {
+                st = TA_ERR_MAP_FAILED; goto fail;
+            }
+        }
+    }
+
+    /* Step 8: Activation (explicit init()) */
+    if (h->manifest.header.flags & TA_MANIFEST_FLAG_HAS_INIT) {
+        uintptr_t fn_addr = h->load_bias + (uintptr_t)h->manifest.header.init_rva;
+        ta_lifecycle_fn_t init_fn = NULL;
+        memcpy(&init_fn, &fn_addr, sizeof(init_fn));
+        uint32_t rc = init_fn();
+        if (rc != 0) {
+            if (out_init_error) *out_init_error = rc;
+            st = TA_ERR_INIT_FAILED;
+            goto fail;
+        }
+    }
+
+    free(loads);
+    ta_imports_view_free(&imports);
+    ta_errors_view_free(&errors);
+    ta_elf_verify_result_free(&vres);
+    *out_handle = h;
+    return TA_OK;
+
+fail:
+    free(loads);
+    ta_imports_view_free(&imports);
+    ta_errors_view_free(&errors);
+    ta_elf_verify_result_free(&vres);
+    handle_destroy_internal(h);
+    return st;
+}
+
+ta_status_t ta_lib_open(const char *path,
+                        const ta_lib_read_opts_t *opts,
+                        ta_lib_handle_t **out_handle,
+                        uint32_t *out_init_error) {
+    if (!path || !out_handle) return TA_ERR_INVALID_ARG;
+    FILE *f = fopen(path, "rb");
+    if (!f) return TA_ERR_IO;
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return TA_ERR_IO; }
+    long sz = ftell(f);
+    if (sz < 0) { fclose(f); return TA_ERR_IO; }
+    if (fseek(f, 0, SEEK_SET) != 0) { fclose(f); return TA_ERR_IO; }
+
+    uint8_t *buf = malloc(sz > 0 ? (size_t)sz : 1u);
+    if (!buf) { fclose(f); return TA_ERR_OUT_OF_MEMORY; }
+    if (sz > 0 && fread(buf, 1, (size_t)sz, f) != (size_t)sz) {
+        free(buf);
+        fclose(f);
+        return TA_ERR_IO;
+    }
+    fclose(f);
+
+    ta_status_t st = ta_lib_read(buf, (size_t)sz, opts, out_handle, out_init_error);
+    free(buf);
+    return st;
+}
+
+static bool find_export_idx(const ta_lib_handle_t *h, const char *export_name,
+                            uint32_t *out_idx) {
+    if (!h || !export_name) return false;
+    size_t nlen = strlen(export_name);
+    for (uint32_t i = 0; i < h->manifest.header.export_count; ++i) {
+        ta_str_slice_t s;
+        if (ta_strpool_get(&h->manifest.strings, h->manifest.exports[i].name_str, &s) &&
+            s.len == nlen && memcmp(s.ptr, export_name, nlen) == 0) {
+            *out_idx = i;
+            return true;
+        }
+    }
+    return false;
+}
+
+void *ta_lib_get_fn(const ta_lib_handle_t *handle,
+                    const char *export_name,
+                    uint32_t fn_idx) {
+    uint32_t exp_idx = 0;
+    if (!find_export_idx(handle, export_name, &exp_idx)) {
+        return NULL;
+    }
+    for (uint32_t i = 0; i < handle->bindings.header.fn_bind_count; ++i) {
+        const ta_fn_binding_t *fb = &handle->bindings.fn_bindings[i];
+        if (fb->export_idx == exp_idx && fb->fn_idx == fn_idx) {
+            return (void *)(handle->load_bias + (uintptr_t)fb->code_rva);
+        }
+    }
+    return NULL;
+}
+
+void *ta_lib_get_fn_by_name(const ta_lib_handle_t *handle,
+                            const char *export_name,
+                            const char *fn_name) {
+    uint32_t exp_idx = 0;
+    if (!fn_name || !find_export_idx(handle, export_name, &exp_idx)) {
+        return NULL;
+    }
+    size_t flen = strlen(fn_name);
+    for (uint32_t i = 0; i < handle->embedded_export_count; ++i) {
+        if (handle->embedded_exports[i].export_idx != exp_idx) continue;
+        const ta_export_view_t *ev = &handle->embedded_exports[i].view;
+        for (uint32_t fi = 0; fi < ev->header.fn_count; ++fi) {
+            ta_str_slice_t s;
+            if (ta_strpool_get(&ev->strings, ev->fns[fi].name_str, &s) &&
+                s.len == flen && memcmp(s.ptr, fn_name, flen) == 0) {
+                return ta_lib_get_fn(handle, export_name, fi);
+            }
+        }
+    }
+    return NULL;
+}
+
+const uint8_t *ta_lib_payload_hash(const ta_lib_handle_t *handle) {
+    return handle ? handle->payload_hash : NULL;
+}
+
+ta_status_t ta_lib_close(ta_lib_handle_t *handle, uint32_t *out_fini_error) {
+    if (out_fini_error) *out_fini_error = 0;
+    if (!handle) return TA_OK;
+
+    if (handle->manifest.header.flags & TA_MANIFEST_FLAG_HAS_FINI) {
+        uintptr_t fn_addr = handle->load_bias + (uintptr_t)handle->manifest.header.fini_rva;
+        ta_lifecycle_fn_t fini_fn = NULL;
+        memcpy(&fini_fn, &fn_addr, sizeof(fini_fn));
+        uint32_t rc = fini_fn();
+        if (out_fini_error) *out_fini_error = rc;
+    }
+
+    handle_destroy_internal(handle);
+    return TA_OK;
+}
