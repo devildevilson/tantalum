@@ -245,6 +245,7 @@ private:
         if (!expect(token_kind::colon, "expected ':' after parameter name")) return params;
         if (match(token_kind::kw_const)) p.is_const = true;
         if (match(token_kind::kw_mut)) p.is_mut = true;
+        if (match(token_kind::kw_move)) p.is_move = true;
         if (match(token_kind::kw_vaargs)) p.is_vaargs = true;
         p.type = parse_type();
         if (p.type && p.type->kind == type_expr_kind::type_kw) {
@@ -333,6 +334,9 @@ private:
       if (check(token_kind::kw_fn)) {
         fn_decl m = parse_fn(d.name, "", "", "", true);
         if (ok()) d.methods.push_back(std::move(m));
+      } else if (check(token_kind::kw_dtor)) {
+        fn_decl m = parse_dtor(d.name);
+        if (ok()) d.methods.push_back(std::move(m));
       } else {
         field_decl f = parse_field_decl();
         if (ok()) d.fields.push_back(std::move(f));
@@ -354,12 +358,16 @@ private:
     if (!expect(token_kind::lbrace, "expected '{' opening impl block")) return;
     skip_semis();
     while (ok() && !check(token_kind::rbrace) && !check(token_kind::eof)) {
-      if (!check(token_kind::kw_fn)) {
-        set_error(cur().loc, "expected 'fn' inside impl block");
+      if (check(token_kind::kw_fn)) {
+        fn_decl m = parse_fn(d.class_name, "", "", "", true);
+        if (ok()) d.methods.push_back(std::move(m));
+      } else if (check(token_kind::kw_dtor)) {
+        fn_decl m = parse_dtor(d.class_name);
+        if (ok()) d.methods.push_back(std::move(m));
+      } else {
+        set_error(cur().loc, "expected 'fn' or 'dtor' inside impl block");
         return;
       }
-      fn_decl m = parse_fn(d.class_name, "", "", "", true);
-      if (ok()) d.methods.push_back(std::move(m));
       skip_semis();
     }
     expect(token_kind::rbrace, "expected '}' closing impl block");
@@ -403,6 +411,25 @@ private:
         set_error(cur().loc, "expected '{' opening function body");
       }
     }
+    return f;
+  }
+
+  fn_decl parse_dtor(const std::string &owner_class) {
+    fn_decl f;
+    f.loc = cur().loc;
+    f.owner_class = owner_class;
+    f.name = "__dtor";
+    f.is_dtor = true;
+    advance(); // 'dtor'
+    if (check(token_kind::lparen)) {
+      f.params = parse_param_list(true);
+      if (!ok()) return f;
+    }
+    if (match(token_kind::colon)) {
+      f.ret_type = parse_type();
+    }
+    f.has_body = true;
+    f.body = parse_block();
     return f;
   }
 
@@ -487,6 +514,11 @@ private:
       t->args.push_back(parse_type());
       return t;
     }
+    if (match(token_kind::kw_shared)) {
+      t->kind = type_expr_kind::shared;
+      t->args.push_back(parse_type());
+      return t;
+    }
     if (match(token_kind::lbrace)) {
       t->kind = type_expr_kind::tuple;
       if (!check(token_kind::rbrace)) {
@@ -564,6 +596,17 @@ private:
       auto s = std::make_unique<stmt>();
       s->kind = stmt_kind::do_block;
       s->loc = loc;
+      s->body = parse_block();
+      return s;
+    }
+
+    if (match(token_kind::kw_with)) {
+      auto s = std::make_unique<stmt>();
+      s->kind = stmt_kind::with_stmt;
+      s->loc = loc;
+      s->name = expect_ident("expected service name after 'with' (e.g. 'allocator')");
+      if (!expect(token_kind::eq, "expected '=' after service name in 'with'")) return s;
+      s->expr1 = parse_expr();
       s->body = parse_block();
       return s;
     }
@@ -803,6 +846,13 @@ private:
   }
 
   expr_ptr parse_unary() {
+    if (match(token_kind::kw_move)) {
+      auto m = std::make_unique<expr>();
+      m->kind = expr_kind::move_expr;
+      m->loc = cur().loc;
+      m->lhs = parse_unary();
+      return m;
+    }
     if (check(token_kind::minus) || check(token_kind::bang)) {
       token op_tok = advance();
       auto u = std::make_unique<expr>();
@@ -909,6 +959,21 @@ private:
       auto e = std::make_unique<expr>();
       e->kind = expr_kind::this_expr;
       e->loc = loc;
+      return e;
+    }
+    if (check(token_kind::kw_unique) || check(token_kind::kw_shared)) {
+      if (peek(1).kind == token_kind::lparen) {
+        auto e = std::make_unique<expr>();
+        e->kind = expr_kind::ident;
+        e->loc = loc;
+        e->text = check(token_kind::kw_unique) ? "unique" : "shared";
+        advance();
+        return e;
+      }
+      auto e = std::make_unique<expr>();
+      e->kind = expr_kind::type_value;
+      e->loc = loc;
+      e->target_type = parse_type();
       return e;
     }
     if (check(token_kind::kw_view) || check(token_kind::kw_array) || check(token_kind::kw_variant)) {

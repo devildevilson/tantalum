@@ -31,8 +31,9 @@ enum class type_expr_kind {
   view,     // view(T) or view(mut T)
   array,    // array(T, N)
   applied,  // my_box(i32), ring(T, N), container(i32)
-  variant,  // variant(T, error)
-  unique    // unique T
+  variant,    // variant(T, error)
+  unique,     // unique T
+  shared      // shared T
 };
 
 struct type_arg {
@@ -60,6 +61,7 @@ enum class expr_kind {
   this_expr,
   tuple_lit,  // {e1, e2}
   unary,      // -e, !e
+  move_expr,  // move x
   binary,     // a + b, a == b, ...
   is_type,    // a is f64, a is number, T is my_iface
   type_value, // view(mut i32), array(i32, 4), etc. passed as `type` argument
@@ -94,6 +96,7 @@ enum class stmt_kind {
   for_range,     // for i in start..end { ... } or ..=
   for_each,      // for x in view_expr { ... } or for const x in tup { ... }
   do_block,      // do { ... }
+  with_stmt,     // with allocator = impl { ... }
   break_stmt,
   continue_stmt
 };
@@ -127,6 +130,7 @@ struct param_decl {
   source_loc loc;
   std::string name;
   bool is_mut = false;
+  bool is_move = false;
   bool is_const = false;
   bool is_type_param = false;
   bool is_vaargs = false;
@@ -153,6 +157,7 @@ struct fn_decl {
   type_ptr ret_type;         // nullptr => unit
   std::vector<stmt_ptr> body;
   bool has_body = true;
+  bool is_dtor = false;
 };
 
 struct interface_decl {

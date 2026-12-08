@@ -97,7 +97,19 @@ struct var_binding {
   double const_float = 0.0;
   bool is_const_bool = false;
   bool const_bool = false;
+  bool is_moved = false;
+  bool is_borrow_param = false;
+  bool is_narrow_alias = false;
+  std::string narrow_origin_name;
 };
+
+static var_binding make_var_binding(uint32_t tid, bool is_mut = false, bool is_borrow_param = false) {
+  var_binding vb{};
+  vb.type_id = tid;
+  vb.is_mut = is_mut;
+  vb.is_borrow_param = is_borrow_param;
+  return vb;
+}
 
 class analyzer {
 public:
@@ -258,6 +270,10 @@ public:
       }
     }
 
+    // 5.5. Compute transitive drop/move properties (dtor, unique, shared) and validate shared T
+    recompute_all_drop_props();
+    if (!validate_shared_types()) return std::move(res_);
+
     // 6. Apply re-exports inside `export v1 abi(std) { detail::helper | my_class }`
     for (const auto &rx : ast_.reexports) {
       auto fit = fn_by_name_.find(rx.target_name);
@@ -387,6 +403,13 @@ private:
   std::vector<sem_param> cur_fn_params_;
   std::unordered_map<std::string, uint32_t> cur_ct_types_;
   std::unordered_map<std::string, ct_const_val> cur_ct_consts_;
+  struct active_with_alloc {
+    uint32_t tid = 0;
+    uint32_t ret_tid = 0;
+    std::string alloc_sym;
+    std::string free_sym;
+  };
+  std::vector<active_with_alloc> with_alloc_stack_;
   std::vector<std::unordered_map<std::string, var_binding>> scopes_;
 
   bool ok() const { return res_.error.empty(); }
@@ -465,6 +488,11 @@ private:
     }
     t.name += "}";
     compute_struct_layout(t);
+    for (uint32_t et : elem_tids) {
+      if (res_.types[et].needs_drop) t.needs_drop = true;
+      if (res_.types[et].drop_has_error) t.drop_has_error = true;
+      if (res_.types[et].is_move_only) t.is_move_only = true;
+    }
     uint32_t id = static_cast<uint32_t>(res_.types.size());
     res_.types.push_back(std::move(t));
     return id;
@@ -510,9 +538,144 @@ private:
     uint32_t stride = round_up(esz, eal);
     t.align = eal;
     t.size = static_cast<uint32_t>(stride * len);
+    if (len > 0) {
+      t.needs_drop = res_.types[elem_tid].needs_drop;
+      t.drop_has_error = res_.types[elem_tid].drop_has_error;
+    }
+    t.is_move_only = res_.types[elem_tid].is_move_only;
     uint32_t id = static_cast<uint32_t>(res_.types.size());
     res_.types.push_back(std::move(t));
     return id;
+  }
+
+  uint32_t intern_unique_type(uint32_t elem_tid) {
+    for (uint32_t i = 0; i < res_.types.size(); ++i) {
+      if (res_.types[i].kind == sem_type_kind::unique_t &&
+          res_.types[i].elem_type_id == elem_tid) {
+        return i;
+      }
+    }
+    sem_type t;
+    t.kind = sem_type_kind::unique_t;
+    t.elem_type_id = elem_tid;
+    t.name = "unique " + res_.types[elem_tid].name;
+    t.size = 16;
+    t.align = 8;
+    t.needs_drop = true;
+    t.drop_has_error = res_.types[elem_tid].drop_has_error;
+    t.is_move_only = true;
+    uint32_t id = static_cast<uint32_t>(res_.types.size());
+    res_.types.push_back(std::move(t));
+    return id;
+  }
+
+  uint32_t intern_shared_type(uint32_t elem_tid, source_loc loc) {
+    if (res_.types[elem_tid].drop_has_error) {
+      fail(loc, "shared " + res_.types[elem_tid].name +
+                " is forbidden because destructor can return 'error'; use 'unique' instead");
+      return tid_unit_;
+    }
+    for (uint32_t i = 0; i < res_.types.size(); ++i) {
+      if (res_.types[i].kind == sem_type_kind::shared_t &&
+          res_.types[i].elem_type_id == elem_tid) {
+        return i;
+      }
+    }
+    const auto &elem = res_.types[elem_tid];
+    uint32_t eal = elem.align ? elem.align : 1u;
+    uint32_t blk_align = (eal > 8u) ? eal : 8u;
+    uint32_t payload_off = round_up(16u, eal);
+    uint32_t blk_size = round_up(payload_off + elem.size, blk_align);
+
+    sem_type t;
+    t.kind = sem_type_kind::shared_t;
+    t.elem_type_id = elem_tid;
+    t.name = "shared " + elem.name;
+    t.size = 8;
+    t.align = 8;
+    t.shared_payload_off = payload_off;
+    t.shared_block_size = blk_size;
+    t.shared_block_align = blk_align;
+    t.needs_drop = true;
+    t.drop_has_error = false;
+    t.is_move_only = true;
+    uint32_t id = static_cast<uint32_t>(res_.types.size());
+    res_.types.push_back(std::move(t));
+    return id;
+  }
+
+  void recompute_all_drop_props() {
+    bool changed = true;
+    while (changed) {
+      changed = false;
+      for (auto &t : res_.types) {
+        bool nd = t.needs_drop;
+        bool de = t.drop_has_error;
+        bool mo = t.is_move_only;
+        switch (t.kind) {
+          case sem_type_kind::class_t:
+            nd = !t.dtor_symbol.empty();
+            de = t.dtor_returns_error;
+            mo = !t.dtor_symbol.empty();
+            for (const auto &f : t.fields) {
+              nd = nd || res_.types[f.type_id].needs_drop;
+              de = de || res_.types[f.type_id].drop_has_error;
+              mo = mo || res_.types[f.type_id].is_move_only;
+            }
+            break;
+          case sem_type_kind::tuple_t:
+            nd = de = mo = false;
+            for (const auto &f : t.fields) {
+              nd = nd || res_.types[f.type_id].needs_drop;
+              de = de || res_.types[f.type_id].drop_has_error;
+              mo = mo || res_.types[f.type_id].is_move_only;
+            }
+            break;
+          case sem_type_kind::array_t:
+            nd = (t.array_len > 0) && res_.types[t.elem_type_id].needs_drop;
+            de = (t.array_len > 0) && res_.types[t.elem_type_id].drop_has_error;
+            mo = res_.types[t.elem_type_id].is_move_only;
+            break;
+          case sem_type_kind::variant_t:
+            nd = de = mo = false;
+            for (uint32_t atid : t.variant_alts) {
+              nd = nd || res_.types[atid].needs_drop;
+              de = de || res_.types[atid].drop_has_error;
+              mo = mo || res_.types[atid].is_move_only;
+            }
+            break;
+          case sem_type_kind::unique_t:
+            nd = true;
+            de = res_.types[t.elem_type_id].drop_has_error;
+            mo = true;
+            break;
+          case sem_type_kind::shared_t:
+            nd = true;
+            de = false;
+            mo = true;
+            break;
+          default:
+            break;
+        }
+        if (nd != t.needs_drop || de != t.drop_has_error || mo != t.is_move_only) {
+          t.needs_drop = nd;
+          t.drop_has_error = de;
+          t.is_move_only = mo;
+          changed = true;
+        }
+      }
+    }
+  }
+
+  bool validate_shared_types() {
+    for (const auto &t : res_.types) {
+      if (t.kind == sem_type_kind::shared_t && res_.types[t.elem_type_id].drop_has_error) {
+        fail({}, "shared " + res_.types[t.elem_type_id].name +
+                 " is forbidden because destructor can return 'error'; use 'unique' instead");
+        return false;
+      }
+    }
+    return true;
   }
 
   bool is_homogeneous_tuple(const sem_type &t, uint32_t &out_elem_tid) const {
@@ -577,6 +740,11 @@ private:
     t.variant_payload_size = max_psize;
     t.align = total_align;
     t.size = total_size;
+    for (uint32_t atid : alts) {
+      if (res_.types[atid].needs_drop) t.needs_drop = true;
+      if (res_.types[atid].drop_has_error) t.drop_has_error = true;
+      if (res_.types[atid].is_move_only) t.is_move_only = true;
+    }
 
     uint32_t id = static_cast<uint32_t>(res_.types.size());
     res_.types.push_back(std::move(t));
@@ -959,6 +1127,7 @@ private:
       if (!verify_class_implements_by_name(canon, iname, tmpl->loc)) return tid_unit_;
     }
 
+    recompute_all_drop_props();
     return tid;
   }
 
@@ -1040,8 +1209,17 @@ private:
     }
 
     if (te->kind == type_expr_kind::unique && te->args.size() == 1) {
-      // abi(std) unique T = { ptr : pointer, deleter : pointer }
-      return intern_tuple_type({tid_ptr_, tid_ptr_});
+      uint32_t elem_tid = resolve_type(te->args[0].get(), self_class, param_types, depth + 1,
+                                       local_types, local_usings, eff_ct_types, eff_ct_consts);
+      if (!ok()) return tid_unit_;
+      return intern_unique_type(elem_tid);
+    }
+
+    if (te->kind == type_expr_kind::shared && te->args.size() == 1) {
+      uint32_t elem_tid = resolve_type(te->args[0].get(), self_class, param_types, depth + 1,
+                                       local_types, local_usings, eff_ct_types, eff_ct_consts);
+      if (!ok()) return tid_unit_;
+      return intern_shared_type(elem_tid, te->loc);
     }
 
     if (te->kind == type_expr_kind::named) {
@@ -1182,6 +1360,26 @@ private:
         uint32_t ltid = static_cast<uint32_t>(res_.types.size());
         res_.types.push_back(std::move(stype));
         wire_to_local[wtid] = ltid;
+      } else if (wt.kind == TA_TYPE_KIND_UNIQUE) {
+        sem_type stype;
+        stype.kind = sem_type_kind::unique_t;
+        stype.size = 16;
+        stype.align = 8;
+        stype.needs_drop = true;
+        stype.is_move_only = true;
+        uint32_t ltid = static_cast<uint32_t>(res_.types.size());
+        res_.types.push_back(std::move(stype));
+        wire_to_local[wtid] = ltid;
+      } else if (wt.kind == TA_TYPE_KIND_SHARED) {
+        sem_type stype;
+        stype.kind = sem_type_kind::shared_t;
+        stype.size = 8;
+        stype.align = 8;
+        stype.needs_drop = true;
+        stype.is_move_only = true;
+        uint32_t ltid = static_cast<uint32_t>(res_.types.size());
+        res_.types.push_back(std::move(stype));
+        wire_to_local[wtid] = ltid;
       }
     }
 
@@ -1230,6 +1428,34 @@ private:
         res_.types[ltid] = res_.types[canon_tid];
         continue;
       }
+      if (wt.kind == TA_TYPE_KIND_UNIQUE) {
+        uint32_t etid = 0;
+        if (!map_wire_tid(wt.elem_type_id, etid)) {
+          ta_export_view_free(&view);
+          fail(imp.loc, "unsupported unique element type in imported .taexp");
+          return false;
+        }
+        uint32_t canon_tid = intern_unique_type(etid);
+        wire_to_local[TA_TYPE_USER_BASE + i] = canon_tid;
+        res_.types[ltid] = res_.types[canon_tid];
+        continue;
+      }
+      if (wt.kind == TA_TYPE_KIND_SHARED) {
+        uint32_t etid = 0;
+        if (!map_wire_tid(wt.elem_type_id, etid)) {
+          ta_export_view_free(&view);
+          fail(imp.loc, "unsupported shared element type in imported .taexp");
+          return false;
+        }
+        uint32_t canon_tid = intern_shared_type(etid, imp.loc);
+        if (!ok()) {
+          ta_export_view_free(&view);
+          return false;
+        }
+        wire_to_local[TA_TYPE_USER_BASE + i] = canon_tid;
+        res_.types[ltid] = res_.types[canon_tid];
+        continue;
+      }
       for (uint32_t k = 0; k < wt.field_count; ++k) {
         uint32_t ftid = 0;
         if (!map_wire_tid(wt.fields[k].type_id, ftid)) {
@@ -1274,7 +1500,8 @@ private:
           return false;
         }
         sf.params.push_back({"p" + std::to_string(p), ptid,
-                             wf.params[p].pass_mode == TA_PASS_MUT_BORROW, false});
+                             wf.params[p].pass_mode == TA_PASS_MUT_BORROW,
+                             wf.params[p].pass_mode == TA_PASS_MOVE, false});
       }
 
       size_t idx = res_.functions.size();
@@ -1472,18 +1699,24 @@ private:
 
       bool has_explicit_this = !f.params.empty() && f.params[0].is_this;
       if (!local_owner.empty() && !has_explicit_this) {
-        sf.params.push_back({"this", mod_types.at(local_owner), true, true});
+        sf.params.push_back({"this", mod_types.at(local_owner), true, false, true});
       }
 
       std::unordered_map<std::string, uint32_t> pmap;
       for (const auto &p : f.params) {
         uint32_t pt = resolve_type(p.type.get(), local_owner, &pmap, 0, &mod_types, &mod_usings);
         if (!ok()) return false;
-        sf.params.push_back({p.name, pt, p.is_mut, p.is_this});
+        sf.params.push_back({p.name, pt, p.is_mut, p.is_move, p.is_this});
         pmap[p.name] = pt;
       }
       sf.ret_type_id = resolve_type(f.ret_type.get(), local_owner, &pmap, 0, &mod_types, &mod_usings);
       if (!ok()) return false;
+
+      if (f.is_dtor && !local_owner.empty()) {
+        auto &ct = res_.types[mod_types.at(local_owner)];
+        ct.dtor_symbol = sf.elf_symbol;
+        ct.dtor_returns_error = (sf.ret_type_id == tid_err_);
+      }
 
       size_t idx = res_.functions.size();
       res_.functions.push_back(std::move(sf));
@@ -1530,7 +1763,8 @@ private:
       fail({}, "cannot export '" + ctx_name + "' using class '" + t.name + "' with abi(native)");
       return false;
     }
-    if (t.kind == sem_type_kind::view_t || t.kind == sem_type_kind::array_t) {
+    if (t.kind == sem_type_kind::view_t || t.kind == sem_type_kind::array_t ||
+        t.kind == sem_type_kind::unique_t || t.kind == sem_type_kind::shared_t) {
       return check_type_exportable(t.elem_type_id, ctx_name, seen);
     }
     if (t.kind == sem_type_kind::variant_t) {
@@ -1701,7 +1935,7 @@ private:
 
     bool has_explicit_this = !f.params.empty() && f.params[0].is_this;
     if (!has_explicit_this) {
-      sf.params.push_back({"this", named_types_.at(owner_class), true, true});
+      sf.params.push_back({"this", named_types_.at(owner_class), true, false, true});
     }
 
     std::unordered_map<std::string, uint32_t> pmap;
@@ -1709,12 +1943,30 @@ private:
       uint32_t pt = resolve_type(p.type.get(), owner_class, &pmap, 0, nullptr, nullptr,
                                  &ct_types, &ct_consts);
       if (!ok()) return false;
-      sf.params.push_back({p.name, pt, p.is_mut, p.is_this});
+      sf.params.push_back({p.name, pt, p.is_mut, p.is_move, p.is_this});
       pmap[p.name] = pt;
     }
     sf.ret_type_id = resolve_type(f.ret_type.get(), owner_class, &pmap, 0, nullptr, nullptr,
                                   &ct_types, &ct_consts);
     if (!ok()) return false;
+
+    if (f.is_dtor) {
+      if (sf.params.size() != 1 || !sf.params[0].is_this || !sf.params[0].is_mut) {
+        fail(f.loc, "dtor must take only optional 'this : mut self'");
+        return false;
+      }
+      if (sf.ret_type_id != tid_unit_ && sf.ret_type_id != tid_err_) {
+        fail(f.loc, "dtor return type must be omitted (unit) or 'error'");
+        return false;
+      }
+      auto &ct = res_.types[named_types_.at(owner_class)];
+      if (!ct.dtor_symbol.empty()) {
+        fail(f.loc, "duplicate dtor for class '" + owner_class + "'");
+        return false;
+      }
+      ct.dtor_symbol = sf.elf_symbol;
+      ct.dtor_returns_error = (sf.ret_type_id == tid_err_);
+    }
 
     size_t idx = res_.functions.size();
     res_.functions.push_back(std::move(sf));
@@ -1746,18 +1998,40 @@ private:
     // Implicit `this : mut self` for methods inside `class` that omit explicit `this`
     bool has_explicit_this = !f.params.empty() && f.params[0].is_this;
     if (!owner_class.empty() && !has_explicit_this) {
-      sf.params.push_back({"this", named_types_.at(owner_class), true, true});
+      sf.params.push_back({"this", named_types_.at(owner_class), true, false, true});
     }
 
     std::unordered_map<std::string, uint32_t> pmap;
     for (const auto &p : f.params) {
       uint32_t pt = resolve_type(p.type.get(), owner_class, &pmap);
       if (!ok()) return false;
-      sf.params.push_back({p.name, pt, p.is_mut, p.is_this});
+      sf.params.push_back({p.name, pt, p.is_mut, p.is_move, p.is_this});
       pmap[p.name] = pt;
     }
     sf.ret_type_id = resolve_type(f.ret_type.get(), owner_class, &pmap);
     if (!ok()) return false;
+
+    if (f.is_dtor) {
+      if (owner_class.empty()) {
+        fail(f.loc, "dtor must be declared inside a class or impl block");
+        return false;
+      }
+      if (sf.params.size() != 1 || !sf.params[0].is_this || !sf.params[0].is_mut) {
+        fail(f.loc, "dtor must take only optional 'this : mut self'");
+        return false;
+      }
+      if (sf.ret_type_id != tid_unit_ && sf.ret_type_id != tid_err_) {
+        fail(f.loc, "dtor return type must be omitted (unit) or 'error'");
+        return false;
+      }
+      auto &ct = res_.types[named_types_.at(owner_class)];
+      if (!ct.dtor_symbol.empty()) {
+        fail(f.loc, "duplicate dtor for class '" + owner_class + "'");
+        return false;
+      }
+      ct.dtor_symbol = sf.elf_symbol;
+      ct.dtor_returns_error = (sf.ret_type_id == tid_err_);
+    }
 
     size_t idx = res_.functions.size();
     res_.functions.push_back(std::move(sf));
@@ -2016,6 +2290,7 @@ private:
           return false;
         }
         if (p.is_mut && !check_lvalue_mutable(ae)) return false;
+        if (p.is_move && !check_value_consumed(ae, ai.type_id)) return false;
         param_types[p.name] = ai.type_id;
         arg_checked[i] = true;
       }
@@ -2073,6 +2348,7 @@ private:
         return false;
       }
       if (p.is_mut && !check_lvalue_mutable(ae)) return false;
+      if (p.is_move && !check_value_consumed(ae, ai.type_id)) return false;
       param_types[p.name] = pt;
       arg_checked[i] = true;
     }
@@ -2091,10 +2367,11 @@ private:
         rt_indices.push_back(UINT32_MAX); // sentinel: packed from va_arg_start..
         rt_is_mut.push_back(false);
       } else {
+        bool by_ptr = p.is_mut || (!p.is_move && res_.types[pt].is_move_only);
         rt_indices.push_back(static_cast<uint32_t>(arg_start[i]));
-        rt_is_mut.push_back(p.is_mut);
+        rt_is_mut.push_back(by_ptr);
       }
-      rt_params.push_back({p.name, pt, p.is_mut, p.is_this});
+      rt_params.push_back({p.name, pt, p.is_mut, p.is_move, p.is_this});
       key += "P" + std::to_string(pt) + ",";
     }
 
@@ -2128,6 +2405,178 @@ private:
     return true;
   }
 
+  // ---- Ownership, drop_effect & allocator service helpers ----
+
+  bool resolve_allocator_service(source_loc loc) {
+    if (!res_.alloc_fn_sym.empty() && !res_.free_fn_sym.empty()) return true;
+
+    size_t alloc_idx = SIZE_MAX;
+    size_t free_idx = SIZE_MAX;
+
+    auto try_pair = [&](const std::string &a_name, const std::string &f_name) -> bool {
+      auto ait = fn_by_name_.find(a_name);
+      auto fit = fn_by_name_.find(f_name);
+      if (ait != fn_by_name_.end() && fit != fn_by_name_.end()) {
+        alloc_idx = ait->second;
+        free_idx = fit->second;
+        return true;
+      }
+      return false;
+    };
+
+    if (!try_pair("alloc::allocate", "alloc::free")) {
+      for (const auto &[k, idx] : fn_by_name_) {
+        const std::string suf = "::allocate";
+        if (k.size() > suf.size() && k.compare(k.size() - suf.size(), suf.size(), suf) == 0) {
+          std::string pfx = k.substr(0, k.size() - suf.size());
+          if (try_pair(k, pfx + "::free")) break;
+        }
+      }
+    }
+    if (alloc_idx == SIZE_MAX) {
+      try_pair("allocate", "free");
+    }
+
+    if (alloc_idx == SIZE_MAX || free_idx == SIZE_MAX) {
+      fail(loc, "heap allocation (unique/shared) requires an allocator service exporting "
+                "allocate(usize, usize) : variant(pointer, error) and free(pointer, usize, usize) : error");
+      return false;
+    }
+
+    auto &af = res_.functions[alloc_idx];
+    auto &ff = res_.functions[free_idx];
+
+    bool alloc_ok = (af.params.size() == 2 &&
+                     af.params[0].type_id == tid_usize_ && !af.params[0].is_mut &&
+                     af.params[1].type_id == tid_usize_ && !af.params[1].is_mut &&
+                     res_.types[af.ret_type_id].kind == sem_type_kind::variant_t &&
+                     res_.types[af.ret_type_id].variant_alts.size() == 2 &&
+                     find_variant_alt(af.ret_type_id, tid_ptr_) >= 0 &&
+                     find_variant_alt(af.ret_type_id, tid_err_) >= 0);
+    if (!alloc_ok) {
+      fail(loc, "allocator 'allocate' signature must be (usize, usize) : variant(pointer, error)");
+      return false;
+    }
+
+    bool free_ok = (ff.params.size() == 3 &&
+                    ff.params[0].type_id == tid_ptr_ && !ff.params[0].is_mut &&
+                    ff.params[1].type_id == tid_usize_ && !ff.params[1].is_mut &&
+                    ff.params[2].type_id == tid_usize_ && !ff.params[2].is_mut &&
+                    ff.ret_type_id == tid_err_);
+    if (!free_ok) {
+      fail(loc, "allocator 'free' signature must be (pointer, usize, usize) : error");
+      return false;
+    }
+
+    af.is_used = true;
+    ff.is_used = true;
+    res_.alloc_fn_sym = af.elf_symbol;
+    res_.free_fn_sym = ff.elf_symbol;
+    res_.alloc_ret_tid = af.ret_type_id;
+    return true;
+  }
+
+  bool check_fn_allows_drop_error(uint32_t tid, source_loc loc) {
+    if (!res_.types[tid].drop_has_error) return true;
+    if (cur_is_test_) return true;
+    if (cur_ret_type_ == tid_err_) return true;
+    if (res_.types[cur_ret_type_].kind == sem_type_kind::variant_t &&
+        find_variant_alt(cur_ret_type_, tid_err_) >= 0) {
+      return true;
+    }
+    fail(loc, "value of type '" + res_.types[tid].name +
+              "' has fallible destructor (dtor : error), but enclosing function returns '" +
+              res_.types[cur_ret_type_].name + "' instead of 'error' or 'variant(..., error)'");
+    return false;
+  }
+
+  void mark_var_moved(const std::string &name) {
+    for (size_t si = scopes_.size(); si > 0; --si) {
+      auto fit = scopes_[si - 1].find(name);
+      if (fit != scopes_[si - 1].end()) {
+        fit->second.is_moved = true;
+        if (fit->second.is_narrow_alias && !fit->second.narrow_origin_name.empty()) {
+          std::string orig = fit->second.narrow_origin_name;
+          for (size_t oj = si - 1; oj > 0; --oj) {
+            auto ofit = scopes_[oj - 1].find(orig);
+            if (ofit != scopes_[oj - 1].end()) {
+              ofit->second.is_moved = true;
+              break;
+            }
+          }
+        }
+        return;
+      }
+    }
+  }
+
+  bool check_value_consumed(const expr *e, uint32_t tid) {
+    if (!e || !res_.types[tid].is_move_only) return true;
+    if (e->kind == expr_kind::ident) {
+      fail(e->loc, "type '" + res_.types[tid].name +
+                   "' is move-only; use 'move " + e->text + "' to transfer ownership");
+      return false;
+    }
+    if (e->kind == expr_kind::field || e->kind == expr_kind::index) {
+      fail(e->loc, "cannot move out of field or element of move-only type '" +
+                   res_.types[tid].name + "'");
+      return false;
+    }
+    return true;
+  }
+
+  using moved_snapshot = std::vector<std::unordered_map<std::string, bool>>;
+
+  moved_snapshot capture_moved() const {
+    moved_snapshot snap;
+    snap.reserve(scopes_.size());
+    for (const auto &sc : scopes_) {
+      std::unordered_map<std::string, bool> m;
+      for (const auto &[k, v] : sc) m[k] = v.is_moved;
+      snap.push_back(std::move(m));
+    }
+    return snap;
+  }
+
+  void restore_moved(const moved_snapshot &snap) {
+    for (size_t i = 0; i < snap.size() && i < scopes_.size(); ++i) {
+      for (const auto &[k, mv] : snap[i]) {
+        auto it = scopes_[i].find(k);
+        if (it != scopes_[i].end()) it->second.is_moved = mv;
+      }
+    }
+  }
+
+  void merge_moved_or(const moved_snapshot &a, const moved_snapshot &b) {
+    for (size_t i = 0; i < scopes_.size(); ++i) {
+      for (auto &[k, vb] : scopes_[i]) {
+        bool ma = (i < a.size() && a[i].count(k)) ? a[i].at(k) : false;
+        bool mb = (i < b.size() && b[i].count(k)) ? b[i].at(k) : false;
+        vb.is_moved = ma || mb;
+      }
+    }
+  }
+
+  static bool block_always_exits(const std::vector<stmt_ptr> &stmts) {
+    for (const auto &s : stmts) {
+      if (s->kind == stmt_kind::return_stmt || s->kind == stmt_kind::break_stmt ||
+          s->kind == stmt_kind::continue_stmt) {
+        return true;
+      }
+      if (s->kind == stmt_kind::if_stmt && !s->else_body.empty()) {
+        if (block_always_exits(s->body) && block_always_exits(s->else_body)) return true;
+      }
+      if (s->kind == stmt_kind::match_stmt && !s->match_arms.empty()) {
+        bool all_exit = true;
+        for (const auto &arm : s->match_arms) {
+          if (!block_always_exits(arm.body)) { all_exit = false; break; }
+        }
+        if (all_exit) return true;
+      }
+    }
+    return false;
+  }
+
   // ---- Body type checking & constant folding ----
 
   var_binding *lookup_var(const std::string &name) {
@@ -2152,6 +2601,7 @@ private:
 
     scopes_.clear();
     scopes_.emplace_back();
+    with_alloc_stack_.clear();
     // Inject compile-time `const` template parameters as constant immutable bindings
     for (const auto &[cname, cv] : cur_ct_consts_) {
       var_binding vb{};
@@ -2164,7 +2614,9 @@ private:
       scopes_.back()[cname] = vb;
     }
     for (const auto &p : params) {
-      scopes_.back()[p.name] = {p.type_id, p.is_mut, false, 0, false, 0.0, false, false};
+      bool is_borrow = p.is_this || p.is_mut || (!p.is_move && res_.types[p.type_id].is_move_only);
+      if (p.is_move && !check_fn_allows_drop_error(p.type_id, {})) return false;
+      scopes_.back()[p.name] = make_var_binding(p.type_id, p.is_mut, is_borrow);
     }
 
     if (body) {
@@ -2200,11 +2652,11 @@ private:
                        res_.types[expected].name + ", got " + res_.types[ei.type_id].name);
           return false;
         }
+        if (!check_value_consumed(s->expr1.get(), ei.type_id)) return false;
         uint32_t vtid = has_explicit ? expected : ei.type_id;
+        if (!check_fn_allows_drop_error(vtid, s->loc)) return false;
         res_.fn_stmt_info[cur_fn_sym_][s].var_type_id = vtid;
-        var_binding vb{};
-        vb.type_id = vtid;
-        vb.is_mut = s->is_mut;
+        var_binding vb = make_var_binding(vtid, s->is_mut);
         if (!s->is_mut) {
           vb.is_const_int = ei.is_const_int;
           vb.const_int = ei.const_int;
@@ -2220,6 +2672,7 @@ private:
       case stmt_kind::tuple_destr: {
         expr_info ei = check_expr(s->expr1.get(), UINT32_MAX);
         if (!ok()) return false;
+        if (!check_value_consumed(s->expr1.get(), ei.type_id)) return false;
         const auto &tt = res_.types[ei.type_id];
         if (tt.kind != sem_type_kind::tuple_t && tt.kind != sem_type_kind::class_t) {
           fail(s->loc, "cannot destructure non-tuple/non-class type " + tt.name);
@@ -2232,9 +2685,10 @@ private:
         stmt_info si;
         for (size_t i = 0; i < s->names.size(); ++i) {
           uint32_t ft = tt.fields[i].type_id;
+          if (!check_fn_allows_drop_error(ft, s->loc)) return false;
           si.destr_type_ids.push_back(ft);
           if (s->names[i] != "_") {
-            scopes_.back()[s->names[i]] = {ft, false, false, 0, false, 0.0, false, false};
+            scopes_.back()[s->names[i]] = make_var_binding(ft, false);
           }
         }
         res_.fn_stmt_info[cur_fn_sym_][s] = std::move(si);
@@ -2242,16 +2696,35 @@ private:
       }
 
       case stmt_kind::assign: {
-        if (!check_lvalue_mutable(s->expr1.get())) return false;
-        expr_info li = check_expr(s->expr1.get(), UINT32_MAX);
+        // Allow re-assigning a previously moved `mut` local variable `x = new_val`
+        var_binding *reinit_vb = nullptr;
+        if (s->expr1->kind == expr_kind::ident) {
+          auto *vb = lookup_var(s->expr1->text);
+          if (vb && vb->is_mut && vb->is_moved) {
+            reinit_vb = vb;
+          }
+        }
+        uint32_t lhs_tid = 0;
+        if (reinit_vb) {
+          lhs_tid = reinit_vb->type_id;
+          expr_info li{};
+          li.type_id = lhs_tid;
+          record_expr(s->expr1.get(), li);
+        } else {
+          if (!check_lvalue_mutable(s->expr1.get())) return false;
+          expr_info li = check_expr(s->expr1.get(), UINT32_MAX);
+          if (!ok()) return false;
+          lhs_tid = li.type_id;
+        }
+        expr_info ri = check_expr(s->expr2.get(), lhs_tid);
         if (!ok()) return false;
-        expr_info ri = check_expr(s->expr2.get(), li.type_id);
-        if (!ok()) return false;
-        if (!types_assignable(ri.type_id, li.type_id)) {
-          fail(s->loc, "type mismatch in assignment: " + res_.types[li.type_id].name +
+        if (!types_assignable(ri.type_id, lhs_tid)) {
+          fail(s->loc, "type mismatch in assignment: " + res_.types[lhs_tid].name +
                        " vs " + res_.types[ri.type_id].name);
           return false;
         }
+        if (!check_value_consumed(s->expr2.get(), ri.type_id)) return false;
+        if (reinit_vb) reinit_vb->is_moved = false;
         return true;
       }
 
@@ -2278,6 +2751,7 @@ private:
                        ", got " + res_.types[ei.type_id].name);
           return false;
         }
+        if (!check_value_consumed(s->expr1.get(), ei.type_id)) return false;
         return true;
       }
 
@@ -2303,6 +2777,7 @@ private:
           }
         }
         // Flow-sensitive variant narrowing on `if v is T { ... } else { ... }`!
+        moved_snapshot before_if = capture_moved();
         if (ci.is_runtime_variant_is && s->expr1->kind == expr_kind::is_type &&
             s->expr1->lhs && s->expr1->lhs->kind == expr_kind::ident) {
           std::string vname = s->expr1->lhs->text;
@@ -2310,6 +2785,9 @@ private:
           const auto &vt = res_.types[vtid];
           uint32_t alt_idx = ci.variant_alt_index;
           uint32_t alt_tid = vt.variant_alts[alt_idx];
+          auto *orig_vb = lookup_var(vname);
+          bool orig_mut = orig_vb ? orig_vb->is_mut : false;
+          bool orig_borrow = orig_vb ? orig_vb->is_borrow_param : false;
 
           stmt_info si;
           si.narrow_var = vname;
@@ -2319,13 +2797,23 @@ private:
 
           // Check then-branch with `vname` narrowed to `alt_tid`
           scopes_.emplace_back();
-          scopes_.back()[vname] = {alt_tid, false, false, 0, false, 0.0, false, false};
+          var_binding nvb = make_var_binding(alt_tid, orig_mut, orig_borrow);
+          nvb.is_narrow_alias = true;
+          nvb.narrow_origin_name = vname;
+          scopes_.back()[vname] = nvb;
           bool ok_then = true;
           for (const auto &bs : s->body) {
             if (!check_stmt(bs.get())) { ok_then = false; break; }
           }
           scopes_.pop_back();
           if (!ok_then) return false;
+          moved_snapshot after_then = capture_moved();
+          bool then_exits = block_always_exits(s->body);
+
+          // Restore before else-branch
+          restore_moved(before_if);
+          bool else_exits = false;
+          moved_snapshot after_else = before_if;
 
           // Check else-branch (if 2-alternative variant, narrow to remaining alternative!)
           if (!s->else_body.empty()) {
@@ -2337,7 +2825,10 @@ private:
               si.narrow_else_tid = other_tid;
               si.narrow_else_alt = other_alt;
               scopes_.emplace_back();
-              scopes_.back()[vname] = {other_tid, false, false, 0, false, 0.0, false, false};
+              var_binding evb = make_var_binding(other_tid, orig_mut, orig_borrow);
+              evb.is_narrow_alias = true;
+              evb.narrow_origin_name = vname;
+              scopes_.back()[vname] = evb;
               bool ok_else = true;
               for (const auto &bs : s->else_body) {
                 if (!check_stmt(bs.get())) { ok_else = false; break; }
@@ -2347,12 +2838,38 @@ private:
             } else {
               if (!check_block(s->else_body)) return false;
             }
+            after_else = capture_moved();
+            else_exits = block_always_exits(s->else_body);
+          }
+
+          if (then_exits && !else_exits) {
+            restore_moved(after_else);
+          } else if (!then_exits && else_exits) {
+            restore_moved(after_then);
+          } else if (!then_exits && !else_exits) {
+            merge_moved_or(after_then, after_else);
           }
           res_.fn_stmt_info[cur_fn_sym_][s] = std::move(si);
           return true;
         }
         if (!check_block(s->body)) return false;
-        if (!s->else_body.empty() && !check_block(s->else_body)) return false;
+        moved_snapshot after_then = capture_moved();
+        bool then_exits = block_always_exits(s->body);
+        restore_moved(before_if);
+        moved_snapshot after_else = before_if;
+        bool else_exits = false;
+        if (!s->else_body.empty()) {
+          if (!check_block(s->else_body)) return false;
+          after_else = capture_moved();
+          else_exits = block_always_exits(s->else_body);
+        }
+        if (then_exits && !else_exits) {
+          restore_moved(after_else);
+        } else if (!then_exits && else_exits) {
+          restore_moved(after_then);
+        } else if (!then_exits && !else_exits) {
+          merge_moved_or(after_then, after_else);
+        }
         return true;
       }
 
@@ -2366,14 +2883,24 @@ private:
         }
         stmt_info minfo;
         minfo.match_src_tid = si.type_id;
+        bool orig_mut = false;
+        bool orig_borrow = false;
         if (s->expr1->kind == expr_kind::ident) {
           minfo.match_var = s->expr1->text;
+          if (auto *ovb = lookup_var(minfo.match_var)) {
+            orig_mut = ovb->is_mut;
+            orig_borrow = ovb->is_borrow_param;
+          }
         }
 
         std::vector<bool> covered(vt.variant_alts.size(), false);
         bool has_else = false;
+        moved_snapshot before_match = capture_moved();
+        moved_snapshot merged_after = before_match;
+        bool any_non_exiting = false;
 
         for (const auto &arm : s->match_arms) {
+          restore_moved(before_match);
           match_arm_info ai;
           ai.is_else = arm.is_else;
           if (arm.is_else) {
@@ -2384,6 +2911,10 @@ private:
             has_else = true;
             minfo.match_arms.push_back(ai);
             if (!check_block(arm.body)) return false;
+            if (!block_always_exits(arm.body)) {
+              if (!any_non_exiting) { merged_after = capture_moved(); any_non_exiting = true; }
+              else { merge_moved_or(merged_after, capture_moved()); merged_after = capture_moved(); }
+            }
             continue;
           }
           uint32_t arm_tid = resolve_type(arm.type.get(), cur_owner_class_);
@@ -2404,7 +2935,10 @@ private:
 
           scopes_.emplace_back();
           if (!minfo.match_var.empty()) {
-            scopes_.back()[minfo.match_var] = {arm_tid, false, false, 0, false, 0.0, false, false};
+            var_binding avb = make_var_binding(arm_tid, orig_mut, orig_borrow);
+            avb.is_narrow_alias = true;
+            avb.narrow_origin_name = minfo.match_var;
+            scopes_.back()[minfo.match_var] = avb;
           }
           bool ok_arm = true;
           for (const auto &bs : arm.body) {
@@ -2412,7 +2946,12 @@ private:
           }
           scopes_.pop_back();
           if (!ok_arm) return false;
+          if (!block_always_exits(arm.body)) {
+            if (!any_non_exiting) { merged_after = capture_moved(); any_non_exiting = true; }
+            else { merge_moved_or(merged_after, capture_moved()); merged_after = capture_moved(); }
+          }
         }
+        restore_moved(any_non_exiting ? merged_after : before_match);
 
         if (!has_else) {
           for (size_t i = 0; i < covered.size(); ++i) {
@@ -2455,7 +2994,7 @@ private:
         }
         res_.fn_stmt_info[cur_fn_sym_][s].var_type_id = si.type_id;
         scopes_.emplace_back();
-        scopes_.back()[s->name] = {si.type_id, false, false, 0, false, 0.0, false, false};
+        scopes_.back()[s->name] = make_var_binding(si.type_id, false);
         loop_depth_++;
         bool r = true;
         for (const auto &bs : s->body) {
@@ -2513,7 +3052,7 @@ private:
               if (!ok_b) { cur_fn_sym_ = parent_sym; return false; }
             } else {
               scopes_.emplace_back();
-              scopes_.back()[s->name] = {fields[k].type_id, false, false, 0, false, 0.0, false, false};
+              scopes_.back()[s->name] = make_var_binding(fields[k].type_id, false);
               bool ok_b = true;
               for (const auto &bs : s->body) {
                 if (!check_stmt(bs.get())) { ok_b = false; break; }
@@ -2542,7 +3081,7 @@ private:
         info.iter_src_tid = si.type_id;
         info.iter_elem_tid = elem_tid;
         scopes_.emplace_back();
-        scopes_.back()[s->name] = {elem_tid, false, false, 0, false, 0.0, false, false};
+        scopes_.back()[s->name] = make_var_binding(elem_tid, false);
         loop_depth_++;
         bool r = true;
         for (const auto &bs : s->body) {
@@ -2555,6 +3094,58 @@ private:
 
       case stmt_kind::do_block:
         return check_block(s->body);
+
+      case stmt_kind::with_stmt: {
+        if (s->name != "allocator") {
+          fail(s->loc, "unsupported service '" + s->name + "' in 'with' (currently supported: 'allocator')");
+          return false;
+        }
+        if (!check_lvalue_mutable(s->expr1.get())) return false;
+        expr_info ai = check_expr(s->expr1.get(), UINT32_MAX);
+        if (!ok()) return false;
+        const auto &at = res_.types[ai.type_id];
+        if (at.kind != sem_type_kind::class_t) {
+          fail(s->expr1->loc, "'with allocator = ...' requires a mutable class instance implementing allocate/free, got " + at.name);
+          return false;
+        }
+        auto amit = methods_.find(at.name + "::allocate");
+        auto fmit = methods_.find(at.name + "::free");
+        if (amit == methods_.end() || fmit == methods_.end()) {
+          fail(s->expr1->loc, "allocator class '" + at.name + "' must define methods allocate(this : mut self, usize, usize) : variant(pointer, error) and free(this : mut self, pointer, usize, usize) : error");
+          return false;
+        }
+        auto &af = res_.functions[amit->second];
+        auto &ff = res_.functions[fmit->second];
+        bool alloc_ok = (af.params.size() == 3 &&
+                         af.params[0].is_this && af.params[0].is_mut &&
+                         af.params[1].type_id == tid_usize_ && !af.params[1].is_mut &&
+                         af.params[2].type_id == tid_usize_ && !af.params[2].is_mut &&
+                         res_.types[af.ret_type_id].kind == sem_type_kind::variant_t &&
+                         res_.types[af.ret_type_id].variant_alts.size() == 2 &&
+                         find_variant_alt(af.ret_type_id, tid_ptr_) >= 0 &&
+                         find_variant_alt(af.ret_type_id, tid_err_) >= 0);
+        if (!alloc_ok) {
+          fail(s->expr1->loc, "method '" + at.name + "::allocate' must have signature (this : mut self, usize, usize) : variant(pointer, error)");
+          return false;
+        }
+        bool free_ok = (ff.params.size() == 4 &&
+                        ff.params[0].is_this && ff.params[0].is_mut &&
+                        ff.params[1].type_id == tid_ptr_ && !ff.params[1].is_mut &&
+                        ff.params[2].type_id == tid_usize_ && !ff.params[2].is_mut &&
+                        ff.params[3].type_id == tid_usize_ && !ff.params[3].is_mut &&
+                        ff.ret_type_id == tid_err_);
+        if (!free_ok) {
+          fail(s->expr1->loc, "method '" + at.name + "::free' must have signature (this : mut self, pointer, usize, usize) : error");
+          return false;
+        }
+        af.is_used = true;
+        ff.is_used = true;
+        res_.fn_stmt_info[cur_fn_sym_][s].var_type_id = ai.type_id;
+        with_alloc_stack_.push_back({ai.type_id, af.ret_type_id, af.elf_symbol, ff.elf_symbol});
+        bool r = check_block(s->body);
+        with_alloc_stack_.pop_back();
+        return r;
+      }
 
       case stmt_kind::break_stmt:
       case stmt_kind::continue_stmt:
@@ -2587,6 +3178,10 @@ private:
         fail(e->loc, "unknown variable: " + e->text);
         return false;
       }
+      if (vb->is_moved) {
+        fail(e->loc, "use of moved variable '" + e->text + "'");
+        return false;
+      }
       if (!vb->is_mut) {
         fail(e->loc, "cannot assign to immutable variable '" + e->text + "'");
         return false;
@@ -2602,6 +3197,13 @@ private:
       return true;
     }
     if (e->kind == expr_kind::field) {
+      expr_info base_i = check_expr(e->lhs.get(), UINT32_MAX);
+      if (!ok()) return false;
+      if (res_.types[base_i.type_id].kind == sem_type_kind::shared_t) {
+        fail(e->loc, "cannot mutate field '" + e->text + "' through immutable " +
+                     res_.types[base_i.type_id].name);
+        return false;
+      }
       return check_lvalue_mutable(e->lhs.get());
     }
     if (e->kind == expr_kind::index) {
@@ -2703,6 +3305,10 @@ private:
       case expr_kind::ident: {
         auto *vb = lookup_var(e->text);
         if (vb) {
+          if (vb->is_moved) {
+            fail(e->loc, "use of moved variable '" + e->text + "'");
+            return ei;
+          }
           ei.type_id = vb->type_id;
           ei.is_const_int = vb->is_const_int;
           ei.const_int = vb->const_int;
@@ -2746,6 +3352,32 @@ private:
         return ei;
       }
 
+      case expr_kind::move_expr: {
+        if (!e->lhs || e->lhs->kind != expr_kind::ident) {
+          fail(e->loc, "'move' requires a variable name");
+          return ei;
+        }
+        const std::string &vname = e->lhs->text;
+        auto *vb = lookup_var(vname);
+        if (!vb) {
+          fail(e->loc, "unknown variable in 'move': " + vname);
+          return ei;
+        }
+        if (vb->is_moved) {
+          fail(e->loc, "use of moved variable '" + vname + "'");
+          return ei;
+        }
+        if (vname == "this" || vb->is_borrow_param) {
+          fail(e->loc, "cannot move out of borrowed parameter '" + vname + "'");
+          return ei;
+        }
+        uint32_t vtid = vb->type_id;
+        mark_var_moved(vname);
+        ei.type_id = vtid;
+        ei.resolved_symbol = vname;
+        return record_expr(e, ei);
+      }
+
       case expr_kind::tuple_lit: {
         // Fixed array construction when expected_tid is array(T, N)
         if (expected_tid != UINT32_MAX && res_.types[expected_tid].kind == sem_type_kind::array_t) {
@@ -2767,6 +3399,7 @@ private:
               fail(e->elems[i]->loc, "array element type mismatch");
               return ei;
             }
+            if (!check_value_consumed(e->elems[i].get(), ai.type_id)) return ei;
           }
           ei.type_id = expected_tid;
           ei.is_array_lit = true;
@@ -2793,6 +3426,7 @@ private:
               fail(e->elems[i]->loc, "field '" + ct.fields[i].name + "' type mismatch in tuple constructor");
               return ei;
             }
+            if (!check_value_consumed(e->elems[i].get(), ai.type_id)) return ei;
           }
           ei.type_id = expected_tid;
           ei.is_tuple_ctor = true;
@@ -2815,6 +3449,7 @@ private:
           }
           expr_info ai = check_expr(e->elems[i].get(), sub_exp);
           if (!ok()) return ei;
+          if (!check_value_consumed(e->elems[i].get(), ai.type_id)) return ei;
           elem_tids.push_back(ai.type_id);
         }
         ei.type_id = intern_tuple_type(elem_tids);
@@ -3053,6 +3688,25 @@ private:
             return record_expr(e, ei);
           }
         }
+        if (lt.kind == sem_type_kind::unique_t || lt.kind == sem_type_kind::shared_t) {
+          const auto &et = res_.types[lt.elem_type_id];
+          if (et.kind != sem_type_kind::class_t && et.kind != sem_type_kind::tuple_t &&
+              et.kind != sem_type_kind::view_t) {
+            fail(e->loc, "field access on non-composite inner type " + et.name);
+            return ei;
+          }
+          for (uint32_t fi = 0; fi < et.fields.size(); ++fi) {
+            if (et.fields[fi].name == e->text) {
+              ei.type_id = et.fields[fi].type_id;
+              ei.field_index = fi;
+              ei.is_smart_deref = true;
+              ei.target_elem_tid = lt.elem_type_id;
+              return record_expr(e, ei);
+            }
+          }
+          fail(e->loc, "type '" + et.name + "' has no field '" + e->text + "'");
+          return ei;
+        }
         if (lt.kind != sem_type_kind::class_t && lt.kind != sem_type_kind::tuple_t &&
             lt.kind != sem_type_kind::view_t) {
           fail(e->loc, "field access on non-composite type " + lt.name);
@@ -3128,6 +3782,95 @@ private:
             return record_expr(e, ei);
           }
 
+          // 1c. Smart pointer built-in methods & auto-deref method calls on `unique T` / `shared T`
+          if (ot.kind == sem_type_kind::unique_t || ot.kind == sem_type_kind::shared_t) {
+            uint32_t elem_tid = ot.elem_type_id;
+            if (mname == "get") {
+              if (!e->elems.empty()) {
+                fail(e->loc, ".get() takes no arguments");
+                return ei;
+              }
+              if (res_.types[elem_tid].is_move_only) {
+                fail(e->loc, "cannot copy move-only inner type '" + res_.types[elem_tid].name +
+                             "' via .get(); access fields or methods directly");
+                return ei;
+              }
+              ei.type_id = elem_tid;
+              ei.builtin = expr_builtin_op::smart_get;
+              ei.target_elem_tid = elem_tid;
+              return record_expr(e, ei);
+            }
+            if (mname == "clone" && ot.kind == sem_type_kind::shared_t) {
+              if (!e->elems.empty()) {
+                fail(e->loc, ".clone() takes no arguments");
+                return ei;
+              }
+              ei.type_id = obj_i.type_id;
+              ei.builtin = expr_builtin_op::shared_clone;
+              ei.target_elem_tid = elem_tid;
+              return record_expr(e, ei);
+            }
+            if (mname == "strong_count" && ot.kind == sem_type_kind::shared_t) {
+              if (!e->elems.empty()) {
+                fail(e->loc, ".strong_count() takes no arguments");
+                return ei;
+              }
+              ei.type_id = tid_u64_;
+              ei.builtin = expr_builtin_op::shared_strong_count;
+              ei.target_elem_tid = elem_tid;
+              return record_expr(e, ei);
+            }
+            const auto &et = res_.types[elem_tid];
+            if (et.kind != sem_type_kind::class_t) {
+              fail(e->loc, "method '" + mname + "' not found on " + ot.name);
+              return ei;
+            }
+            std::string mkey = et.name + "::" + mname;
+            auto mit = methods_.find(mkey);
+            if (mit == methods_.end()) {
+              fail(e->loc, "unknown method '" + mkey + "'");
+              return ei;
+            }
+            res_.functions[mit->second].is_used = true;
+            const auto sm = res_.functions[mit->second];
+            if (sm.params.empty() || !sm.params[0].is_this) {
+              fail(e->loc, "internal error: method missing receiver");
+              return ei;
+            }
+            if (sm.params[0].is_mut) {
+              if (ot.kind == sem_type_kind::shared_t) {
+                fail(e->loc, "cannot call mutating method '" + mname + "' through immutable " + ot.name);
+                return ei;
+              }
+              if (!check_lvalue_mutable(e->lhs->lhs.get())) return ei;
+            }
+            if (e->elems.size() != sm.params.size() - 1) {
+              fail(e->loc, "wrong argument count calling '" + mkey + "'");
+              return ei;
+            }
+            for (size_t i = 0; i < e->elems.size(); ++i) {
+              uint32_t pt = sm.params[i + 1].type_id;
+              expr_info ai = check_expr(e->elems[i].get(), pt);
+              if (!ok()) return ei;
+              if (!types_assignable(ai.type_id, pt)) {
+                fail(e->elems[i]->loc, "argument type mismatch calling '" + mkey + "'");
+                return ei;
+              }
+              if (sm.params[i + 1].is_mut && !check_lvalue_mutable(e->elems[i].get())) return ei;
+              if (sm.params[i + 1].is_move && !check_value_consumed(e->elems[i].get(), ai.type_id)) return ei;
+              bool by_ptr = sm.params[i + 1].is_mut ||
+                            (!sm.params[i + 1].is_move && res_.types[pt].is_move_only);
+              ei.runtime_arg_indices.push_back(static_cast<uint32_t>(i));
+              ei.runtime_arg_is_mut.push_back(by_ptr);
+            }
+            ei.type_id = sm.ret_type_id;
+            ei.is_method_call = true;
+            ei.is_smart_deref = true;
+            ei.target_elem_tid = elem_tid;
+            ei.resolved_symbol = sm.elf_symbol;
+            return record_expr(e, ei);
+          }
+
           if (ot.kind != sem_type_kind::class_t) {
             fail(e->loc, "method call on non-class type " + ot.name);
             return ei;
@@ -3160,8 +3903,11 @@ private:
               return ei;
             }
             if (sm.params[i + 1].is_mut && !check_lvalue_mutable(e->elems[i].get())) return ei;
+            if (sm.params[i + 1].is_move && !check_value_consumed(e->elems[i].get(), ai.type_id)) return ei;
+            bool by_ptr = sm.params[i + 1].is_mut ||
+                          (!sm.params[i + 1].is_move && res_.types[pt].is_move_only);
             ei.runtime_arg_indices.push_back(static_cast<uint32_t>(i));
-            ei.runtime_arg_is_mut.push_back(sm.params[i + 1].is_mut);
+            ei.runtime_arg_is_mut.push_back(by_ptr);
           }
           ei.type_id = sm.ret_type_id;
           ei.is_method_call = true;
@@ -3230,6 +3976,43 @@ private:
           bool is_mut = (cname == "unsafe_view_mut");
           ei.type_id = intern_view_type(elem_tid, is_mut);
           ei.builtin = is_mut ? expr_builtin_op::unsafe_view_mut : expr_builtin_op::unsafe_view;
+          ei.target_elem_tid = elem_tid;
+          return record_expr(e, ei);
+        }
+
+        // 2d. Heap ownership constructors: `unique(T, init)` / `shared(T, init)`
+        if (cname == "unique" || cname == "shared") {
+          if (e->elems.size() != 2) {
+            fail(e->loc, cname + "(T, init) expects 2 arguments");
+            return ei;
+          }
+          uint32_t elem_tid = resolve_expr_as_type(e->elems[0].get());
+          if (!ok()) return ei;
+          expr_info init_i = check_expr(e->elems[1].get(), elem_tid);
+          if (!ok()) return ei;
+          if (!types_assignable(init_i.type_id, elem_tid)) {
+            fail(e->elems[1]->loc, cname + " initializer type mismatch: expected " +
+                                   res_.types[elem_tid].name + ", got " +
+                                   res_.types[init_i.type_id].name);
+            return ei;
+          }
+          if (!check_value_consumed(e->elems[1].get(), init_i.type_id)) return ei;
+          uint32_t owner_tid = (cname == "unique") ? intern_unique_type(elem_tid)
+                                                   : intern_shared_type(elem_tid, e->loc);
+          if (!ok()) return ei;
+          if (!with_alloc_stack_.empty()) {
+            const auto &wa = with_alloc_stack_.back();
+            ei.uses_with_alloc = true;
+            ei.with_alloc_tid = wa.tid;
+            ei.with_alloc_ret_tid = wa.ret_tid;
+            ei.with_alloc_fn_sym = wa.alloc_sym;
+            ei.with_free_fn_sym = wa.free_sym;
+          } else {
+            if (!resolve_allocator_service(e->loc)) return ei;
+          }
+          ei.type_id = intern_variant_type({owner_tid, tid_err_}, e->loc);
+          ei.builtin = (cname == "unique") ? expr_builtin_op::make_unique
+                                           : expr_builtin_op::make_shared;
           ei.target_elem_tid = elem_tid;
           return record_expr(e, ei);
         }
@@ -3308,8 +4091,11 @@ private:
             return ei;
           }
           if (sf.params[i].is_mut && !check_lvalue_mutable(e->elems[i].get())) return ei;
+          if (sf.params[i].is_move && !check_value_consumed(e->elems[i].get(), ai.type_id)) return ei;
+          bool by_ptr = sf.params[i].is_mut ||
+                        (!sf.params[i].is_move && res_.types[pt].is_move_only);
           ei.runtime_arg_indices.push_back(static_cast<uint32_t>(i));
-          ei.runtime_arg_is_mut.push_back(sf.params[i].is_mut);
+          ei.runtime_arg_is_mut.push_back(by_ptr);
         }
         ei.type_id = sf.ret_type_id;
         ei.resolved_symbol = sf.elf_symbol;

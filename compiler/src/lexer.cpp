@@ -47,11 +47,13 @@ const std::unordered_map<std::string, token_kind> &keyword_map() {
     {"abi", token_kind::kw_abi},
     {"as", token_kind::kw_as},
     {"fn", token_kind::kw_fn},
+    {"dtor", token_kind::kw_dtor},
     {"class", token_kind::kw_class},
     {"interface", token_kind::kw_interface},
     {"from", token_kind::kw_from},
     {"impl", token_kind::kw_impl},
     {"mut", token_kind::kw_mut},
+    {"move", token_kind::kw_move},
     {"const", token_kind::kw_const},
     {"any", token_kind::kw_any},
     {"type", token_kind::kw_type},
@@ -64,12 +66,14 @@ const std::unordered_map<std::string, token_kind> &keyword_map() {
     {"variant", token_kind::kw_variant},
     {"view", token_kind::kw_view},
     {"unique", token_kind::kw_unique},
+    {"shared", token_kind::kw_shared},
     {"if", token_kind::kw_if},
     {"else", token_kind::kw_else},
     {"while", token_kind::kw_while},
     {"for", token_kind::kw_for},
     {"in", token_kind::kw_in},
     {"do", token_kind::kw_do},
+    {"with", token_kind::kw_with},
     {"return", token_kind::kw_return},
     {"break", token_kind::kw_break},
     {"continue", token_kind::kw_continue},
@@ -109,11 +113,13 @@ const char *token_kind_name(token_kind k) {
     case token_kind::kw_abi: return "'abi'";
     case token_kind::kw_as: return "'as'";
     case token_kind::kw_fn: return "'fn'";
+    case token_kind::kw_dtor: return "'dtor'";
     case token_kind::kw_class: return "'class'";
     case token_kind::kw_interface: return "'interface'";
     case token_kind::kw_from: return "'from'";
     case token_kind::kw_impl: return "'impl'";
     case token_kind::kw_mut: return "'mut'";
+    case token_kind::kw_move: return "'move'";
     case token_kind::kw_const: return "'const'";
     case token_kind::kw_any: return "'any'";
     case token_kind::kw_type: return "'type'";
@@ -126,12 +132,14 @@ const char *token_kind_name(token_kind k) {
     case token_kind::kw_variant: return "'variant'";
     case token_kind::kw_view: return "'view'";
     case token_kind::kw_unique: return "'unique'";
+    case token_kind::kw_shared: return "'shared'";
     case token_kind::kw_if: return "'if'";
     case token_kind::kw_else: return "'else'";
     case token_kind::kw_while: return "'while'";
     case token_kind::kw_for: return "'for'";
     case token_kind::kw_in: return "'in'";
     case token_kind::kw_do: return "'do'";
+    case token_kind::kw_with: return "'with'";
     case token_kind::kw_return: return "'return'";
     case token_kind::kw_break: return "'break'";
     case token_kind::kw_continue: return "'continue'";

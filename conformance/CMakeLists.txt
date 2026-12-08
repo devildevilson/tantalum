@@ -152,5 +152,30 @@ if(TA_BUILD_TOOLS)
           $<TARGET_FILE:ta>
           "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/variadics_variant_demo.ta"
       )
+
+      add_library(budget_alloc_obj OBJECT fixtures/budget_alloc.c)
+      target_compile_options(budget_alloc_obj PRIVATE
+        -fPIC
+        -fno-plt
+        -fno-asynchronous-unwind-tables
+        -fno-stack-protector
+        -Wall -Wextra -Wpedantic -Werror
+      )
+
+      add_executable(test_stage3_ownership
+        test_stage3_ownership.cpp
+      )
+      target_link_libraries(test_stage3_ownership PRIVATE ta_compiler ta_runtime)
+      target_compile_features(test_stage3_ownership PRIVATE cxx_std_20)
+      target_compile_options(test_stage3_ownership PRIVATE -Wall -Wextra -Wpedantic -Werror)
+      add_dependencies(test_stage3_ownership ta budget_alloc_obj)
+
+      add_test(
+        NAME conformance_stage3_ownership
+        COMMAND test_stage3_ownership
+          $<TARGET_FILE:ta>
+          $<TARGET_OBJECTS:budget_alloc_obj>
+          "${CMAKE_CURRENT_SOURCE_DIR}/fixtures"
+      )
     endif()
 endif()

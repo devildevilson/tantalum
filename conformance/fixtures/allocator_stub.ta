@@ -1,0 +1,33 @@
+// SPDX-FileCopyrightText: 2026 Tantalum Project Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+// Canonical contract stub used to emit `allocator.v1.taexp`
+module sys_alloc
+
+export v1 abi(std) {
+  fn allocate(size : usize, align : usize) : variant(pointer, error) {
+    return error(1)
+  }
+
+  fn free(ptr : pointer, size : usize, align : usize) : error {
+    return error(0)
+  }
+
+  fn set_budget(limit : u64) {
+  }
+
+  fn get_live_allocs() : u64 {
+    return 0
+  }
+
+  fn get_total_allocs() : u64 {
+    return 0
+  }
+
+  fn get_total_frees() : u64 {
+    return 0
+  }
+
+  fn reset() {
+  }
+}

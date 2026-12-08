@@ -1,0 +1,374 @@
+// SPDX-FileCopyrightText: 2026 Tantalum Project Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+module ownership_demo
+
+import sys_alloc::v1 as alloc
+
+export v1 abi(std) {
+  error flush_failed
+  error body_failed
+  error arena_oom
+}
+
+class bump_arena {
+  buf : array(u8, 1024)
+  offset : usize
+  max_bytes : usize
+  alloc_count : u64
+  free_count : u64
+
+  fn init(this : mut self, cap : usize) {
+    this.offset = 0
+    this.max_bytes = cap
+    this.alloc_count = 0
+    this.free_count = 0
+  }
+
+  fn allocate(this : mut self, size : usize, align : usize) : variant(pointer, error) {
+    v := this.buf.view_mut()
+    base := usize(v.ptr)
+    cur := base + this.offset
+    mask := align - 1
+    aligned := (cur + mask) & (usize(0) - align)
+    next_off := (aligned - base) + size
+    if next_off > this.max_bytes || next_off > 1024 {
+      return arena_oom
+    }
+    this.offset = next_off
+    this.alloc_count = this.alloc_count + 1
+    return pointer(aligned)
+  }
+
+  fn free(this : mut self, ptr : pointer, size : usize, align : usize) : error {
+    this.free_count = this.free_count + 1
+    return error(0)
+  }
+}
+
+fn alloc_point_in(a : mut any, x : i32, y : i32) : variant(unique point, error) {
+  with allocator = a {
+    return unique(point, {x, y})
+  }
+}
+
+class trace_guard {
+  id : i32
+  log : view(mut i32)
+  pos : view(mut i32)
+
+  dtor(this : mut self) {
+    i := usize(this.pos[0])
+    this.log[i] = this.id
+    this.pos[0] = this.pos[0] + 1
+  }
+}
+
+class fallible_handle {
+  should_fail : bool
+
+  dtor(this : mut self) : error {
+    if this.should_fail {
+      return flush_failed
+    }
+    return error(0)
+  }
+}
+
+class point {
+  x : i32
+  y : i32
+
+  fn sum(this : self) : i32 {
+    return this.x + this.y
+  }
+
+  fn scale(this : mut self, factor : i32) {
+    this.x = this.x * factor
+    this.y = this.y * factor
+  }
+}
+
+class tracked_val {
+  val : i32
+  drops : view(mut i32)
+
+  fn get_val(this : self) : i32 {
+    return this.val
+  }
+
+  dtor(this : mut self) {
+    this.drops[0] = this.drops[0] + 1
+  }
+}
+
+fn read_unique(u : unique point) : i32 {
+  return u.x * 10 + u.y
+}
+
+fn consume_unique(u : move unique point) : i32 {
+  return u.sum()
+}
+
+fn make_scaled_point(x : i32, y : i32, factor : i32) : variant(unique point, error) {
+  r : mut = unique(point, {x, y})
+  if r is unique point {
+    r.scale(factor)
+    return move r
+  } else {
+    return r
+  }
+}
+
+fn inspect_shared(s : shared tracked_val) : i32 {
+  // Borrowed `shared T` must NOT bump refcount!
+  if s.strong_count() != 2 {
+    return -1
+  }
+  return s.get_val() + s.val
+}
+
+export v1 abi(std) {
+  // 1. Reverse drop order across nested block, loop break/continue, and move suppression
+  fn test_dtor_order() : i32 {
+    log : mut array(i32, 16) = {}
+    pos : mut array(i32, 1) = {}
+    lv := log.view_mut()
+    pv := pos.view_mut()
+
+    // Part A: nested block drops 3, 2, 1 in reverse
+    do {
+      g1 : trace_guard = {1, lv, pv}
+      g2 : trace_guard = {2, lv, pv}
+      g3 : trace_guard = {3, lv, pv}
+    }
+    // log = [3, 2, 1], pos = 3
+    if pos[0] != 3 { return -1 }
+    if log[0] != 3 || log[1] != 2 || log[2] != 1 { return -2 }
+
+    // Part B: loop with continue (drops inner 10) and break (drops inner 20)
+    for i in 0..3 {
+      g_loop : trace_guard = {10 + i, lv, pv}
+      if i == 0 {
+        continue
+      }
+      if i == 1 {
+        break
+      }
+    }
+    // log = [3, 2, 1, 10, 11], pos = 5
+    if pos[0] != 5 { return -3 }
+    if log[3] != 10 || log[4] != 11 { return -4 }
+
+    // Part C: move suppresses original binding's dtor (only moved destination runs dtor!)
+    do {
+      g_src : trace_guard = {77, lv, pv}
+      g_dst := move g_src
+    }
+    // Only ONE drop of 77 (not two!)
+    if pos[0] != 6 { return -5 }
+    if log[5] != 77 { return -6 }
+
+    return 100
+  }
+
+  // 2a. Fallible dtor overrides normal return value
+  fn test_dtor_error_propagates(fail_flag : bool) : variant(i32, error) {
+    h : fallible_handle = {fail_flag}
+    return 42
+  }
+
+  // 2b. First-error-wins: body error preserved even when dtor also fails
+  fn test_dtor_first_error_wins() : variant(i32, error) {
+    h : fallible_handle = {true}
+    return body_failed
+  }
+
+  // 2c. unique(fallible_handle) frees heap block AND propagates dtor error!
+  fn test_unique_fallible_dtor(fail_flag : bool) : error {
+    alloc::reset()
+    do {
+      r := unique(fallible_handle, {fail_flag})
+      if r is error {
+        return r
+      }
+      if alloc::get_live_allocs() != 1 {
+        return body_failed
+      }
+    }
+    // Heap block must already be freed even if dtor returned flush_failed!
+    if alloc::get_live_allocs() != 0 {
+      return body_failed
+    }
+    return error(0)
+  }
+
+  // 3. unique T lifecycle: auto-deref, borrow, move, return from helper, OOM budget
+  fn test_unique_lifecycle() : i32 {
+    alloc::reset()
+    alloc::set_budget(2)
+
+    r1 := make_scaled_point(3, 4, 5) // (15, 20)
+    if r1 is error { return -10 }
+    if alloc::get_live_allocs() != 1 { return -11 }
+
+    // Borrow via immutable param, field auto-deref, .get(), then move into consumer
+    sum_check : mut = 0
+    if r1 is unique point {
+      if read_unique(r1) != 170 { return -12 } // 15*10 + 20
+      copy_pt := r1.get()
+      if copy_pt.x != 15 || copy_pt.y != 20 { return -13 }
+      if r1.x != 15 || r1.y != 20 { return -14 }
+
+      // Allocate a 2nd unique (reaches budget=2), then 3rd must OOM!
+      r2 := unique(point, {1, 2})
+      if r2 is error { return -15 }
+      if alloc::get_live_allocs() != 2 { return -16 }
+
+      r3 := unique(point, {9, 9})
+      if r3 is unique point { return -17 } // must have failed with OOM!
+
+      // Move r1 into consume_unique -> drops inside callee, live_allocs goes 2 -> 1
+      sum_check = consume_unique(move r1)
+      if alloc::get_live_allocs() != 1 { return -18 }
+    }
+    // Exiting `if` dropped r2 -> live_allocs must be 0!
+    if alloc::get_live_allocs() != 0 { return -19 }
+    if sum_check != 35 { return -20 }
+
+    // Budget is free again: a fresh allocation succeeds and drops cleanly
+    do {
+      r4 := unique(point, {7, 8})
+      if r4 is error { return -21 }
+      if alloc::get_live_allocs() != 1 { return -22 }
+    }
+    if alloc::get_live_allocs() != 0 { return -23 }
+    return i32(alloc::get_total_allocs() * 10 + alloc::get_total_frees()) // 3 allocs, 3 frees -> 33
+  }
+
+  // 4. shared T lifecycle: single control+payload block, explicit .clone(), no refcount copy on read/borrow
+  fn test_shared_lifecycle() : i32 {
+    alloc::reset()
+    drops : mut array(i32, 1) = {}
+    dv := drops.view_mut()
+
+    do {
+      r := shared(tracked_val, {21, dv})
+      if r is error { return -30 }
+      if alloc::get_live_allocs() != 1 { return -31 }
+
+      if r is shared tracked_val {
+        if r.strong_count() != 1 { return -32 }
+        if r.val != 21 || r.get_val() != 21 { return -33 }
+
+        do {
+          c1 := r.clone()
+          // Still only ONE heap block!
+          if alloc::get_live_allocs() != 1 { return -34 }
+          if r.strong_count() != 2 || c1.strong_count() != 2 { return -35 }
+
+          // Passing `c1` as immutable borrow must NOT bump strong_count
+          if inspect_shared(c1) != 42 { return -36 }
+          if r.strong_count() != 2 { return -37 }
+
+          do {
+            c2 := c1.clone()
+            if r.strong_count() != 3 { return -38 }
+            if drops[0] != 0 { return -39 }
+          }
+          // c2 dropped -> strong_count back to 2, dtor NOT run yet
+          if r.strong_count() != 2 { return -40 }
+          if drops[0] != 0 { return -41 }
+        }
+        // c1 dropped -> strong_count back to 1, dtor still NOT run
+        if r.strong_count() != 1 { return -42 }
+        if drops[0] != 0 { return -43 }
+        if alloc::get_live_allocs() != 1 { return -44 }
+      }
+    }
+    // Last owner `r` dropped -> dtor ran ONCE, heap block freed!
+    if drops[0] != 1 { return -45 }
+    if alloc::get_live_allocs() != 0 { return -46 }
+    if alloc::get_total_allocs() != 1 || alloc::get_total_frees() != 1 { return -47 }
+    return 200
+  }
+
+  fn get_live_allocs() : u64 {
+    return alloc::get_live_allocs()
+  }
+
+  // 5. Step 4B: `with allocator = my_arena { ... }` (pure-Tantalum bump arena, nested `with`,
+  //    escaping `unique T`, `shared T`, OOM, and allocator-polymorphic template!)
+  fn test_with_arena() : i32 {
+    alloc::reset()
+    drops : mut array(i32, 1) = {}
+    dv := drops.view_mut()
+
+    a1 : mut bump_arena = {}
+    a1.init(512)
+    a2 : mut bump_arena = {}
+    a2.init(256)
+
+    // 5a. Nested `with` blocks + `unique` + `shared` + zero global allocator calls
+    with allocator = a1 {
+      r1 : mut = unique(point, {10, 20})
+      if r1 is error { return -50 }
+      if a1.alloc_count != 1 { return -51 }
+      if alloc::get_total_allocs() != 0 { return -52 }
+
+      rs := shared(tracked_val, {33, dv})
+      if rs is error { return -53 }
+      if a1.alloc_count != 2 { return -54 }
+
+      if r1 is unique point {
+        r1.scale(2) // (20, 40)
+        if r1.sum() != 60 { return -55 }
+      }
+
+      with allocator = a2 {
+        r2 := unique(point, {7, 8})
+        if r2 is error { return -56 }
+        if a2.alloc_count != 1 || a1.alloc_count != 2 { return -57 }
+        if rs is shared tracked_val {
+          sc := rs.clone()
+          if sc.strong_count() != 2 || sc.val != 33 { return -58 }
+        }
+      }
+      // Inner `with` dropped r2 -> freed into a2 (NOT a1!)
+      if a2.free_count != 1 || a1.free_count != 0 { return -59 }
+
+      // Back in outer `with`: allocates into a1 again
+      r3 := unique(point, {1, 2})
+      if r3 is error { return -60 }
+      if a1.alloc_count != 3 { return -61 }
+    }
+    // Outer `with` dropped r3, rs, r1 -> all 3 freed into a1, tracked_val dtor ran ONCE!
+    if a1.free_count != 3 { return -62 }
+    if drops[0] != 1 { return -63 }
+    if alloc::get_total_allocs() != 0 || alloc::get_total_frees() != 0 { return -64 }
+
+    // 5b. Escaping `unique point` returned from polymorphic `alloc_point_in(a1, ...)`
+    //     frees back to a1 even when dropped OUTSIDE any `with` block!
+    do {
+      esc := alloc_point_in(a1, 5, 9)
+      if esc is error { return -65 }
+      if a1.alloc_count != 4 || a1.free_count != 3 { return -66 }
+      if esc is unique point {
+        if esc.sum() != 14 { return -67 }
+      }
+    }
+    if a1.free_count != 4 { return -68 }
+    if alloc::get_total_allocs() != 0 || alloc::get_total_frees() != 0 { return -69 }
+
+    // 5c. Tight arena capacity triggers OOM cleanly without touching global allocator
+    a_tiny : mut bump_arena = {}
+    a_tiny.init(8) // too small for header + point (16B)
+    with allocator = a_tiny {
+      rt := unique(point, {1, 2})
+      if rt is unique point { return -70 } // must OOM!
+    }
+    if a_tiny.alloc_count != 0 || alloc::get_total_allocs() != 0 { return -71 }
+
+    return 300
+  }
+}

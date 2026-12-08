@@ -28,7 +28,9 @@ enum class sem_type_kind {
   tuple_t,
   view_t,
   array_t,
-  variant_t
+  variant_t,
+  unique_t,
+  shared_t
 };
 
 struct ct_const_val {
@@ -61,6 +63,14 @@ struct sem_type {
   uint8_t variant_tag_bytes = 0;      // 0, 1, 2, or 4
   uint32_t variant_payload_off = 0;
   uint32_t variant_payload_size = 0;
+  uint32_t shared_payload_off = 0;    // shared_t: offset of T inside [strong_count|deleter|T]
+  uint32_t shared_block_size = 0;     // shared_t: total heap block size
+  uint32_t shared_block_align = 8;    // shared_t: total heap block alignment
+  std::string dtor_symbol;            // class_t custom dtor ELF symbol
+  bool dtor_returns_error = false;    // class_t custom dtor returns `error`
+  bool needs_drop = false;            // transitive RAII drop needed
+  bool drop_has_error = false;        // transitive drop_effect == error
+  bool is_move_only = false;          // transitive move-only ownership
   std::vector<sem_field> fields; // for class_t, tuple_t, view_t
   std::set<std::string> implemented_ifaces; // verified interfaces for class_t
 };
@@ -69,6 +79,7 @@ struct sem_param {
   std::string name;
   uint32_t type_id = 0;
   bool is_mut = false;
+  bool is_move = false;
   bool is_this = false;
 };
 
@@ -114,11 +125,16 @@ struct sem_import_req {
 
 enum class expr_builtin_op {
   none,
-  view_from_agg,   // arr.view() / arr.view_mut() / tup.view() / tup.view_mut()
-  view_to_ro,      // mut_view.view()
-  view_slice,      // v.slice(start, end)
-  unsafe_view,     // unsafe_view(T, ptr, len)
-  unsafe_view_mut, // unsafe_view_mut(T, ptr, len)
+  view_from_agg,      // arr.view() / arr.view_mut() / tup.view() / tup.view_mut()
+  view_to_ro,         // mut_view.view()
+  view_slice,         // v.slice(start, end)
+  unsafe_view,        // unsafe_view(T, ptr, len)
+  unsafe_view_mut,    // unsafe_view_mut(T, ptr, len)
+  make_unique,        // unique(T, init)
+  make_shared,        // shared(T, init)
+  smart_get,          // u.get() / s.get()
+  shared_clone,       // s.clone()
+  shared_strong_count,// s.strong_count()
   sizeof_op,
   alignof_op
 };
@@ -140,10 +156,16 @@ struct expr_info {
   bool is_error_slot = false;  // global u32 error slot in .ta.error_slots
   bool is_fn_args_tuple = false; // built-in `args` tuple
   bool is_runtime_variant_is = false; // `v is T` on variant
+  bool is_smart_deref = false; // auto-deref through unique T / shared T
+  bool uses_with_alloc = false; // make_unique / make_shared bound to `with allocator = impl`
+  uint32_t with_alloc_tid = 0;
+  uint32_t with_alloc_ret_tid = 0;
+  std::string with_alloc_fn_sym;
+  std::string with_free_fn_sym;
   uint32_t variant_alt_index = 0;
   expr_builtin_op builtin = expr_builtin_op::none;
   uint32_t field_index = 0;
-  uint32_t target_elem_tid = 0; // for unsafe_view / index
+  uint32_t target_elem_tid = 0; // for unsafe_view / index / make_unique / make_shared
   std::string resolved_symbol;
   std::vector<uint32_t> runtime_arg_indices; // call arg indices passed at runtime
   std::vector<bool> runtime_arg_is_mut;      // pass arg by pointer (mut borrow)
@@ -197,6 +219,9 @@ struct sema_result {
   std::vector<sem_fn> functions;
   std::vector<sem_error_def> errors;
   std::vector<sem_import_req> import_reqs;
+  std::string alloc_fn_sym;
+  std::string free_fn_sym;
+  uint32_t alloc_ret_tid = 0;
   // Per-function expression & statement annotations (keyed by elf_symbol so
   // monomorphized specializations of the same AST body get distinct types!)
   std::unordered_map<std::string, std::unordered_map<const expr *, expr_info>> fn_expr_info;

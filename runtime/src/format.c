@@ -587,6 +587,9 @@ ta_status_t ta_parse_export_block(const uint8_t *data, size_t len,
                     uint32_t tid = 0;
                     if (!cur_read_u32(&c, &tid)) { st = TA_ERR_TRUNCATED; goto fail; }
                     if (!valid_type_id(tid, h->type_count)) { st = TA_ERR_INVALID_INDEX; goto fail; }
+                    out_view->types[i].elem_type_id = tid;
+                    out_view->types[i].size = (kind == TA_TYPE_KIND_UNIQUE) ? 16u : 8u;
+                    out_view->types[i].align = 8u;
                     break;
                 }
                 case TA_TYPE_KIND_RUNTIME_IFACE: {
@@ -1571,12 +1574,18 @@ ta_status_t ta_build_export_block(const ta_export_build_input_t *in,
                 st = TA_ERR_UNSORTED_TABLE; goto fail;
             }
             if (t->kind != TA_TYPE_KIND_CLASS && t->kind != TA_TYPE_KIND_TUPLE &&
-                t->kind != TA_TYPE_KIND_VIEW && t->kind != TA_TYPE_KIND_VARIANT) {
+                t->kind != TA_TYPE_KIND_VIEW && t->kind != TA_TYPE_KIND_VARIANT &&
+                t->kind != TA_TYPE_KIND_UNIQUE && t->kind != TA_TYPE_KIND_SHARED) {
                 st = TA_ERR_INVALID_KIND; goto fail;
             }
             if (!strset_add(&strs, t->name)) { st = TA_ERR_BAD_UTF8; goto fail; }
             if (t->kind == TA_TYPE_KIND_VIEW) {
                 if (t->is_mut > 1 || !valid_type_id(t->elem_type_id, in->type_count)) {
+                    st = TA_ERR_INVALID_INDEX; goto fail;
+                }
+            }
+            if (t->kind == TA_TYPE_KIND_UNIQUE || t->kind == TA_TYPE_KIND_SHARED) {
+                if (!valid_type_id(t->elem_type_id, in->type_count)) {
                     st = TA_ERR_INVALID_INDEX; goto fail;
                 }
             }
@@ -1725,6 +1734,11 @@ ta_status_t ta_build_export_block(const ta_export_build_input_t *in,
             if (!buf_push_u32(out_buf, t->elem_type_id) ||
                 !buf_push_u8(out_buf, t->is_mut) ||
                 !buf_push_bytes(out_buf, z3, 3)) {
+                st = TA_ERR_OUT_OF_MEMORY;
+                goto fail;
+            }
+        } else if (t->kind == TA_TYPE_KIND_UNIQUE || t->kind == TA_TYPE_KIND_SHARED) {
+            if (!buf_push_u32(out_buf, t->elem_type_id)) {
                 st = TA_ERR_OUT_OF_MEMORY;
                 goto fail;
             }

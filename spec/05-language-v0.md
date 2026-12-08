@@ -161,6 +161,23 @@ class rect abi(std) : has_xy {
   - `error div_zero`, `error parse::eof` (внутри `export v1 { error div_zero }` — публичная ошибка `PubErrorDef` в `.taexp`, вне `export` — внутренняя `TA_ERR_INTERNAL_FILE`).
   - Каждой ошибке выделяется `u32`-слот в `.ta.error_slots` + запись в `.ta.errors`; загрузчик `ta_lib_open` интернирует уникальные ненулевые ID и запечатывает слоты RELRO.
 
+### 6.5. Владение (`unique T`, `shared T`), `dtor`, `move` и аллокатор
+- **Деструкторы и `drop_effect`:**
+  - `dtor(this : mut self) { ... }` (или `dtor() { ... }`) — безошибочный деструктор (`drop_effect = none`).
+  - `dtor(this : mut self) : error { ... }` — деструктор с проверяемой ошибкой (`drop_effect = error`).
+  - `dtor` вызывается автоматически в обратном порядке на всех путях выхода (`return`, `break`, `continue`, конец блока). `drop_effect` транзитивен по полям классов, кортежам, массивам, `variant` и `unique T`.
+  - Если функция владеет значением с `drop_effect = error`, её сигнатура обязана допускать `error` (`: error` или `: variant(..., error)`). При одновременной ошибке тела и деструктора сохраняется первая ошибка.
+- **Перемещение `move`:**
+  - Типы с собственным `dtor`, `unique T` и `shared T` являются move-only: передача владения записывается явно через `move x`, дальнейшее использование перемещённой переменной запрещено при компиляции, а её `dtor` подавляется.
+- **`unique T` и `shared T`:**
+  - `unique T` — единственный владелец в куче (`{ ptr : pointer, deleter : pointer }`, 16 байт в `abi(std)`), move-only; `deleter` вызывает `dtor(T)` и `free` исходного аллокатора.
+  - `shared T` — разделяемое владение (8 байт, указатель на единый блок `[strong_count : u64 | deleter : pointer | T]`), только для типов с `drop_effect(T) == none`, неизменяемый доступ к `T`, копирование владельца только явно через `.clone()`.
+  - Доступ к полям/методам (`u.x`, `s.sum()`, `s.get()`) выполняется заимствованием без копирования счётчика.
+  - Конструирование в куче всегда явное и возвращает `variant`: `unique(T, init) : variant(unique T, error)` и `shared(T, init) : variant(shared T, error)`.
+- **Сервис аллокатора и локальная подмена (`with`):**
+  - Базовый аллокатор модуля — обычный библиотечный сервис (`allocate(size : usize, align : usize) : variant(pointer, error)`, `free(ptr : pointer, size : usize, align : usize) : error`), подменяемый через `ta link --bind` и `ta_lib_open`. При `free != 0` (`double_free`/порча) RAII-обёртка немедленно переходит в диагностическую аварию (`trap`), не навешивая `drop_effect = error` на `unique T`.
+  - Для локальной подмены на участок кода (Шаг 4Б) фиксируется универсальный синтаксис `with <service> = <impl> { ... }` (например `with allocator = my_arena { ... }`, а в дальнейшем и другие сервисы: `clock`, `logger`, `fs`).
+
 ## 7. Управление потоком и встроенные тесты (`ta test`)
 
 - `if cond { ... } else if cond2 { ... } else { ... }` (`cond` строго `bool`)
@@ -182,8 +199,9 @@ test "addition works" {
 
 ### 8.1. Порядок реализации в Компиляторе v0
 1. **Импорты библиотек и модулей (готово):** `import lib::v1 as abc` (`.taexp`, `ObjImportReq`, статическая подстановка в `ta link`, `impl abc::C {}`) и `import mod def as abc` (`export` как `namespace`).
-2. **Шаблоны и `view(T)` / `view(mut T)` (текущая веха):** `any`, `type`, `const`, интерфейсы, `if const ... is ...`, шаблонные классы/интерфейсы/`impl`, однородные кортежи `.view()`, `array(T, N)`, `unsafe_view`.
-3. **Вариативные шаблоны и `variant(T, error)`:** типизированный union на базе вариативных шаблонов + декларации `error` с эмиссией `.ta.errors`/`.ta.error_slots`.
+2. **Шаблоны и `view(T)` / `view(mut T)` (готово):** `any`, `type`, `const`, интерфейсы, `if const ... is ...`, шаблонные классы/интерфейсы/`impl`, однородные кортежи `.view()`, `array(T, N)`, `unsafe_view`.
+3. **Вариативные шаблоны и `variant(T, error)` (готово):** `vatypes`, `vaargs`, `args`, `for const`, типизированный `variant(...)`, `match` / `if res is T`, декларации `error` с эмиссией `.ta.errors`/`.ta.error_slots`.
+4. **Владение, деструкторы и аллокатор (готово):** `dtor()` / `dtor() : error` с транзитивным `drop_effect`, `move`, `unique T`, `shared T`, сервисный аллокатор (`ta link --bind`) и локальная подмена `with allocator = impl { ... }`.
 
 ### 8.2. Запланированные возможности языка
 - **Единый `import путь as alias`:** поиск по корневым папкам от сборщика (начиная с системных) с авторазрешением `export`-блока или `namespace`.
