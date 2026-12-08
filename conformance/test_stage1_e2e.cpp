@@ -135,7 +135,7 @@ void run_stage1_e2e(const std::string &ta_cli, const std::string &sample_so) {
         };
         ta_export_build_input_t aein{
             TA_TRIPLET_LINUX_X86_64_V1, TA_ABI_PROFILE_STD, TA_CC_SYSV_AMD64,
-            afns, 2, nullptr, 0
+            nullptr, 0, afns, 2, nullptr, 0
         };
         ta_buf_t abuf{};
         CHECK_EQ(ta_build_export_block(&aein, &abuf, alloc_api_hash), TA_OK);

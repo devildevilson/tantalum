@@ -581,7 +581,17 @@ int cmd_link(int argc, char **argv) {
         uint8_t api_hash[TA_HASH_SIZE]{};
         std::map<uint32_t, std::string> fn_syms; /* fn_idx -> target ELF symbol */
     };
+    struct ProviderExpSpec {
+        std::string prov_name;
+        std::string taexp_path;
+        std::string obj_id;
+        std::string block;
+    };
     std::map<std::string, ProviderDef> providers;
+    std::vector<ProviderExpSpec> provider_exps;
+    std::set<std::string> provider_obj_ids;
+    std::set<std::string> export_from_ids;
+    std::string export_exp_path;
     /* (scope_id, alias) -> provider_name */
     std::map<std::pair<std::string, std::string>, std::string> explicit_binds;
 
@@ -592,6 +602,8 @@ int cmd_link(int argc, char **argv) {
         else if (arg == "--id" && i + 1 < argc) lib_id = argv[++i];
         else if (arg == "--version" && i + 1 < argc) version_tag = argv[++i];
         else if (arg == "--export-name" && i + 1 < argc) export_name = argv[++i];
+        else if (arg == "--export-exp" && i + 1 < argc) export_exp_path = argv[++i];
+        else if (arg == "--export-from" && i + 1 < argc) export_from_ids.insert(argv[++i]);
         else if (arg == "--abi" && i + 1 < argc) abi_profile = argv[++i];
         else if (arg == "--cc" && i + 1 < argc) target_cc = argv[++i];
         else if (arg == "--init" && i + 1 < argc) init_sym = argv[++i];
@@ -600,6 +612,34 @@ int cmd_link(int argc, char **argv) {
         else if (arg == "--root" && i + 1 < argc) root_paths.emplace_back(argv[++i]);
         else if (arg == "--trust" && i + 1 < argc) trust_paths.emplace_back(argv[++i]);
         else if (arg == "--no-embed-export") embed_export = false;
+        else if (arg == "--provider-exp" && i + 1 < argc) {
+            /* Format: prov_name=path.taexp:obj_id:block */
+            std::string spec = argv[++i];
+            auto eq = spec.find('=');
+            if (eq == std::string::npos) {
+                std::cerr << "error: --provider-exp format is prov_name=path.taexp:obj_id:block\n";
+                return 1;
+            }
+            std::string pname = spec.substr(0, eq);
+            std::string rhs = spec.substr(eq + 1);
+            auto c2 = rhs.rfind(':');
+            if (c2 == std::string::npos || c2 == 0) {
+                std::cerr << "error: --provider-exp format is prov_name=path.taexp:obj_id:block\n";
+                return 1;
+            }
+            auto c1 = rhs.rfind(':', c2 - 1);
+            if (c1 == std::string::npos) {
+                std::cerr << "error: --provider-exp format is prov_name=path.taexp:obj_id:block\n";
+                return 1;
+            }
+            ProviderExpSpec ps;
+            ps.prov_name = pname;
+            ps.taexp_path = rhs.substr(0, c1);
+            ps.obj_id = rhs.substr(c1 + 1, c2 - c1 - 1);
+            ps.block = rhs.substr(c2 + 1);
+            provider_obj_ids.insert(ps.obj_id);
+            provider_exps.push_back(std::move(ps));
+        }
         else if (arg == "--provider" && i + 1 < argc) {
             /* Format: prov_name:api_hash_hex:fn_idx:target_elf_sym */
             auto p = split_char(argv[++i], ':');
@@ -688,6 +728,51 @@ int cmd_link(int argc, char **argv) {
         }
     }
     ta_trust_store_destroy(store);
+
+    /* Resolve --provider-exp declarations from .taexp contracts + loaded provider objects */
+    for (const auto &ps : provider_exps) {
+        std::vector<uint8_t> ebytes;
+        if (!read_bytes(ps.taexp_path, ebytes)) {
+            std::cerr << "error: cannot read --provider-exp file: " << ps.taexp_path << "\n";
+            return 1;
+        }
+        ta_export_view_t eview{};
+        ta_status_t est = ta_parse_export_block(ebytes.data(), ebytes.size(), &eview);
+        if (est != TA_OK) {
+            std::cerr << "error: invalid .taexp in --provider-exp (" << ps.taexp_path
+                      << "): " << ta_status_str(est) << "\n";
+            return 1;
+        }
+        const LoadedObj *pobj = nullptr;
+        for (const auto &o : objs) {
+            if (o.id == ps.obj_id) { pobj = &o; break; }
+        }
+        if (!pobj) {
+            ta_export_view_free(&eview);
+            std::cerr << "error: --provider-exp references unknown input object id '" << ps.obj_id << "'\n";
+            return 1;
+        }
+        ProviderDef &pd = providers[ps.prov_name];
+        std::memcpy(pd.api_hash, eview.exec_api_hash, TA_HASH_SIZE);
+        for (uint32_t fi = 0; fi < eview.header.fn_count; ++fi) {
+            std::string fname = pool_str(eview.strings, eview.fns[fi].name_str);
+            bool matched = false;
+            for (const auto &ef : pobj->exports) {
+                if (ef.block_name == ps.block && ef.export_fn_name == fname) {
+                    pd.fn_syms[fi] = ef.elf_sym;
+                    matched = true;
+                    break;
+                }
+            }
+            if (!matched) {
+                ta_export_view_free(&eview);
+                std::cerr << "error: provider object '" << ps.obj_id << "' missing export '"
+                          << ps.block << "::" << fname << "' required by " << ps.taexp_path << "\n";
+                return 1;
+            }
+        }
+        ta_export_view_free(&eview);
+    }
 
     /* Compute transitive service bindings (parent --bind propagates to dep_libs unless overridden) */
     std::map<std::string, std::vector<std::string>> dep_graph;
@@ -789,15 +874,23 @@ int cmd_link(int argc, char **argv) {
             patches.push_back({l.domain_key, l.entity_key, usym, l.target_offset, l.is_domain_count});
         }
 
-        for (const auto &e : o.exports) {
-            if (e.block_name == export_name) {
-                if (export_fn_to_sym.count(e.export_fn_name)) {
-                    fs::remove_all(scratch);
-                    std::cerr << "error: duplicate exported function in block '" << export_name
-                              << "': " << e.export_fn_name << "\n";
-                    return 1;
+        bool contribute_exports = false;
+        if (!export_from_ids.empty()) {
+            contribute_exports = export_from_ids.count(o.id) > 0;
+        } else {
+            contribute_exports = provider_obj_ids.count(o.id) == 0;
+        }
+        if (contribute_exports) {
+            for (const auto &e : o.exports) {
+                if (e.block_name == export_name) {
+                    if (export_fn_to_sym.count(e.export_fn_name)) {
+                        fs::remove_all(scratch);
+                        std::cerr << "error: duplicate exported function in block '" << export_name
+                                  << "': " << e.export_fn_name << "\n";
+                        return 1;
+                    }
+                    export_fn_to_sym[e.export_fn_name] = e.elf_sym;
                 }
-                export_fn_to_sym[e.export_fn_name] = e.elf_sym;
             }
         }
 
@@ -850,42 +943,86 @@ int cmd_link(int argc, char **argv) {
         }
     }
 
-    /* Build unified TAEX, .ta.manifest, .ta.bindings */
-    std::vector<ta_fn_spec_t> fn_specs;
+    /* Build unified TAEX (or load full typed --export-exp), .ta.manifest, .ta.bindings */
     std::vector<ta_fn_binding_t> fn_binds;
-    uint32_t fidx = 0;
-    for (const auto &[exp_fn, elf_sym] : export_fn_to_sym) {
-        uint64_t rva = 0;
-        if (!elf_find_symbol_rva(elf_bytes, elf_sym, rva)) {
-            std::cerr << "error: exported ELF symbol not found in linked output: " << elf_sym << "\n";
-            return 1;
-        }
-        ta_fn_spec_t fs{};
-        fs.name = exp_fn.c_str();
-        fs.calling_conv = nullptr;
-        fs.ret_type_id = TA_TYPE_UNIT;
-        fn_specs.push_back(fs);
-
-        ta_fn_binding_t fb{};
-        fb.export_idx = 0;
-        fb.fn_idx = fidx++;
-        fb.code_rva = rva;
-        fn_binds.push_back(fb);
-    }
-
-    ta_export_build_input_t ein{};
-    ein.target_triplet = objs[0].target_triplet.c_str();
-    ein.abi_profile = abi_profile.c_str();
-    ein.target_cc = target_cc.c_str();
-    ein.fns = fn_specs.empty() ? nullptr : fn_specs.data();
-    ein.fn_count = static_cast<uint32_t>(fn_specs.size());
-
     ta_buf_t taex_buf{}, man_buf{}, bind_buf{};
     uint8_t api_hash[TA_HASH_SIZE]{};
-    ta_status_t st = ta_build_export_block(&ein, &taex_buf, api_hash);
-    if (st != TA_OK) {
-        std::cerr << "error: build TAEX failed: " << ta_status_str(st) << "\n";
-        return 1;
+    ta_status_t st = TA_OK;
+
+    if (!export_exp_path.empty()) {
+        std::vector<uint8_t> ebytes;
+        if (!read_bytes(export_exp_path, ebytes)) {
+            std::cerr << "error: cannot read --export-exp file: " << export_exp_path << "\n";
+            return 1;
+        }
+        ta_export_view_t eview{};
+        st = ta_parse_export_block(ebytes.data(), ebytes.size(), &eview);
+        if (st != TA_OK) {
+            std::cerr << "error: invalid --export-exp: " << ta_status_str(st) << "\n";
+            return 1;
+        }
+        abi_profile = eview.header.abi_profile;
+        std::memcpy(api_hash, eview.exec_api_hash, TA_HASH_SIZE);
+        for (uint32_t fi = 0; fi < eview.header.fn_count; ++fi) {
+            std::string fname = pool_str(eview.strings, eview.fns[fi].name_str);
+            auto eit = export_fn_to_sym.find(fname);
+            if (eit == export_fn_to_sym.end()) {
+                ta_export_view_free(&eview);
+                std::cerr << "error: --export-exp function '" << fname << "' not exported by linked objects\n";
+                return 1;
+            }
+            uint64_t rva = 0;
+            if (!elf_find_symbol_rva(elf_bytes, eit->second, rva)) {
+                ta_export_view_free(&eview);
+                std::cerr << "error: exported ELF symbol not found in linked output: " << eit->second << "\n";
+                return 1;
+            }
+            ta_fn_binding_t fb{};
+            fb.export_idx = 0;
+            fb.fn_idx = fi;
+            fb.code_rva = rva;
+            fn_binds.push_back(fb);
+        }
+        ta_export_view_free(&eview);
+        taex_buf.data = static_cast<uint8_t *>(std::malloc(ebytes.size()));
+        if (!taex_buf.data) { std::cerr << "error: out of memory\n"; return 1; }
+        std::memcpy(taex_buf.data, ebytes.data(), ebytes.size());
+        taex_buf.len = ebytes.size();
+        taex_buf.cap = ebytes.size();
+    } else {
+        std::vector<ta_fn_spec_t> fn_specs;
+        uint32_t fidx = 0;
+        for (const auto &[exp_fn, elf_sym] : export_fn_to_sym) {
+            uint64_t rva = 0;
+            if (!elf_find_symbol_rva(elf_bytes, elf_sym, rva)) {
+                std::cerr << "error: exported ELF symbol not found in linked output: " << elf_sym << "\n";
+                return 1;
+            }
+            ta_fn_spec_t fs{};
+            fs.name = exp_fn.c_str();
+            fs.calling_conv = nullptr;
+            fs.ret_type_id = TA_TYPE_UNIT;
+            fn_specs.push_back(fs);
+
+            ta_fn_binding_t fb{};
+            fb.export_idx = 0;
+            fb.fn_idx = fidx++;
+            fb.code_rva = rva;
+            fn_binds.push_back(fb);
+        }
+
+        ta_export_build_input_t ein{};
+        ein.target_triplet = objs[0].target_triplet.c_str();
+        ein.abi_profile = abi_profile.c_str();
+        ein.target_cc = target_cc.c_str();
+        ein.fns = fn_specs.empty() ? nullptr : fn_specs.data();
+        ein.fn_count = static_cast<uint32_t>(fn_specs.size());
+
+        st = ta_build_export_block(&ein, &taex_buf, api_hash);
+        if (st != TA_OK) {
+            std::cerr << "error: build TAEX failed: " << ta_status_str(st) << "\n";
+            return 1;
+        }
     }
 
     uint16_t mflags = 0;

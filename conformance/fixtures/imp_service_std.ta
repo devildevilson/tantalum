@@ -1,0 +1,24 @@
+// SPDX-FileCopyrightText: 2026 Tantalum Project Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+module service_std
+
+fn helper_calc(v : i64) : i64 {
+  return v * 2 + 1
+}
+
+export v1 {
+  class point {
+    x : i32
+    y : i32
+  }
+
+  fn make_point(x : i32, y : i32) : point {
+    p : point = {x, y}
+    return p
+  }
+
+  fn transform(v : i64) : i64 {
+    return helper_calc(v)
+  }
+}

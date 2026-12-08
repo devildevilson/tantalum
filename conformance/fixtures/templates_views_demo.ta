@@ -1,0 +1,204 @@
+// SPDX-FileCopyrightText: 2026 Tantalum Project Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+module templates_views_demo
+
+interface has_val {
+  fn get_val(this : self) : i32
+}
+
+interface getter(T : type) {
+  fn get(this : self) : T
+}
+
+class point abi(std) {
+  x : i32
+  y : i32
+}
+
+class tag_only {
+  code : i32
+}
+
+class my_box(T : type) : getter(T) {
+  val : T
+}
+
+impl my_box(T : type) {
+  fn get(this : self) : T {
+    return this.val
+  }
+
+  fn set(this : mut self, v : T) {
+    this.val = v
+  }
+}
+
+class int_holder : has_val {
+  v : i32
+
+  fn get_val(this : self) : i32 {
+    return this.v
+  }
+}
+
+class fixed_buf(T : type, N : const usize) {
+  data : array(T, N)
+}
+
+impl fixed_buf(T : type, N : const usize) {
+  fn count(this : self) : usize {
+    return N
+  }
+
+  fn at(this : self, i : usize) : T {
+    return this.data[i]
+  }
+}
+
+// 1. `any` + `if const ... is ...` (dead branches discarded before typecheck!)
+fn classify(a : any, b : i32) : i32 {
+  if const a is f64 {
+    return i32(a * 10.0) + b
+  } else if const a is number {
+    return i32(a + 1) + b
+  } else if const a is has_val {
+    return a.get_val() + b
+  } else {
+    return b
+  }
+}
+
+// 2. `T : type` + `b : T` + `c : as b` -> called as `pick_second(point, {}, {3, 4})`
+fn pick_second(T : type, b : T, c : as b) : T {
+  _ := b
+  return c
+}
+
+// 3. `const` specialization
+fn scale_const(N : const i32, x : i32) : i32 {
+  return x * N
+}
+
+// 4. Arbitrary template parameter ordering: `as a` BEFORE `a : any`, `const` & `type` mixed!
+fn mixed_order(b : as a, k : const i32, a : any, T : type, fallback : T) : T {
+  if const T is i32 {
+    return i32(a + b) * k
+  } else {
+    return fallback
+  }
+}
+
+// 5. Generic `mut` swap
+fn swap(T : type, a : mut T, b : mut T) {
+  tmp := a
+  a = b
+  b = tmp
+}
+
+// 6. Template interface constraint `getter(T)`
+fn read_getter(T : type, g : getter(T)) : T {
+  return g.get()
+}
+
+// 7. Template functions over `view(T)` and `view(mut T)`
+fn sum_view(T : type, v : view(T)) : T {
+  acc : mut T = {}
+  for x in v {
+    acc += x
+  }
+  return acc
+}
+
+fn fill_view(T : type, v : view(mut T), val : T) {
+  for i in usize(0)..v.len {
+    v[i] = val
+  }
+}
+
+export v1 {
+  fn sum_i32_view(v : view(i32)) : i32 {
+    return sum_view(i32, v)
+  }
+
+  fn double_in_place(v : view(mut i32)) {
+    for i in usize(0)..v.len {
+      v[i] = v[i] * 2
+    }
+  }
+}
+
+test "any with if const is type and interface" {
+  assert(classify(10, 5) == 16)
+  assert(classify(2.5, 5) == 30)
+  h : int_holder = {40}
+  assert(classify(h, 2) == 42)
+  t : tag_only = {99}
+  assert(classify(t, 7) == 7)
+}
+
+test "type param, const param, arbitrary order, and mut swap" {
+  p := pick_second(point, {}, {3, 4})
+  assert(p.x == 3 && p.y == 4)
+  z := pick_second(point, {}, {})
+  assert(z.x == 0 && z.y == 0)
+
+  assert(scale_const(4, 10) == 40)
+  assert(scale_const(5, 10) == 50)
+
+  assert(mixed_order(2, 3, 5, i32, 0) == 21)
+  mp := mixed_order(1, 2, 3, point, {8, 9})
+  assert(mp.x == 8 && mp.y == 9)
+
+  x : mut = 11
+  y : mut = 22
+  swap(i32, x, y)
+  assert(x == 22 && y == 11)
+}
+
+test "template class, template interface, impl, and fixed array" {
+  b : mut my_box(i32) = {7}
+  assert(b.get() == 7)
+  assert(read_getter(i32, b) == 7)
+  b.set(42)
+  assert(b.get() == 42)
+
+  fb : fixed_buf(i64, 3) = {{10, 20, 30}}
+  assert(fb.count() == usize(3))
+  assert(fb.at(1) == i64(20))
+}
+
+test "homogeneous tuple view, view_mut, slice, string view, and unsafe_view" {
+  // Homogeneous tuple without manual count -> .view() / .view_mut() / .len / indexing!
+  nums : mut = {1, 2, 3, 4}
+  assert(nums.len == usize(4))
+  assert(nums[2] == 3)
+
+  mv := nums.view_mut()
+  assert(sum_view(i32, mv) == 10) // safe view(mut i32) -> view(i32) narrowing
+
+  mv[1] = 20
+  assert(nums[1] == 20)
+  assert(sum_view(i32, nums.view()) == 28)
+
+  sub := mv.slice(1, 3)
+  assert(sub.len == usize(2))
+  assert(sum_view(i32, sub) == 23)
+
+  fill_view(i32, sub, 5)
+  assert(nums[0] == 1 && nums[1] == 5 && nums[2] == 5 && nums[3] == 4)
+
+  // String literal as view(u8)
+  s := "tantalum"
+  assert(s.len == usize(8))
+  assert(s[0] == u8(116)) // 't'
+
+  // Explicit unsafe_view / unsafe_view_mut + sizeof / alignof
+  assert(sizeof(i32) == usize(4))
+  assert(alignof(i64) == usize(8))
+  raw_ro := unsafe_view(i32, mv.ptr, mv.len)
+  assert(sum_view(i32, raw_ro) == 15)
+  raw_rw := unsafe_view_mut(i32, mv.ptr, mv.len)
+  raw_rw[0] = 100
+  assert(nums[0] == 100)
+}

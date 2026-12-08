@@ -3,8 +3,13 @@
 
 #include "sema.hpp"
 
+#include "ta/format_v0.h"
+#include "ta_runtime/format.h"
+
 #include <algorithm>
 #include <cstdlib>
+#include <cstring>
+#include <map>
 #include <set>
 
 namespace ta_comp {
@@ -49,6 +54,28 @@ std::string sanitize_sym(const std::string &s) {
   return out;
 }
 
+std::string make_fn_elf_sym(const std::string &mod_name,
+                            const std::string &exp_blk,
+                            const std::string &ns_pfx,
+                            const std::string &owner_class,
+                            const std::string &name) {
+  std::string s = "__ta_m_" + sanitize_sym(mod_name);
+  if (!owner_class.empty()) {
+    s += "__c_" + sanitize_sym(owner_class) + "__" + sanitize_sym(name);
+  } else {
+    if (!exp_blk.empty()) s += "__e_" + sanitize_sym(exp_blk);
+    if (!ns_pfx.empty()) s += "__n_" + sanitize_sym(ns_pfx);
+    s += "__" + sanitize_sym(name);
+  }
+  return s;
+}
+
+std::string pool_str(const ta_strpool_view_t &pool, uint32_t idx) {
+  ta_str_slice_t sl{};
+  if (!ta_strpool_get(&pool, idx, &sl)) return {};
+  return std::string(sl.ptr, sl.len);
+}
+
 struct flat_iface {
   std::string name;
   std::vector<sem_field> fields;
@@ -74,59 +101,113 @@ struct var_binding {
 
 class analyzer {
 public:
-  analyzer(const module_ast &ast, bool include_tests)
-      : ast_(ast), include_tests_(include_tests) {}
+  analyzer(const module_ast &ast, bool include_tests, const sema_context &ctx)
+      : ast_(ast), include_tests_(include_tests), ctx_(ctx) {}
 
   sema_result run() {
     res_.module_name = ast_.module_name;
     init_builtin_types();
 
-    // 1. Register using aliases
-    for (const auto &u : ast_.usings) {
-      if (using_map_.count(u.alias)) {
-        fail(u.loc, "duplicate using alias: " + u.alias);
-        return std::move(res_);
+    // 0. Process imports (library .taexp contracts & source modules)
+    for (const auto &imp : ast_.imports) {
+      if (imp.is_source_mod) {
+        if (!load_source_module_import(imp)) return std::move(res_);
+      } else {
+        if (!load_library_import(imp)) return std::move(res_);
       }
-      using_map_[u.alias] = u.target.get();
     }
 
-    // 2. Pre-register class names (so methods & self references resolve)
+    // 1. Register using aliases
+    for (const auto &u : ast_.usings) {
+      std::string uname = u.ns_prefix.empty() ? u.alias : (u.ns_prefix + "::" + u.alias);
+      if (using_map_.count(uname)) {
+        fail(u.loc, "duplicate using alias: " + uname);
+        return std::move(res_);
+      }
+      using_map_[uname] = u.target.get();
+      if (!u.export_block.empty()) {
+        using_map_[u.export_block + "::" + uname] = u.target.get();
+      }
+    }
+
+    // 2. Pre-register concrete class names & store class templates
     for (const auto &c : ast_.classes) {
-      if (named_types_.count(c.name)) {
-        fail(c.loc, "duplicate class definition: " + c.name);
+      std::string cname = c.ns_prefix.empty() ? c.name : (c.ns_prefix + "::" + c.name);
+      if (!c.template_params.empty()) {
+        class_templates_[cname] = &c;
+        if (!c.export_block.empty()) {
+          class_templates_[c.export_block + "::" + cname] = &c;
+        }
+        continue;
+      }
+      if (named_types_.count(cname)) {
+        fail(c.loc, "duplicate class definition: " + cname);
         return std::move(res_);
       }
       sem_type st;
       st.kind = sem_type_kind::class_t;
-      st.name = c.name;
+      st.name = cname;
       st.abi_profile = c.abi_profile;
+      st.has_explicit_abi = c.has_explicit_abi;
+      st.export_block = c.export_block;
+      st.export_name = c.export_block.empty() ? "" : cname;
       uint32_t tid = static_cast<uint32_t>(res_.types.size());
       res_.types.push_back(st);
-      named_types_[c.name] = tid;
+      named_types_[cname] = tid;
+      if (!c.export_block.empty()) {
+        named_types_[c.export_block + "::" + cname] = tid;
+      }
     }
 
-    // 3. Flatten interfaces (with inheritance & duplicate-signature merging)
+    // 3. Register interface templates & flatten concrete interfaces
     for (const auto &iface : ast_.interfaces) {
-      iface_ast_[iface.name] = &iface;
+      std::string iname = iface.ns_prefix.empty() ? iface.name : (iface.ns_prefix + "::" + iface.name);
+      if (!iface.template_params.empty()) {
+        iface_templates_[iname] = &iface;
+        if (!iface.export_block.empty()) {
+          iface_templates_[iface.export_block + "::" + iname] = &iface;
+        }
+        continue;
+      }
+      iface_ast_[iname] = &iface;
+      if (!iface.export_block.empty()) {
+        iface_ast_[iface.export_block + "::" + iname] = &iface;
+      }
     }
     for (const auto &iface : ast_.interfaces) {
+      if (!iface.template_params.empty()) continue;
+      std::string iname = iface.ns_prefix.empty() ? iface.name : (iface.ns_prefix + "::" + iface.name);
       std::set<std::string> visiting;
-      if (!flatten_interface(iface.name, visiting)) return std::move(res_);
+      if (!flatten_interface(iname, visiting)) return std::move(res_);
+      if (!iface.export_block.empty()) {
+        flat_ifaces_[iface.export_block + "::" + iname] = flat_ifaces_[iname];
+      }
     }
 
-    // 4. Populate class fields (explicit or expanded via `from I`) and compute layout
+    // 3.5. Register template impl blocks BEFORE instantiating any template classes!
+    for (const auto &im : ast_.impls) {
+      if (!im.template_params.empty()) {
+        impl_templates_[im.class_name].push_back(&im);
+      }
+    }
+
+    // 4. Populate concrete class fields (explicit or expanded via `from I`) and compute layout
     for (const auto &c : ast_.classes) {
-      uint32_t tid = named_types_.at(c.name);
-      if (!c.from_iface.empty()) {
-        auto it = flat_ifaces_.find(c.from_iface);
+      if (!c.template_params.empty()) continue;
+      std::string cname = c.ns_prefix.empty() ? c.name : (c.ns_prefix + "::" + c.name);
+      uint32_t tid = named_types_.at(cname);
+      if (c.from_iface) {
+        std::string iname = resolve_iface_type_name(c.from_iface.get(), nullptr, nullptr);
+        if (!ok()) return std::move(res_);
+        auto it = flat_ifaces_.find(iname);
         if (it == flat_ifaces_.end()) {
-          fail(c.loc, "unknown interface in 'from': " + c.from_iface);
+          fail(c.loc, "unknown interface in 'from': " + iname);
           return std::move(res_);
         }
         res_.types[tid].fields = it->second.fields;
       } else {
         for (const auto &f : c.fields) {
-          uint32_t ftid = resolve_type(f.type.get(), c.name);
+          uint32_t ftid = resolve_type(f.type.get(), cname);
           if (!ok()) return std::move(res_);
           res_.types[tid].fields.push_back({f.name, ftid, 0, f.is_mut});
         }
@@ -134,46 +215,80 @@ public:
       compute_struct_layout(res_.types[tid]);
     }
 
-    // 5. Register all concrete functions, class methods, impl methods, and generic `number` templates
+    // 5. Register all concrete functions, class methods, concrete impl methods, and templates
     for (const auto &f : ast_.functions) {
       if (!register_function(f, "")) return std::move(res_);
     }
     for (const auto &c : ast_.classes) {
+      if (!c.template_params.empty()) continue;
+      std::string cname = c.ns_prefix.empty() ? c.name : (c.ns_prefix + "::" + c.name);
       for (const auto &m : c.methods) {
-        if (!register_function(m, c.name)) return std::move(res_);
+        if (!register_function(m, cname)) return std::move(res_);
       }
     }
     for (const auto &im : ast_.impls) {
-      if (!named_types_.count(im.class_name)) {
+      if (!im.template_params.empty()) continue;
+      auto tit = named_types_.find(im.class_name);
+      if (tit == named_types_.end() || res_.types[tit->second].kind != sem_type_kind::class_t) {
         fail(im.loc, "impl for unknown class: " + im.class_name);
         return std::move(res_);
       }
+      std::string canonical_cname = res_.types[tit->second].name;
       for (const auto &m : im.methods) {
-        if (!register_function(m, im.class_name)) return std::move(res_);
+        if (!register_function(m, canonical_cname)) return std::move(res_);
       }
     }
 
-    // 6. Apply re-exports inside `export v1 abi(std) { detail::helper }`
+    // 6. Apply re-exports inside `export v1 abi(std) { detail::helper | my_class }`
     for (const auto &rx : ast_.reexports) {
-      auto it = fn_by_name_.find(rx.target_name);
-      if (it == fn_by_name_.end()) {
-        fail(rx.loc, "unknown symbol in export block: " + rx.target_name);
-        return std::move(res_);
+      auto fit = fn_by_name_.find(rx.target_name);
+      if (fit != fn_by_name_.end()) {
+        auto &sf = res_.functions[fit->second];
+        sf.export_block = rx.block_name;
+        sf.export_abi = rx.abi_profile;
+        sf.export_name = rx.target_name;
+        continue;
       }
-      auto &sf = res_.functions[it->second];
-      sf.export_block = rx.block_name;
-      sf.export_abi = rx.abi_profile;
-      sf.export_name = rx.target_name;
+      auto tit = named_types_.find(rx.target_name);
+      if (tit != named_types_.end() && res_.types[tit->second].kind == sem_type_kind::class_t) {
+        auto &ct = res_.types[tit->second];
+        if (!ct.has_explicit_abi) {
+          ct.abi_profile = rx.abi_profile;
+        }
+        if (ct.abi_profile == "native") {
+          fail(rx.loc, "cannot export class '" + ct.name + "' with explicit abi(native)");
+          return std::move(res_);
+        }
+        ct.export_block = rx.block_name;
+        ct.export_name = rx.target_name;
+        continue;
+      }
+      fail(rx.loc, "unknown symbol in export block: " + rx.target_name);
+      return std::move(res_);
     }
 
-    // 7. Verify interface contracts for `class C : I` and `class C from I`
+    // 7. Verify interface contracts for concrete `class C : I` and `class C from I`
     for (const auto &c : ast_.classes) {
-      std::vector<std::string> req_ifaces = c.ifaces;
-      if (!c.from_iface.empty()) req_ifaces.push_back(c.from_iface);
+      if (!c.template_params.empty()) continue;
+      std::string cname = c.ns_prefix.empty() ? c.name : (c.ns_prefix + "::" + c.name);
+      std::vector<std::string> req_ifaces;
+      for (const auto &itp : c.ifaces) {
+        std::string iname = resolve_iface_type_name(itp.get(), nullptr, nullptr);
+        if (!ok()) return std::move(res_);
+        req_ifaces.push_back(std::move(iname));
+      }
+      if (c.from_iface) {
+        std::string iname = resolve_iface_type_name(c.from_iface.get(), nullptr, nullptr);
+        if (!ok()) return std::move(res_);
+        req_ifaces.push_back(std::move(iname));
+      }
       for (const auto &iname : req_ifaces) {
-        if (!verify_class_implements(c, iname)) return std::move(res_);
+        if (!verify_class_implements_by_name(cname, iname, c.loc)) return std::move(res_);
       }
     }
+
+    // 7.5. Verify export ABI rules (no abi(native) crosses a public export boundary)
+    if (!verify_export_abis()) return std::move(res_);
 
     // 8. Register test blocks (when compiling with include_tests)
     if (include_tests_) {
@@ -192,10 +307,25 @@ public:
       }
     }
 
-    // 9. Type-check and constant-fold all function bodies (note: loop index may grow
+    // 9. Type-check and constant-fold all non-extern function bodies (note: loop index may grow
     //    as generic `number`/`as` templates get monomorphized on demand!)
     for (size_t idx = 0; idx < res_.functions.size(); ++idx) {
+      if (res_.functions[idx].is_extern) continue;
       if (!check_function_body(idx)) return std::move(res_);
+    }
+
+    // 10. Collect referenced library import requirements (ObjImportReq)
+    for (const auto &sf : res_.functions) {
+      if (sf.is_lib_import && sf.is_used) {
+        sem_import_req req;
+        req.alias = sf.import_alias;
+        req.block = sf.import_block;
+        req.expected_api_hash = sf.import_api_hash;
+        req.fn_idx = sf.import_fn_idx;
+        req.fn_name = sf.import_fn_name;
+        req.local_sym = sf.elf_symbol;
+        res_.import_reqs.push_back(std::move(req));
+      }
     }
 
     return std::move(res_);
@@ -204,6 +334,7 @@ public:
 private:
   const module_ast &ast_;
   bool include_tests_ = false;
+  sema_context ctx_;
   sema_result res_;
 
   // Builtin type IDs
@@ -215,11 +346,15 @@ private:
   std::unordered_map<std::string, uint32_t> named_types_;
   std::unordered_map<std::string, const type_expr *> using_map_;
   std::unordered_map<std::string, const interface_decl *> iface_ast_;
+  std::unordered_map<std::string, const interface_decl *> iface_templates_;
+  std::unordered_map<std::string, const class_decl *> class_templates_;
+  std::unordered_map<std::string, std::vector<const impl_decl *>> impl_templates_;
   std::unordered_map<std::string, flat_iface> flat_ifaces_;
+  std::unordered_map<std::string, std::set<std::string>> iface_ancestors_;
 
   std::unordered_map<std::string, size_t> fn_by_name_; // full name -> res_.functions index
   std::unordered_map<std::string, const fn_decl *> generic_fns_;
-  std::unordered_map<std::string, size_t> mono_cache_; // "name#tid" -> res_.functions index
+  std::unordered_map<std::string, size_t> mono_cache_; // canonical key -> res_.functions index
   std::unordered_map<std::string, size_t> methods_;    // "Class::method" -> res_.functions index
 
   // Active function checking state
@@ -228,6 +363,8 @@ private:
   uint32_t cur_ret_type_ = 0;
   bool cur_is_test_ = false;
   int loop_depth_ = 0;
+  std::unordered_map<std::string, uint32_t> cur_ct_types_;
+  std::unordered_map<std::string, ct_const_val> cur_ct_consts_;
   std::vector<std::unordered_map<std::string, var_binding>> scopes_;
 
   bool ok() const { return res_.error.empty(); }
@@ -311,14 +448,412 @@ private:
     return id;
   }
 
+  uint32_t intern_view_type(uint32_t elem_tid, bool is_mut) {
+    for (uint32_t i = 0; i < res_.types.size(); ++i) {
+      if (res_.types[i].kind == sem_type_kind::view_t &&
+          res_.types[i].elem_type_id == elem_tid &&
+          res_.types[i].is_mut_view == is_mut) {
+        return i;
+      }
+    }
+    sem_type t;
+    t.kind = sem_type_kind::view_t;
+    t.elem_type_id = elem_tid;
+    t.is_mut_view = is_mut;
+    t.name = std::string(is_mut ? "view(mut " : "view(") + res_.types[elem_tid].name + ")";
+    t.size = 16;
+    t.align = 8;
+    t.fields.push_back({"ptr", tid_ptr_, 0, false});
+    t.fields.push_back({"len", tid_usize_, 8, false});
+    uint32_t id = static_cast<uint32_t>(res_.types.size());
+    res_.types.push_back(std::move(t));
+    return id;
+  }
+
+  uint32_t intern_array_type(uint32_t elem_tid, uint64_t len) {
+    for (uint32_t i = 0; i < res_.types.size(); ++i) {
+      if (res_.types[i].kind == sem_type_kind::array_t &&
+          res_.types[i].elem_type_id == elem_tid &&
+          res_.types[i].array_len == len) {
+        return i;
+      }
+    }
+    sem_type t;
+    t.kind = sem_type_kind::array_t;
+    t.elem_type_id = elem_tid;
+    t.array_len = len;
+    t.name = "array(" + res_.types[elem_tid].name + "," + std::to_string(len) + ")";
+    uint32_t esz = res_.types[elem_tid].size;
+    uint32_t eal = res_.types[elem_tid].align ? res_.types[elem_tid].align : 1u;
+    uint32_t stride = round_up(esz, eal);
+    t.align = eal;
+    t.size = static_cast<uint32_t>(stride * len);
+    uint32_t id = static_cast<uint32_t>(res_.types.size());
+    res_.types.push_back(std::move(t));
+    return id;
+  }
+
+  bool is_homogeneous_tuple(const sem_type &t, uint32_t &out_elem_tid) const {
+    if (t.kind != sem_type_kind::tuple_t || t.fields.empty()) return false;
+    uint32_t first = t.fields[0].type_id;
+    for (size_t i = 1; i < t.fields.size(); ++i) {
+      if (t.fields[i].type_id != first) return false;
+    }
+    out_elem_tid = first;
+    return true;
+  }
+
+  bool types_assignable(uint32_t actual_tid, uint32_t expected_tid) const {
+    if (actual_tid == expected_tid) return true;
+    const auto &at = res_.types[actual_tid];
+    const auto &et = res_.types[expected_tid];
+    // Safe narrowing: view(mut T) -> view(T)
+    if (at.kind == sem_type_kind::view_t && et.kind == sem_type_kind::view_t &&
+        at.is_mut_view && !et.is_mut_view && at.elem_type_id == et.elem_type_id) {
+      return true;
+    }
+    return false;
+  }
+
+  bool eval_static_int_expr(const expr *e,
+                            const std::unordered_map<std::string, ct_const_val> *ct_consts,
+                            int64_t &out_val) {
+    if (!e) return false;
+    if (e->kind == expr_kind::int_lit) {
+      out_val = static_cast<int64_t>(e->int_val);
+      return true;
+    }
+    if (e->kind == expr_kind::ident) {
+      if (ct_consts) {
+        auto it = ct_consts->find(e->text);
+        if (it != ct_consts->end()) {
+          out_val = it->second.int_val;
+          return true;
+        }
+      }
+      auto cit = cur_ct_consts_.find(e->text);
+      if (cit != cur_ct_consts_.end()) {
+        out_val = cit->second.int_val;
+        return true;
+      }
+      if (auto *vb = lookup_var(e->text)) {
+        if (vb->is_const_int) {
+          out_val = vb->const_int;
+          return true;
+        }
+      }
+      return false;
+    }
+    if (e->kind == expr_kind::unary && e->op == token_kind::minus) {
+      int64_t v = 0;
+      if (!eval_static_int_expr(e->lhs.get(), ct_consts, v)) return false;
+      out_val = -v;
+      return true;
+    }
+    if (e->kind == expr_kind::binary) {
+      int64_t a = 0, b = 0;
+      if (!eval_static_int_expr(e->lhs.get(), ct_consts, a) ||
+          !eval_static_int_expr(e->rhs.get(), ct_consts, b)) return false;
+      switch (e->op) {
+        case token_kind::plus:    out_val = a + b; return true;
+        case token_kind::minus:   out_val = a - b; return true;
+        case token_kind::star:    out_val = a * b; return true;
+        case token_kind::slash:   if (b == 0) return false; out_val = a / b; return true;
+        case token_kind::percent: if (b == 0) return false; out_val = a % b; return true;
+        case token_kind::shl:     out_val = a << b; return true;
+        case token_kind::shr:     out_val = a >> b; return true;
+        default: return false;
+      }
+    }
+    return false;
+  }
+
+  std::string resolve_iface_type_name(
+      const type_expr *te,
+      const std::unordered_map<std::string, uint32_t> *ct_types,
+      const std::unordered_map<std::string, ct_const_val> *ct_consts) {
+    if (!te) return {};
+    if (te->kind == type_expr_kind::named) {
+      return te->name;
+    }
+    if (te->kind == type_expr_kind::applied) {
+      return instantiate_template_iface(te, ct_types, ct_consts);
+    }
+    fail(te->loc, "expected interface name");
+    return {};
+  }
+
+  std::string instantiate_template_iface(
+      const type_expr *te,
+      const std::unordered_map<std::string, uint32_t> *outer_ct_types,
+      const std::unordered_map<std::string, ct_const_val> *outer_ct_consts) {
+    auto it = iface_templates_.find(te->name);
+    if (it == iface_templates_.end()) {
+      fail(te->loc, "unknown template interface: " + te->name);
+      return {};
+    }
+    const interface_decl *tmpl = it->second;
+    if (te->app_args.size() != tmpl->template_params.size()) {
+      fail(te->loc, "wrong template argument count for interface '" + te->name + "'");
+      return {};
+    }
+
+    std::unordered_map<std::string, uint32_t> ct_types;
+    std::unordered_map<std::string, ct_const_val> ct_consts;
+    std::string canon = te->name + "(";
+    for (size_t i = 0; i < tmpl->template_params.size(); ++i) {
+      if (i > 0) canon += ",";
+      const auto &tp = tmpl->template_params[i];
+      const auto &arg = te->app_args[i];
+      if (tp.is_type_param) {
+        if (arg.is_expr || !arg.type) {
+          fail(te->loc, "expected type argument for interface parameter '" + tp.name + "'");
+          return {};
+        }
+        uint32_t tid = resolve_type(arg.type.get(), "", nullptr, 0, nullptr, nullptr,
+                                    outer_ct_types, outer_ct_consts);
+        if (!ok()) return {};
+        ct_types[tp.name] = tid;
+        canon += res_.types[tid].name;
+      } else if (tp.is_const) {
+        uint32_t ctid = resolve_type(tp.type.get(), "", nullptr, 0, nullptr, nullptr, &ct_types, &ct_consts);
+        if (!ok()) return {};
+        int64_t val = 0;
+        bool got = false;
+        if (arg.is_expr && arg.expr_val) {
+          got = eval_static_int_expr(arg.expr_val.get(), outer_ct_consts, val);
+        } else if (!arg.is_expr && arg.type && arg.type->kind == type_expr_kind::named) {
+          if (outer_ct_consts && outer_ct_consts->count(arg.type->name)) {
+            val = outer_ct_consts->at(arg.type->name).int_val;
+            got = true;
+          } else if (cur_ct_consts_.count(arg.type->name)) {
+            val = cur_ct_consts_.at(arg.type->name).int_val;
+            got = true;
+          }
+        }
+        if (!got) {
+          fail(te->loc, "expected compile-time constant for interface parameter '" + tp.name + "'");
+          return {};
+        }
+        ct_consts[tp.name] = {ctid, val, 0.0, val != 0};
+        canon += std::to_string(val);
+      } else {
+        fail(tp.loc, "interface template parameter must be 'type' or 'const'");
+        return {};
+      }
+    }
+    canon += ")";
+
+    if (flat_ifaces_.count(canon)) return canon;
+
+    flat_iface fi;
+    fi.name = canon;
+    std::set<std::string> ancestors;
+    ancestors.insert(canon);
+
+    for (const auto &ptp : tmpl->parents) {
+      std::string pname = resolve_iface_type_name(ptp.get(), &ct_types, &ct_consts);
+      if (!ok()) return {};
+      if (!flat_ifaces_.count(pname)) {
+        std::set<std::string> vis;
+        if (!flatten_interface(pname, vis)) return {};
+      }
+      ancestors.insert(pname);
+      if (iface_ancestors_.count(pname)) {
+        ancestors.insert(iface_ancestors_[pname].begin(), iface_ancestors_[pname].end());
+      }
+      for (const auto &f : flat_ifaces_.at(pname).fields) {
+        bool dup = false;
+        for (const auto &ef : fi.fields) if (ef.name == f.name) { dup = true; break; }
+        if (!dup) fi.fields.push_back(f);
+      }
+      for (const auto &m : flat_ifaces_.at(pname).methods) {
+        bool dup = false;
+        for (const auto &em : fi.methods) if (em.name == m.name) { dup = true; break; }
+        if (!dup) fi.methods.push_back(m);
+      }
+    }
+
+    for (const auto &f : tmpl->fields) {
+      uint32_t ftid = resolve_type(f.type.get(), "", nullptr, 0, nullptr, nullptr, &ct_types, &ct_consts);
+      if (!ok()) return {};
+      fi.fields.push_back({f.name, ftid, 0, f.is_mut});
+    }
+    for (const auto &m : tmpl->methods) {
+      flat_iface::method_sig ms;
+      ms.name = m.name;
+      for (const auto &p : m.params) {
+        if (p.is_this) {
+          ms.receiver_mut = p.is_mut;
+        } else {
+          uint32_t pt = resolve_type(p.type.get(), "", nullptr, 0, nullptr, nullptr, &ct_types, &ct_consts);
+          if (!ok()) return {};
+          ms.param_types.push_back(pt);
+        }
+      }
+      ms.ret_type = resolve_type(m.ret_type.get(), "", nullptr, 0, nullptr, nullptr, &ct_types, &ct_consts);
+      if (!ok()) return {};
+      fi.methods.push_back(std::move(ms));
+    }
+
+    flat_ifaces_[canon] = std::move(fi);
+    iface_ancestors_[canon] = std::move(ancestors);
+    return canon;
+  }
+
+  uint32_t instantiate_template_class(
+      const type_expr *te,
+      const std::unordered_map<std::string, uint32_t> *outer_ct_types,
+      const std::unordered_map<std::string, ct_const_val> *outer_ct_consts) {
+    auto it = class_templates_.find(te->name);
+    if (it == class_templates_.end()) {
+      fail(te->loc, "unknown template class: " + te->name);
+      return tid_unit_;
+    }
+    const class_decl *tmpl = it->second;
+    if (te->app_args.size() != tmpl->template_params.size()) {
+      fail(te->loc, "wrong template argument count for class '" + te->name + "'");
+      return tid_unit_;
+    }
+
+    std::unordered_map<std::string, uint32_t> ct_types;
+    std::unordered_map<std::string, ct_const_val> ct_consts;
+    std::vector<std::pair<bool, std::pair<uint32_t, ct_const_val>>> positional_args;
+    std::string canon = te->name + "(";
+    for (size_t i = 0; i < tmpl->template_params.size(); ++i) {
+      if (i > 0) canon += ",";
+      const auto &tp = tmpl->template_params[i];
+      const auto &arg = te->app_args[i];
+      if (tp.is_type_param) {
+        if (arg.is_expr || !arg.type) {
+          fail(te->loc, "expected type argument for class parameter '" + tp.name + "'");
+          return tid_unit_;
+        }
+        uint32_t tid = resolve_type(arg.type.get(), "", nullptr, 0, nullptr, nullptr,
+                                    outer_ct_types, outer_ct_consts);
+        if (!ok()) return tid_unit_;
+        ct_types[tp.name] = tid;
+        positional_args.push_back({true, {tid, {}}});
+        canon += res_.types[tid].name;
+      } else if (tp.is_const) {
+        uint32_t ctid = resolve_type(tp.type.get(), "", nullptr, 0, nullptr, nullptr, &ct_types, &ct_consts);
+        if (!ok()) return tid_unit_;
+        int64_t val = 0;
+        bool got = false;
+        if (arg.is_expr && arg.expr_val) {
+          got = eval_static_int_expr(arg.expr_val.get(), outer_ct_consts, val);
+        } else if (!arg.is_expr && arg.type && arg.type->kind == type_expr_kind::named) {
+          if (outer_ct_consts && outer_ct_consts->count(arg.type->name)) {
+            val = outer_ct_consts->at(arg.type->name).int_val;
+            got = true;
+          } else if (cur_ct_consts_.count(arg.type->name)) {
+            val = cur_ct_consts_.at(arg.type->name).int_val;
+            got = true;
+          }
+        }
+        if (!got) {
+          fail(te->loc, "expected compile-time constant for class parameter '" + tp.name + "'");
+          return tid_unit_;
+        }
+        ct_const_val cv{ctid, val, 0.0, val != 0};
+        ct_consts[tp.name] = cv;
+        positional_args.push_back({false, {0, cv}});
+        canon += std::to_string(val);
+      } else {
+        fail(tp.loc, "class template parameter must be 'type' or 'const'");
+        return tid_unit_;
+      }
+    }
+    canon += ")";
+
+    auto existing = named_types_.find(canon);
+    if (existing != named_types_.end()) return existing->second;
+
+    sem_type st;
+    st.kind = sem_type_kind::class_t;
+    st.name = canon;
+    st.abi_profile = tmpl->abi_profile;
+    st.has_explicit_abi = tmpl->has_explicit_abi;
+    uint32_t tid = static_cast<uint32_t>(res_.types.size());
+    res_.types.push_back(std::move(st));
+    named_types_[canon] = tid;
+
+    // Populate fields (either from `from I` or explicit fields)
+    if (tmpl->from_iface) {
+      std::string iname = resolve_iface_type_name(tmpl->from_iface.get(), &ct_types, &ct_consts);
+      if (!ok()) return tid_unit_;
+      res_.types[tid].fields = flat_ifaces_.at(iname).fields;
+    } else {
+      for (const auto &f : tmpl->fields) {
+        uint32_t ftid = resolve_type(f.type.get(), canon, nullptr, 0, nullptr, nullptr, &ct_types, &ct_consts);
+        if (!ok()) return tid_unit_;
+        res_.types[tid].fields.push_back({f.name, ftid, 0, f.is_mut});
+      }
+    }
+    compute_struct_layout(res_.types[tid]);
+
+    // Register methods from class body
+    for (const auto &m : tmpl->methods) {
+      if (!register_method_with_ct(m, canon, ct_types, ct_consts)) return tid_unit_;
+    }
+
+    // Register methods from all matching `impl C(T : type, ...)` blocks
+    auto imit = impl_templates_.find(te->name);
+    if (imit != impl_templates_.end()) {
+      for (const impl_decl *im : imit->second) {
+        if (im->template_params.size() != positional_args.size()) {
+          fail(im->loc, "impl template parameter count mismatch for '" + te->name + "'");
+          return tid_unit_;
+        }
+        std::unordered_map<std::string, uint32_t> im_types;
+        std::unordered_map<std::string, ct_const_val> im_consts;
+        for (size_t i = 0; i < im->template_params.size(); ++i) {
+          const auto &ip = im->template_params[i];
+          if (ip.is_type_param && positional_args[i].first) {
+            im_types[ip.name] = positional_args[i].second.first;
+          } else if (ip.is_const && !positional_args[i].first) {
+            im_consts[ip.name] = positional_args[i].second.second;
+          } else {
+            fail(ip.loc, "impl template parameter kind mismatch for '" + te->name + "'");
+            return tid_unit_;
+          }
+        }
+        for (const auto &m : im->methods) {
+          if (!register_method_with_ct(m, canon, im_types, im_consts)) return tid_unit_;
+        }
+      }
+    }
+
+    // Verify interfaces declared on the template class
+    for (const auto &itp : tmpl->ifaces) {
+      std::string iname = resolve_iface_type_name(itp.get(), &ct_types, &ct_consts);
+      if (!ok()) return tid_unit_;
+      if (!verify_class_implements_by_name(canon, iname, tmpl->loc)) return tid_unit_;
+    }
+    if (tmpl->from_iface) {
+      std::string iname = resolve_iface_type_name(tmpl->from_iface.get(), &ct_types, &ct_consts);
+      if (!ok()) return tid_unit_;
+      if (!verify_class_implements_by_name(canon, iname, tmpl->loc)) return tid_unit_;
+    }
+
+    return tid;
+  }
+
   uint32_t resolve_type(const type_expr *te, const std::string &self_class,
                         const std::unordered_map<std::string, uint32_t> *param_types = nullptr,
-                        int depth = 0) {
+                        int depth = 0,
+                        const std::unordered_map<std::string, uint32_t> *local_types = nullptr,
+                        const std::unordered_map<std::string, const type_expr *> *local_usings = nullptr,
+                        const std::unordered_map<std::string, uint32_t> *ct_types = nullptr,
+                        const std::unordered_map<std::string, ct_const_val> *ct_consts = nullptr) {
     if (!te) return tid_unit_;
     if (depth > 32) {
       fail(te->loc, "cyclic type alias");
       return tid_unit_;
     }
+
+    const auto *eff_ct_types = ct_types ? ct_types : &cur_ct_types_;
+    const auto *eff_ct_consts = ct_consts ? ct_consts : &cur_ct_consts_;
 
     if (te->kind == type_expr_kind::as_param) {
       if (param_types) {
@@ -332,15 +867,34 @@ private:
     if (te->kind == type_expr_kind::tuple) {
       std::vector<uint32_t> elems;
       for (const auto &a : te->args) {
-        elems.push_back(resolve_type(a.get(), self_class, param_types, depth + 1));
+        elems.push_back(resolve_type(a.get(), self_class, param_types, depth + 1,
+                                     local_types, local_usings, eff_ct_types, eff_ct_consts));
         if (!ok()) return tid_unit_;
       }
       return intern_tuple_type(elems);
     }
 
     if (te->kind == type_expr_kind::view && te->args.size() == 1) {
-      // abi(std) view(T) = { ptr : pointer, len : usize }
-      return intern_tuple_type({tid_ptr_, tid_usize_});
+      uint32_t elem_tid = resolve_type(te->args[0].get(), self_class, param_types, depth + 1,
+                                       local_types, local_usings, eff_ct_types, eff_ct_consts);
+      if (!ok()) return tid_unit_;
+      return intern_view_type(elem_tid, te->is_mut);
+    }
+
+    if (te->kind == type_expr_kind::array && te->args.size() == 1 && te->expr_args.size() == 1) {
+      uint32_t elem_tid = resolve_type(te->args[0].get(), self_class, param_types, depth + 1,
+                                       local_types, local_usings, eff_ct_types, eff_ct_consts);
+      if (!ok()) return tid_unit_;
+      int64_t len_val = 0;
+      if (!eval_static_int_expr(te->expr_args[0].get(), eff_ct_consts, len_val) || len_val < 0) {
+        fail(te->loc, "array length must be a non-negative compile-time constant");
+        return tid_unit_;
+      }
+      return intern_array_type(elem_tid, static_cast<uint64_t>(len_val));
+    }
+
+    if (te->kind == type_expr_kind::applied) {
+      return instantiate_template_class(te, eff_ct_types, eff_ct_consts);
     }
 
     if (te->kind == type_expr_kind::unique && te->args.size() == 1) {
@@ -350,15 +904,42 @@ private:
 
     if (te->kind == type_expr_kind::named) {
       if (te->name == "self") {
-        if (self_class.empty() || !named_types_.count(self_class)) {
+        if (self_class.empty()) {
           fail(te->loc, "'self' used outside class/interface context");
           return tid_unit_;
         }
-        return named_types_.at(self_class);
+        if (local_types && local_types->count(self_class)) {
+          return local_types->at(self_class);
+        }
+        if (named_types_.count(self_class)) {
+          return named_types_.at(self_class);
+        }
+        fail(te->loc, "'self' used outside class/interface context");
+        return tid_unit_;
+      }
+      if (eff_ct_types) {
+        auto ctit = eff_ct_types->find(te->name);
+        if (ctit != eff_ct_types->end()) {
+          return ctit->second;
+        }
+      }
+      if (local_usings) {
+        auto luit = local_usings->find(te->name);
+        if (luit != local_usings->end()) {
+          return resolve_type(luit->second, self_class, param_types, depth + 1,
+                              local_types, local_usings, eff_ct_types, eff_ct_consts);
+        }
+      }
+      if (local_types) {
+        auto lnit = local_types->find(te->name);
+        if (lnit != local_types->end()) {
+          return lnit->second;
+        }
       }
       auto uit = using_map_.find(te->name);
       if (uit != using_map_.end()) {
-        return resolve_type(uit->second, self_class, param_types, depth + 1);
+        return resolve_type(uit->second, self_class, param_types, depth + 1,
+                            nullptr, nullptr, eff_ct_types, eff_ct_consts);
       }
       auto nit = named_types_.find(te->name);
       if (nit != named_types_.end()) {
@@ -370,6 +951,450 @@ private:
 
     fail(te->loc, "unsupported type construct in v0");
     return tid_unit_;
+  }
+
+  // ---- Library (.taexp) & Source Module (`import mod`) Loaders ----
+
+  bool load_library_import(const import_decl &imp) {
+    const imported_export_input *found = nullptr;
+    if (ctx_.library_exports) {
+      for (const auto &e : *ctx_.library_exports) {
+        if (e.lib_name == imp.primary && e.block_name == imp.block) {
+          found = &e;
+          break;
+        }
+      }
+    }
+    if (!found) {
+      fail(imp.loc, "missing .taexp export contract for library import '" +
+                    imp.primary + "::" + imp.block + "'");
+      return false;
+    }
+
+    ta_export_view_t view{};
+    ta_status_t st = ta_parse_export_block(found->bytes.data(), found->bytes.size(), &view);
+    if (st != TA_OK) {
+      fail(imp.loc, "invalid .taexp for '" + imp.primary + "::" + imp.block + "': " +
+                    ta_status_str(st));
+      return false;
+    }
+
+    if (!ctx_.target_triplet.empty() && ctx_.target_triplet != view.header.target_triplet) {
+      std::string got = view.header.target_triplet;
+      ta_export_view_free(&view);
+      fail(imp.loc, "target triplet mismatch in '" + imp.primary + "::" + imp.block +
+                    "': expected " + ctx_.target_triplet + ", got " + got);
+      return false;
+    }
+
+    const std::string alias = imp.alias.empty() ? imp.primary : imp.alias;
+
+    // 1. Pre-allocate user types from TypeDef[] (TypeId = TA_TYPE_USER_BASE + i)
+    std::unordered_map<uint32_t, uint32_t> wire_to_local;
+    for (uint32_t i = 0; i < view.header.type_count; ++i) {
+      const auto &wt = view.types[i];
+      uint32_t wtid = TA_TYPE_USER_BASE + i;
+      std::string tname = pool_str(view.strings, wt.name_str);
+      if (wt.kind == TA_TYPE_KIND_CLASS) {
+        sem_type stype;
+        stype.kind = sem_type_kind::class_t;
+        stype.name = alias + "::" + tname;
+        stype.abi_profile = wt.abi_profile_str ? pool_str(view.strings, wt.abi_profile_str)
+                                               : std::string(view.header.abi_profile);
+        stype.has_explicit_abi = true;
+        stype.size = wt.size;
+        stype.align = wt.align ? wt.align : 1u;
+        uint32_t ltid = static_cast<uint32_t>(res_.types.size());
+        res_.types.push_back(std::move(stype));
+        named_types_[alias + "::" + tname] = ltid;
+        wire_to_local[wtid] = ltid;
+      } else if (wt.kind == TA_TYPE_KIND_TUPLE) {
+        sem_type stype;
+        stype.kind = sem_type_kind::tuple_t;
+        stype.name = alias + "::" + tname;
+        stype.size = wt.size;
+        stype.align = wt.align ? wt.align : 1u;
+        uint32_t ltid = static_cast<uint32_t>(res_.types.size());
+        res_.types.push_back(std::move(stype));
+        wire_to_local[wtid] = ltid;
+      } else if (wt.kind == TA_TYPE_KIND_VIEW) {
+        // Placeholder; resolved in pass 2 once elem_type_id is mapped
+        sem_type stype;
+        stype.kind = sem_type_kind::view_t;
+        stype.is_mut_view = (wt.is_mut != 0);
+        stype.size = 16;
+        stype.align = 8;
+        stype.fields.push_back({"ptr", tid_ptr_, 0, false});
+        stype.fields.push_back({"len", tid_usize_, 8, false});
+        uint32_t ltid = static_cast<uint32_t>(res_.types.size());
+        res_.types.push_back(std::move(stype));
+        wire_to_local[wtid] = ltid;
+      }
+    }
+
+    auto map_wire_tid = [&](uint32_t wtid, uint32_t &out_tid) -> bool {
+      if (wtid <= TA_TYPE_BUILTIN_MAX_DEFINED) {
+        out_tid = wtid; // 1:1 with init_builtin_types() (0..15)
+        return true;
+      }
+      auto it = wire_to_local.find(wtid);
+      if (it == wire_to_local.end()) return false;
+      out_tid = it->second;
+      return true;
+    };
+
+    // 2. Populate fields of imported classes & tuples, and element types of imported views
+    for (uint32_t i = 0; i < view.header.type_count; ++i) {
+      const auto &wt = view.types[i];
+      auto wit = wire_to_local.find(TA_TYPE_USER_BASE + i);
+      if (wit == wire_to_local.end()) continue;
+      uint32_t ltid = wit->second;
+      if (wt.kind == TA_TYPE_KIND_VIEW) {
+        uint32_t etid = 0;
+        if (!map_wire_tid(wt.elem_type_id, etid)) {
+          ta_export_view_free(&view);
+          fail(imp.loc, "unsupported view element type in imported .taexp");
+          return false;
+        }
+        // Reuse canonical interned view_t if one already exists
+        uint32_t canon_vtid = intern_view_type(etid, wt.is_mut != 0);
+        wire_to_local[TA_TYPE_USER_BASE + i] = canon_vtid;
+        res_.types[ltid] = res_.types[canon_vtid];
+        continue;
+      }
+      for (uint32_t k = 0; k < wt.field_count; ++k) {
+        uint32_t ftid = 0;
+        if (!map_wire_tid(wt.fields[k].type_id, ftid)) {
+          ta_export_view_free(&view);
+          fail(imp.loc, "unsupported field type in imported .taexp '" + imp.primary + "::" + imp.block + "'");
+          return false;
+        }
+        std::string fname = wt.fields[k].name_str ? pool_str(view.strings, wt.fields[k].name_str)
+                                                  : std::to_string(k);
+        res_.types[ltid].fields.push_back({fname, ftid, wt.fields[k].offset, true});
+      }
+    }
+
+    // 3. Register imported library functions (`alias::fn_name` -> ObjImportReq on use)
+    for (uint32_t i = 0; i < view.header.fn_count; ++i) {
+      const auto &wf = view.fns[i];
+      std::string fname = pool_str(view.strings, wf.name_str);
+      uint32_t rtid = 0;
+      if (!map_wire_tid(wf.ret_type_id, rtid)) {
+        ta_export_view_free(&view);
+        fail(imp.loc, "unsupported return type for '" + fname + "' in .taexp");
+        return false;
+      }
+
+      sem_fn sf;
+      sf.source_name = alias + "::" + fname;
+      sf.elf_symbol = "__ta_imp_" + sanitize_sym(alias) + "_" + sanitize_sym(fname);
+      sf.ret_type_id = rtid;
+      sf.is_extern = true;
+      sf.is_lib_import = true;
+      sf.import_alias = alias;
+      sf.import_block = imp.block;
+      std::memcpy(sf.import_api_hash.data(), view.exec_api_hash, TA_HASH_SIZE);
+      sf.import_fn_idx = i;
+      sf.import_fn_name = fname;
+
+      for (uint32_t p = 0; p < wf.param_count; ++p) {
+        uint32_t ptid = 0;
+        if (!map_wire_tid(wf.params[p].type_id, ptid)) {
+          ta_export_view_free(&view);
+          fail(imp.loc, "unsupported parameter type for '" + fname + "' in .taexp");
+          return false;
+        }
+        sf.params.push_back({"p" + std::to_string(p), ptid,
+                             wf.params[p].pass_mode == TA_PASS_MUT_BORROW, false});
+      }
+
+      size_t idx = res_.functions.size();
+      res_.functions.push_back(std::move(sf));
+      fn_by_name_[res_.functions[idx].source_name] = idx;
+    }
+
+    ta_export_view_free(&view);
+    return true;
+  }
+
+  static std::string qual_in_source_mod(const std::string &alias,
+                                        const std::string &exp_blk,
+                                        const std::string &ns_pfx,
+                                        const std::string &name) {
+    // In code<->code source module imports, `export v1 { ... }` acts purely as a namespace!
+    std::string q = alias;
+    if (!exp_blk.empty()) q += "::" + exp_blk;
+    if (!ns_pfx.empty()) q += "::" + ns_pfx;
+    q += "::" + name;
+    return q;
+  }
+
+  bool load_source_module_import(const import_decl &imp) {
+    const resolved_source_module *found = nullptr;
+    if (ctx_.source_modules) {
+      for (const auto &m : *ctx_.source_modules) {
+        if (m.mod_name == imp.primary || m.ast.module_name == imp.primary) {
+          found = &m;
+          break;
+        }
+      }
+    }
+    if (!found) {
+      fail(imp.loc, "unknown source module in 'import mod " + imp.primary + "'");
+      return false;
+    }
+
+    const module_ast &mast = found->ast;
+    const std::string alias = imp.alias.empty() ? imp.primary : imp.alias;
+
+    // Local lookup tables so types inside the imported module resolve cleanly
+    std::unordered_map<std::string, uint32_t> mod_types;
+    std::unordered_map<std::string, const type_expr *> mod_usings;
+    std::unordered_map<std::string, std::string> mod_class_to_qual;
+
+    // 1. Usings
+    for (const auto &u : mast.usings) {
+      std::string local = u.ns_prefix.empty() ? u.alias : (u.ns_prefix + "::" + u.alias);
+      mod_usings[local] = u.target.get();
+      if (!u.export_block.empty()) {
+        mod_usings[u.export_block + "::" + local] = u.target.get();
+      }
+      std::string qname = qual_in_source_mod(alias, u.export_block, u.ns_prefix, u.alias);
+      using_map_[qname] = u.target.get();
+    }
+
+    // 2. Pre-register classes
+    for (const auto &c : mast.classes) {
+      std::string local = c.ns_prefix.empty() ? c.name : (c.ns_prefix + "::" + c.name);
+      std::string qname = qual_in_source_mod(alias, c.export_block, c.ns_prefix, c.name);
+      sem_type st;
+      st.kind = sem_type_kind::class_t;
+      st.name = qname;
+      st.abi_profile = c.abi_profile;
+      st.has_explicit_abi = c.has_explicit_abi;
+      uint32_t tid = static_cast<uint32_t>(res_.types.size());
+      res_.types.push_back(std::move(st));
+      named_types_[qname] = tid;
+      mod_types[local] = tid;
+      mod_class_to_qual[local] = qname;
+      if (!c.export_block.empty()) {
+        mod_types[c.export_block + "::" + local] = tid;
+        mod_class_to_qual[c.export_block + "::" + local] = qname;
+      }
+    }
+
+    // 3. Flatten interfaces from imported module (non-recursive simple parents supported)
+    std::unordered_map<std::string, const interface_decl *> mod_ifaces;
+    for (const auto &iface : mast.interfaces) {
+      std::string local = iface.ns_prefix.empty() ? iface.name : (iface.ns_prefix + "::" + iface.name);
+      mod_ifaces[local] = &iface;
+      if (!iface.export_block.empty()) {
+        mod_ifaces[iface.export_block + "::" + local] = &iface;
+      }
+    }
+    std::unordered_map<std::string, flat_iface> mod_flat_ifaces;
+    auto flatten_mod_iface = [&](auto &self_rec, const std::string &local_name,
+                                 std::set<std::string> &vis) -> bool {
+      if (mod_flat_ifaces.count(local_name)) return true;
+      auto it = mod_ifaces.find(local_name);
+      if (it == mod_ifaces.end()) {
+        fail(imp.loc, "unknown interface '" + local_name + "' in imported module " + mast.module_name);
+        return false;
+      }
+      if (vis.count(local_name)) {
+        fail(imp.loc, "cyclic interface inheritance in imported module " + mast.module_name);
+        return false;
+      }
+      vis.insert(local_name);
+      flat_iface fi;
+      fi.name = local_name;
+      const interface_decl *iast = it->second;
+      for (const auto &ptp : iast->parents) {
+        std::string p = ptp ? ptp->name : "";
+        if (!self_rec(self_rec, p, vis)) return false;
+        for (const auto &f : mod_flat_ifaces[p].fields) {
+          bool dup = false;
+          for (const auto &ef : fi.fields) if (ef.name == f.name) { dup = true; break; }
+          if (!dup) fi.fields.push_back(f);
+        }
+        for (const auto &m : mod_flat_ifaces[p].methods) {
+          bool dup = false;
+          for (const auto &em : fi.methods) if (em.name == m.name) { dup = true; break; }
+          if (!dup) fi.methods.push_back(m);
+        }
+      }
+      for (const auto &f : iast->fields) {
+        uint32_t ft = resolve_type(f.type.get(), "", nullptr, 0, &mod_types, &mod_usings);
+        if (!ok()) return false;
+        fi.fields.push_back({f.name, ft, 0, f.is_mut});
+      }
+      for (const auto &m : iast->methods) {
+        flat_iface::method_sig ms;
+        ms.name = m.name;
+        for (const auto &p : m.params) {
+          if (p.is_this) ms.receiver_mut = p.is_mut;
+          else {
+            uint32_t pt = resolve_type(p.type.get(), "", nullptr, 0, &mod_types, &mod_usings);
+            if (!ok()) return false;
+            ms.param_types.push_back(pt);
+          }
+        }
+        ms.ret_type = resolve_type(m.ret_type.get(), "", nullptr, 0, &mod_types, &mod_usings);
+        if (!ok()) return false;
+        fi.methods.push_back(std::move(ms));
+      }
+      vis.erase(local_name);
+      mod_flat_ifaces[local_name] = std::move(fi);
+      return true;
+    };
+
+    for (const auto &iface : mast.interfaces) {
+      std::string local = iface.ns_prefix.empty() ? iface.name : (iface.ns_prefix + "::" + iface.name);
+      std::set<std::string> vis;
+      if (!flatten_mod_iface(flatten_mod_iface, local, vis)) return false;
+      std::string qname = qual_in_source_mod(alias, iface.export_block, iface.ns_prefix, iface.name);
+      flat_ifaces_[qname] = mod_flat_ifaces[local];
+      flat_ifaces_[qname].name = qname;
+    }
+
+    // 4. Populate class fields & layouts
+    for (const auto &c : mast.classes) {
+      if (!c.template_params.empty()) continue;
+      std::string local = c.ns_prefix.empty() ? c.name : (c.ns_prefix + "::" + c.name);
+      uint32_t tid = mod_types.at(local);
+      if (c.from_iface) {
+        std::string fname = c.from_iface->name;
+        auto it = mod_flat_ifaces.find(fname);
+        if (it == mod_flat_ifaces.end()) {
+          fail(imp.loc, "unknown interface '" + fname + "' in imported module " + mast.module_name);
+          return false;
+        }
+        res_.types[tid].fields = it->second.fields;
+      } else {
+        for (const auto &f : c.fields) {
+          uint32_t ft = resolve_type(f.type.get(), local, nullptr, 0, &mod_types, &mod_usings);
+          if (!ok()) return false;
+          res_.types[tid].fields.push_back({f.name, ft, 0, f.is_mut});
+        }
+      }
+      compute_struct_layout(res_.types[tid]);
+    }
+
+    // Helper to register external function / method from imported source module
+    auto reg_extern_fn = [&](const fn_decl &f, const std::string &local_owner) -> bool {
+      if (is_template_fn(f)) {
+        std::string qname = qual_in_source_mod(alias, f.export_block, f.ns_prefix, f.name);
+        generic_fns_[qname] = &f;
+        return true;
+      }
+      sem_fn sf;
+      sf.is_extern = true;
+      sf.body = nullptr;
+      if (local_owner.empty()) {
+        sf.source_name = qual_in_source_mod(alias, f.export_block, f.ns_prefix, f.name);
+        sf.elf_symbol = make_fn_elf_sym(mast.module_name, f.export_block, f.ns_prefix, "", f.name);
+      } else {
+        auto qit = mod_class_to_qual.find(local_owner);
+        if (qit == mod_class_to_qual.end()) return true;
+        sf.owner_class = qit->second;
+        sf.source_name = qit->second + "::" + f.name;
+        sf.elf_symbol = make_fn_elf_sym(mast.module_name, "", "", local_owner, f.name);
+      }
+
+      bool has_explicit_this = !f.params.empty() && f.params[0].is_this;
+      if (!local_owner.empty() && !has_explicit_this) {
+        sf.params.push_back({"this", mod_types.at(local_owner), true, true});
+      }
+
+      std::unordered_map<std::string, uint32_t> pmap;
+      for (const auto &p : f.params) {
+        uint32_t pt = resolve_type(p.type.get(), local_owner, &pmap, 0, &mod_types, &mod_usings);
+        if (!ok()) return false;
+        sf.params.push_back({p.name, pt, p.is_mut, p.is_this});
+        pmap[p.name] = pt;
+      }
+      sf.ret_type_id = resolve_type(f.ret_type.get(), local_owner, &pmap, 0, &mod_types, &mod_usings);
+      if (!ok()) return false;
+
+      size_t idx = res_.functions.size();
+      res_.functions.push_back(std::move(sf));
+      if (local_owner.empty()) {
+        fn_by_name_[res_.functions[idx].source_name] = idx;
+      } else {
+        methods_[res_.functions[idx].source_name] = idx;
+      }
+      return true;
+    };
+
+    for (const auto &f : mast.functions) {
+      if (!reg_extern_fn(f, "")) return false;
+    }
+    for (const auto &c : mast.classes) {
+      std::string local = c.ns_prefix.empty() ? c.name : (c.ns_prefix + "::" + c.name);
+      for (const auto &m : c.methods) {
+        if (!reg_extern_fn(m, local)) return false;
+      }
+    }
+    for (const auto &im : mast.impls) {
+      // Map impl class name to its canonical local name in mast
+      std::string canon = im.class_name;
+      for (const auto &c : mast.classes) {
+        std::string local = c.ns_prefix.empty() ? c.name : (c.ns_prefix + "::" + c.name);
+        if (im.class_name == local || (!c.export_block.empty() && im.class_name == c.export_block + "::" + local)) {
+          canon = local;
+          break;
+        }
+      }
+      for (const auto &m : im.methods) {
+        if (!reg_extern_fn(m, canon)) return false;
+      }
+    }
+
+    return true;
+  }
+
+  bool check_type_exportable(uint32_t tid, const std::string &ctx_name, std::set<uint32_t> &seen) {
+    if (seen.count(tid)) return true;
+    seen.insert(tid);
+    const auto &t = res_.types[tid];
+    if (t.kind == sem_type_kind::class_t && t.abi_profile == "native") {
+      fail({}, "cannot export '" + ctx_name + "' using class '" + t.name + "' with abi(native)");
+      return false;
+    }
+    if (t.kind == sem_type_kind::view_t || t.kind == sem_type_kind::array_t) {
+      return check_type_exportable(t.elem_type_id, ctx_name, seen);
+    }
+    if (t.kind == sem_type_kind::class_t || t.kind == sem_type_kind::tuple_t) {
+      for (const auto &f : t.fields) {
+        if (!check_type_exportable(f.type_id, ctx_name, seen)) return false;
+      }
+    }
+    return true;
+  }
+
+  bool verify_export_abis() {
+    for (const auto &t : res_.types) {
+      if (!t.export_block.empty() && t.kind == sem_type_kind::class_t) {
+        if (t.abi_profile == "native") {
+          fail({}, "cannot export class '" + t.name + "' with abi(native)");
+          return false;
+        }
+      }
+    }
+    for (const auto &sf : res_.functions) {
+      if (sf.export_block.empty() || sf.is_test) continue;
+      if (sf.export_abi == "native") {
+        fail({}, "export block '" + sf.export_block + "' cannot use abi(native)");
+        return false;
+      }
+      std::set<uint32_t> seen;
+      if (!check_type_exportable(sf.ret_type_id, sf.source_name, seen)) return false;
+      for (const auto &p : sf.params) {
+        if (!check_type_exportable(p.type_id, sf.source_name, seen)) return false;
+      }
+    }
+    return true;
   }
 
   bool flatten_interface(const std::string &name, std::set<std::string> &visiting) {
@@ -418,8 +1443,18 @@ private:
       return true;
     };
 
-    for (const auto &p : ast->parents) {
-      if (!flatten_interface(p, visiting)) return false;
+    std::set<std::string> ancestors;
+    ancestors.insert(name);
+    for (const auto &ptp : ast->parents) {
+      std::string p = resolve_iface_type_name(ptp.get(), nullptr, nullptr);
+      if (!ok()) return false;
+      if (!flat_ifaces_.count(p)) {
+        if (!flatten_interface(p, visiting)) return false;
+      }
+      ancestors.insert(p);
+      if (iface_ancestors_.count(p)) {
+        ancestors.insert(iface_ancestors_[p].begin(), iface_ancestors_[p].end());
+      }
       const auto &pf = flat_ifaces_.at(p);
       for (const auto &f : pf.fields) {
         if (!add_field_checked(f, ast->loc)) return false;
@@ -454,22 +1489,72 @@ private:
 
     visiting.erase(name);
     flat_ifaces_[name] = std::move(fi);
+    iface_ancestors_[name] = std::move(ancestors);
     return true;
   }
 
-  bool is_generic_number_fn(const fn_decl &f) const {
-    for (const auto &p : f.params) {
-      if (p.type && p.type->kind == type_expr_kind::named && p.type->name == "number") {
-        return true;
-      }
+  bool is_iface_constraint_type(const type_expr *te) const {
+    if (!te) return false;
+    if (te->kind == type_expr_kind::any_t) return true;
+    if (te->kind == type_expr_kind::named) {
+      if (te->name == "number") return true;
+      if (iface_ast_.count(te->name) || flat_ifaces_.count(te->name)) return true;
+    }
+    if (te->kind == type_expr_kind::applied) {
+      if (iface_templates_.count(te->name)) return true;
     }
     return false;
   }
 
+  bool is_template_fn(const fn_decl &f) const {
+    for (const auto &p : f.params) {
+      if (p.is_type_param || p.is_const) return true;
+      if (is_iface_constraint_type(p.type.get())) return true;
+    }
+    return false;
+  }
+
+  bool register_method_with_ct(const fn_decl &f, const std::string &owner_class,
+                               const std::unordered_map<std::string, uint32_t> &ct_types,
+                               const std::unordered_map<std::string, ct_const_val> &ct_consts) {
+    sem_fn sf;
+    sf.owner_class = owner_class;
+    sf.source_name = owner_class + "::" + f.name;
+    sf.elf_symbol = make_fn_elf_sym(ast_.module_name, "", "", owner_class, f.name);
+    sf.body = &f.body;
+    sf.ct_types = ct_types;
+    sf.ct_consts = ct_consts;
+
+    bool has_explicit_this = !f.params.empty() && f.params[0].is_this;
+    if (!has_explicit_this) {
+      sf.params.push_back({"this", named_types_.at(owner_class), true, true});
+    }
+
+    std::unordered_map<std::string, uint32_t> pmap;
+    for (const auto &p : f.params) {
+      uint32_t pt = resolve_type(p.type.get(), owner_class, &pmap, 0, nullptr, nullptr,
+                                 &ct_types, &ct_consts);
+      if (!ok()) return false;
+      sf.params.push_back({p.name, pt, p.is_mut, p.is_this});
+      pmap[p.name] = pt;
+    }
+    sf.ret_type_id = resolve_type(f.ret_type.get(), owner_class, &pmap, 0, nullptr, nullptr,
+                                  &ct_types, &ct_consts);
+    if (!ok()) return false;
+
+    size_t idx = res_.functions.size();
+    res_.functions.push_back(std::move(sf));
+    methods_[res_.functions[idx].source_name] = idx;
+    return true;
+  }
+
   bool register_function(const fn_decl &f, const std::string &owner_class) {
-    if (is_generic_number_fn(f)) {
+    if (owner_class.empty() && is_template_fn(f)) {
       std::string full = f.ns_prefix.empty() ? f.name : (f.ns_prefix + "::" + f.name);
       generic_fns_[full] = &f;
+      if (!f.export_block.empty()) {
+        generic_fns_[f.export_block + "::" + full] = &f;
+      }
       return true;
     }
 
@@ -481,7 +1566,7 @@ private:
     sf.export_block = f.export_block;
     sf.export_abi = f.export_abi;
     sf.export_name = sf.source_name;
-    sf.elf_symbol = sanitize_sym(sf.source_name);
+    sf.elf_symbol = make_fn_elf_sym(ast_.module_name, f.export_block, f.ns_prefix, owner_class, f.name);
     sf.body = &f.body;
 
     // Implicit `this : mut self` for methods inside `class` that omit explicit `this`
@@ -504,19 +1589,25 @@ private:
     res_.functions.push_back(std::move(sf));
     if (owner_class.empty()) {
       fn_by_name_[res_.functions[idx].source_name] = idx;
+      if (!f.export_block.empty()) {
+        fn_by_name_[f.export_block + "::" + res_.functions[idx].source_name] = idx;
+      }
     } else {
       methods_[res_.functions[idx].source_name] = idx;
     }
     return true;
   }
 
-  bool verify_class_implements(const class_decl &c, const std::string &iface_name) {
+  bool verify_class_implements_by_name(const std::string &cname,
+                                       const std::string &iface_name,
+                                       source_loc loc) {
     auto it = flat_ifaces_.find(iface_name);
     if (it == flat_ifaces_.end()) {
-      fail(c.loc, "unknown interface: " + iface_name);
+      fail(loc, "unknown interface: " + iface_name);
       return false;
     }
-    const auto &ct = res_.types[named_types_.at(c.name)];
+    uint32_t ctid = named_types_.at(cname);
+    auto &ct = res_.types[ctid];
     const auto &fi = it->second;
 
     for (const auto &req_f : fi.fields) {
@@ -528,18 +1619,18 @@ private:
         }
       }
       if (!found) {
-        fail(c.loc, "class '" + c.name + "' missing required field '" + req_f.name +
-                    "' from interface '" + iface_name + "'");
+        fail(loc, "class '" + cname + "' missing required field '" + req_f.name +
+                  "' from interface '" + iface_name + "'");
         return false;
       }
     }
 
     for (const auto &req_m : fi.methods) {
-      std::string key = c.name + "::" + req_m.name;
+      std::string key = cname + "::" + req_m.name;
       auto mit = methods_.find(key);
       if (mit == methods_.end()) {
-        fail(c.loc, "class '" + c.name + "' missing required method '" + req_m.name +
-                    "' from interface '" + iface_name + "'");
+        fail(loc, "class '" + cname + "' missing required method '" + req_m.name +
+                  "' from interface '" + iface_name + "'");
         return false;
       }
       const auto &sm = res_.functions[mit->second];
@@ -548,48 +1639,231 @@ private:
         if (!p.is_this) non_this_params.push_back(p.type_id);
       }
       if (non_this_params != req_m.param_types || sm.ret_type_id != req_m.ret_type) {
-        fail(c.loc, "method '" + key + "' signature does not match interface '" + iface_name + "'");
+        fail(loc, "method '" + key + "' signature does not match interface '" + iface_name + "'");
         return false;
       }
+    }
+
+    ct.implemented_ifaces.insert(iface_name);
+    if (iface_ancestors_.count(iface_name)) {
+      ct.implemented_ifaces.insert(iface_ancestors_[iface_name].begin(),
+                                   iface_ancestors_[iface_name].end());
     }
     return true;
   }
 
-  size_t instantiate_number_fn(const fn_decl &tmpl, uint32_t concrete_tid, source_loc call_loc) {
-    std::string full = tmpl.ns_prefix.empty() ? tmpl.name : (tmpl.ns_prefix + "::" + tmpl.name);
-    std::string key = full + "#" + std::to_string(concrete_tid);
-    auto cit = mono_cache_.find(key);
-    if (cit != mono_cache_.end()) return cit->second;
-
-    if (!is_numeric_type(res_.types[concrete_tid].kind)) {
-      fail(call_loc, "type '" + res_.types[concrete_tid].name + "' does not satisfy 'number'");
-      return 0;
+  bool type_satisfies_constraint(uint32_t tid, const type_expr *constraint,
+                                 const std::unordered_map<std::string, uint32_t> *ct_types,
+                                 const std::unordered_map<std::string, ct_const_val> *ct_consts) {
+    if (!constraint) return false;
+    if (constraint->kind == type_expr_kind::any_t) return true;
+    if (constraint->kind == type_expr_kind::named && constraint->name == "number") {
+      return is_numeric_type(res_.types[tid].kind);
     }
+    if (constraint->kind == type_expr_kind::named &&
+        (flat_ifaces_.count(constraint->name) || iface_ast_.count(constraint->name))) {
+      return res_.types[tid].implemented_ifaces.count(constraint->name) > 0;
+    }
+    if (constraint->kind == type_expr_kind::applied && iface_templates_.count(constraint->name)) {
+      std::string iname = instantiate_template_iface(constraint, ct_types, ct_consts);
+      if (!ok()) return false;
+      return res_.types[tid].implemented_ifaces.count(iname) > 0;
+    }
+    return false;
+  }
 
-    sem_fn sf;
-    sf.source_name = full + "__" + res_.types[concrete_tid].name;
-    sf.elf_symbol = sanitize_sym(sf.source_name);
-    sf.body = &tmpl.body;
-
-    std::unordered_map<std::string, uint32_t> pmap;
-    for (const auto &p : tmpl.params) {
-      uint32_t pt = 0;
-      if (p.type && p.type->kind == type_expr_kind::named && p.type->name == "number") {
-        pt = concrete_tid;
-      } else {
-        pt = resolve_type(p.type.get(), "", &pmap);
-        if (!ok()) return 0;
+  uint32_t resolve_expr_as_type(const expr *ae) {
+    if (!ae) return tid_unit_;
+    if (ae->kind == expr_kind::type_value && ae->target_type) {
+      return resolve_type(ae->target_type.get(), cur_owner_class_);
+    }
+    if (ae->kind == expr_kind::ident) {
+      if (cur_ct_types_.count(ae->text)) return cur_ct_types_.at(ae->text);
+      if (using_map_.count(ae->text)) return resolve_type(using_map_.at(ae->text), cur_owner_class_);
+      if (named_types_.count(ae->text)) return named_types_.at(ae->text);
+      fail(ae->loc, "expected type argument, got unknown identifier '" + ae->text + "'");
+      return tid_unit_;
+    }
+    if (ae->kind == expr_kind::call && ae->lhs && ae->lhs->kind == expr_kind::ident) {
+      // Support passing instantiated template class like `my_box(i32)` as a `type` argument!
+      const std::string &tname = ae->lhs->text;
+      if (class_templates_.count(tname)) {
+        type_expr te;
+        te.kind = type_expr_kind::applied;
+        te.loc = ae->loc;
+        te.name = tname;
+        const auto *tmpl = class_templates_.at(tname);
+        if (ae->elems.size() != tmpl->template_params.size()) {
+          fail(ae->loc, "wrong template argument count for '" + tname + "'");
+          return tid_unit_;
+        }
+        std::unordered_map<std::string, uint32_t> sub_types;
+        std::unordered_map<std::string, ct_const_val> sub_consts;
+        for (size_t i = 0; i < tmpl->template_params.size(); ++i) {
+          type_arg ta;
+          if (tmpl->template_params[i].is_type_param) {
+            uint32_t sub_tid = resolve_expr_as_type(ae->elems[i].get());
+            if (!ok()) return tid_unit_;
+            ta.is_expr = false;
+            ta.type = std::make_unique<type_expr>();
+            ta.type->kind = type_expr_kind::named;
+            ta.type->loc = ae->elems[i]->loc;
+            ta.type->name = res_.types[sub_tid].name;
+          } else {
+            int64_t val = 0;
+            if (!eval_static_int_expr(ae->elems[i].get(), &cur_ct_consts_, val)) {
+              fail(ae->elems[i]->loc, "expected compile-time constant in type argument");
+              return tid_unit_;
+            }
+            ta.is_expr = true;
+            ta.expr_val = std::make_unique<expr>();
+            ta.expr_val->kind = expr_kind::int_lit;
+            ta.expr_val->loc = ae->elems[i]->loc;
+            ta.expr_val->int_val = static_cast<uint64_t>(val);
+          }
+          te.app_args.push_back(std::move(ta));
+        }
+        return instantiate_template_class(&te, &cur_ct_types_, &cur_ct_consts_);
       }
-      sf.params.push_back({p.name, pt, p.is_mut, p.is_this});
-      pmap[p.name] = pt;
     }
-    sf.ret_type_id = resolve_type(tmpl.ret_type.get(), "", &pmap);
-    if (!ok()) return 0;
+    fail(ae->loc, "expected type expression for 'type' parameter");
+    return tid_unit_;
+  }
 
-    size_t idx = res_.functions.size();
-    res_.functions.push_back(std::move(sf));
-    mono_cache_[key] = idx;
-    return idx;
+  // Two-pass template function instantiation supporting arbitrary parameter ordering!
+  bool instantiate_and_check_template_call(const fn_decl &tmpl, const std::string &cname,
+                                           const expr *call_expr, uint32_t expected_tid,
+                                           expr_info &out_ei) {
+    if (call_expr->elems.size() != tmpl.params.size()) {
+      fail(call_expr->loc, "wrong argument count calling template '" + cname + "'");
+      return false;
+    }
+
+    std::unordered_map<std::string, uint32_t> ct_types;
+    std::unordered_map<std::string, ct_const_val> ct_consts;
+    std::unordered_map<std::string, uint32_t> param_types;
+    std::vector<bool> arg_checked(tmpl.params.size(), false);
+    std::vector<uint32_t> rt_indices;
+    std::vector<bool> rt_is_mut;
+    std::string key = (tmpl.ns_prefix.empty() ? tmpl.name : (tmpl.ns_prefix + "::" + tmpl.name)) + "#";
+
+    // Pass 1: Bind all `type` and `const` parameters regardless of position
+    for (size_t i = 0; i < tmpl.params.size(); ++i) {
+      const auto &p = tmpl.params[i];
+      if (p.is_type_param) {
+        uint32_t tid = resolve_expr_as_type(call_expr->elems[i].get());
+        if (!ok()) return false;
+        ct_types[p.name] = tid;
+        arg_checked[i] = true;
+        key += "T" + std::to_string(tid) + ",";
+      } else if (p.is_const) {
+        uint32_t c_exp = UINT32_MAX;
+        if (p.type && p.type->kind != type_expr_kind::any_t) {
+          c_exp = resolve_type(p.type.get(), "", &param_types, 0, nullptr, nullptr, &ct_types, &ct_consts);
+          if (!ok()) return false;
+        }
+        expr_info ai = check_expr(call_expr->elems[i].get(), c_exp);
+        if (!ok()) return false;
+        if (c_exp != UINT32_MAX && ai.type_id != c_exp) {
+          fail(call_expr->elems[i]->loc, "const parameter '" + p.name + "' type mismatch");
+          return false;
+        }
+        if (!ai.is_const_int && !ai.is_const_float && !ai.is_const_bool) {
+          fail(call_expr->elems[i]->loc,
+               "argument for 'const' parameter '" + p.name + "' must be a compile-time constant");
+          return false;
+        }
+        ct_consts[p.name] = {ai.type_id, ai.const_int, ai.const_float, ai.const_bool};
+        arg_checked[i] = true;
+        if (ai.is_const_int) key += "C" + std::to_string(ai.type_id) + "_" + std::to_string(ai.const_int) + ",";
+        else if (ai.is_const_bool) key += "B" + std::to_string(ai.const_bool ? 1 : 0) + ",";
+        else key += "F" + std::to_string(ai.const_float) + ",";
+      }
+    }
+
+    // Pass 2: Deduce concrete types for `any` and interface-constrained parameters
+    for (size_t i = 0; i < tmpl.params.size(); ++i) {
+      const auto &p = tmpl.params[i];
+      if (arg_checked[i]) continue;
+      if (is_iface_constraint_type(p.type.get())) {
+        // Use expected_tid hint only if return type is `as <this param>`
+        uint32_t hint = UINT32_MAX;
+        if (tmpl.ret_type && tmpl.ret_type->kind == type_expr_kind::as_param &&
+            tmpl.ret_type->name == p.name) {
+          hint = expected_tid;
+        }
+        expr_info ai = check_expr(call_expr->elems[i].get(), hint);
+        if (!ok()) return false;
+        if (!type_satisfies_constraint(ai.type_id, p.type.get(), &ct_types, &ct_consts)) {
+          fail(call_expr->elems[i]->loc,
+               "type '" + res_.types[ai.type_id].name + "' does not satisfy constraint for parameter '" + p.name + "'");
+          return false;
+        }
+        if (p.is_mut && !check_lvalue_mutable(call_expr->elems[i].get())) return false;
+        param_types[p.name] = ai.type_id;
+        arg_checked[i] = true;
+      }
+    }
+
+    // Pass 3: Resolve and check remaining runtime parameters (dependent on T, const, or `as other`)
+    for (size_t i = 0; i < tmpl.params.size(); ++i) {
+      const auto &p = tmpl.params[i];
+      if (arg_checked[i]) continue;
+      uint32_t pt = resolve_type(p.type.get(), "", &param_types, 0, nullptr, nullptr, &ct_types, &ct_consts);
+      if (!ok()) return false;
+      expr_info ai = check_expr(call_expr->elems[i].get(), pt);
+      if (!ok()) return false;
+      if (!types_assignable(ai.type_id, pt)) {
+        fail(call_expr->elems[i]->loc,
+             "argument type mismatch for parameter '" + p.name + "' calling '" + cname +
+             "': expected " + res_.types[pt].name + ", got " + res_.types[ai.type_id].name);
+        return false;
+      }
+      if (p.is_mut && !check_lvalue_mutable(call_expr->elems[i].get())) return false;
+      param_types[p.name] = pt;
+      arg_checked[i] = true;
+    }
+
+    // Collect runtime parameters and finalize canonical specialization key
+    std::vector<sem_param> rt_params;
+    for (size_t i = 0; i < tmpl.params.size(); ++i) {
+      const auto &p = tmpl.params[i];
+      if (p.is_type_param || p.is_const) continue;
+      uint32_t pt = param_types.at(p.name);
+      rt_params.push_back({p.name, pt, p.is_mut, p.is_this});
+      rt_indices.push_back(static_cast<uint32_t>(i));
+      rt_is_mut.push_back(p.is_mut);
+      key += "P" + std::to_string(pt) + ",";
+    }
+
+    uint32_t ret_tid = resolve_type(tmpl.ret_type.get(), "", &param_types, 0, nullptr, nullptr,
+                                    &ct_types, &ct_consts);
+    if (!ok()) return false;
+
+    size_t mono_idx = 0;
+    auto cit = mono_cache_.find(key);
+    if (cit != mono_cache_.end()) {
+      mono_idx = cit->second;
+    } else {
+      sem_fn sf;
+      std::string full = tmpl.ns_prefix.empty() ? tmpl.name : (tmpl.ns_prefix + "::" + tmpl.name);
+      sf.source_name = full + "__s" + std::to_string(mono_cache_.size());
+      sf.elf_symbol = "__ta_m_" + sanitize_sym(ast_.module_name) + "__mono_" + sanitize_sym(sf.source_name);
+      sf.params = std::move(rt_params);
+      sf.ret_type_id = ret_tid;
+      sf.body = &tmpl.body;
+      sf.ct_types = std::move(ct_types);
+      sf.ct_consts = std::move(ct_consts);
+      mono_idx = res_.functions.size();
+      res_.functions.push_back(std::move(sf));
+      mono_cache_[key] = mono_idx;
+    }
+
+    out_ei.type_id = res_.functions[mono_idx].ret_type_id;
+    out_ei.resolved_symbol = res_.functions[mono_idx].elf_symbol;
+    out_ei.runtime_arg_indices = std::move(rt_indices);
+    out_ei.runtime_arg_is_mut = std::move(rt_is_mut);
+    return true;
   }
 
   // ---- Body type checking & constant folding ----
@@ -608,11 +1882,24 @@ private:
     cur_owner_class_ = res_.functions[fn_idx].owner_class;
     cur_ret_type_ = res_.functions[fn_idx].ret_type_id;
     cur_is_test_ = res_.functions[fn_idx].is_test;
+    cur_ct_types_ = res_.functions[fn_idx].ct_types;
+    cur_ct_consts_ = res_.functions[fn_idx].ct_consts;
     const auto *body = res_.functions[fn_idx].body;
     auto params = res_.functions[fn_idx].params;
 
     scopes_.clear();
     scopes_.emplace_back();
+    // Inject compile-time `const` template parameters as constant immutable bindings
+    for (const auto &[cname, cv] : cur_ct_consts_) {
+      var_binding vb{};
+      vb.type_id = cv.type_id;
+      vb.is_mut = false;
+      const auto &tk = res_.types[cv.type_id].kind;
+      if (is_int_type(tk)) { vb.is_const_int = true; vb.const_int = cv.int_val; }
+      else if (is_float_type(tk)) { vb.is_const_float = true; vb.const_float = cv.float_val; }
+      else if (tk == sem_type_kind::bool_t) { vb.is_const_bool = true; vb.const_bool = cv.bool_val; }
+      scopes_.back()[cname] = vb;
+    }
     for (const auto &p : params) {
       scopes_.back()[p.name] = {p.type_id, p.is_mut, false, 0, false, 0.0, false, false};
     }
@@ -645,7 +1932,7 @@ private:
         }
         expr_info ei = check_expr(s->expr1.get(), has_explicit ? expected : UINT32_MAX);
         if (!ok()) return false;
-        if (has_explicit && ei.type_id != expected) {
+        if (has_explicit && !types_assignable(ei.type_id, expected)) {
           fail(s->loc, "type mismatch in declaration of '" + s->name + "': expected " +
                        res_.types[expected].name + ", got " + res_.types[ei.type_id].name);
           return false;
@@ -697,7 +1984,7 @@ private:
         if (!ok()) return false;
         expr_info ri = check_expr(s->expr2.get(), li.type_id);
         if (!ok()) return false;
-        if (li.type_id != ri.type_id) {
+        if (!types_assignable(ri.type_id, li.type_id)) {
           fail(s->loc, "type mismatch in assignment: " + res_.types[li.type_id].name +
                        " vs " + res_.types[ri.type_id].name);
           return false;
@@ -723,7 +2010,7 @@ private:
         }
         expr_info ei = check_expr(s->expr1.get(), cur_ret_type_);
         if (!ok()) return false;
-        if (ei.type_id != cur_ret_type_) {
+        if (!types_assignable(ei.type_id, cur_ret_type_)) {
           fail(s->loc, "return type mismatch: expected " + res_.types[cur_ret_type_].name +
                        ", got " + res_.types[ei.type_id].name);
           return false;
@@ -737,6 +2024,20 @@ private:
         if (ci.type_id != tid_bool_) {
           fail(s->expr1->loc, "if condition must be explicit 'bool', got " + res_.types[ci.type_id].name);
           return false;
+        }
+        if (s->is_const_if) {
+          if (!ci.is_const_bool) {
+            fail(s->expr1->loc, "'if const' condition must be a compile-time bool constant");
+            return false;
+          }
+          if (ci.const_bool) {
+            res_.fn_stmt_info[cur_fn_sym_][s].const_if_taken = 1;
+            return check_block(s->body);
+          } else {
+            res_.fn_stmt_info[cur_fn_sym_][s].const_if_taken = 2;
+            if (!s->else_body.empty()) return check_block(s->else_body);
+            return true;
+          }
         }
         if (!check_block(s->body)) return false;
         if (!s->else_body.empty() && !check_block(s->else_body)) return false;
@@ -782,6 +2083,32 @@ private:
         return r;
       }
 
+      case stmt_kind::for_each: {
+        expr_info si = check_expr(s->expr1.get(), UINT32_MAX);
+        if (!ok()) return false;
+        const auto &st = res_.types[si.type_id];
+        uint32_t elem_tid = UINT32_MAX;
+        if (st.kind == sem_type_kind::view_t || st.kind == sem_type_kind::array_t) {
+          elem_tid = st.elem_type_id;
+        } else if (!is_homogeneous_tuple(st, elem_tid)) {
+          fail(s->expr1->loc, "'for x in ...' requires view(T), array(T, N), or homogeneous tuple");
+          return false;
+        }
+        auto &info = res_.fn_stmt_info[cur_fn_sym_][s];
+        info.iter_src_tid = si.type_id;
+        info.iter_elem_tid = elem_tid;
+        scopes_.emplace_back();
+        scopes_.back()[s->name] = {elem_tid, false, false, 0, false, 0.0, false, false};
+        loop_depth_++;
+        bool r = true;
+        for (const auto &bs : s->body) {
+          if (!check_stmt(bs.get())) { r = false; break; }
+        }
+        loop_depth_--;
+        scopes_.pop_back();
+        return r;
+      }
+
       case stmt_kind::do_block:
         return check_block(s->body);
 
@@ -800,6 +2127,19 @@ private:
     if (e->kind == expr_kind::ident) {
       auto *vb = lookup_var(e->text);
       if (!vb) {
+        if (!cur_owner_class_.empty()) {
+          const auto &ct = res_.types[named_types_.at(cur_owner_class_)];
+          for (const auto &f : ct.fields) {
+            if (f.name == e->text) {
+              auto *tb = lookup_var("this");
+              if (!tb || !tb->is_mut) {
+                fail(e->loc, "cannot mutate field '" + e->text + "' through immutable 'this'");
+                return false;
+              }
+              return true;
+            }
+          }
+        }
         fail(e->loc, "unknown variable: " + e->text);
         return false;
       }
@@ -818,6 +2158,19 @@ private:
       return true;
     }
     if (e->kind == expr_kind::field) {
+      return check_lvalue_mutable(e->lhs.get());
+    }
+    if (e->kind == expr_kind::index) {
+      expr_info li = check_expr(e->lhs.get(), UINT32_MAX);
+      if (!ok()) return false;
+      const auto &lt = res_.types[li.type_id];
+      if (lt.kind == sem_type_kind::view_t) {
+        if (!lt.is_mut_view) {
+          fail(e->loc, "cannot mutate element through immutable " + lt.name);
+          return false;
+        }
+        return true;
+      }
       return check_lvalue_mutable(e->lhs.get());
     }
     fail(e->loc, "expression is not assignable");
@@ -861,6 +2214,10 @@ private:
         ei.const_bool = e->bool_val;
         return record_expr(e, ei);
 
+      case expr_kind::string_lit:
+        ei.type_id = intern_view_type(tid_u8_, false);
+        return record_expr(e, ei);
+
       case expr_kind::this_expr: {
         auto *vb = lookup_var("this");
         if (!vb) {
@@ -900,6 +2257,32 @@ private:
       }
 
       case expr_kind::tuple_lit: {
+        // Fixed array construction when expected_tid is array(T, N)
+        if (expected_tid != UINT32_MAX && res_.types[expected_tid].kind == sem_type_kind::array_t) {
+          const auto &at = res_.types[expected_tid];
+          if (e->elems.empty()) {
+            ei.type_id = expected_tid;
+            ei.is_array_lit = true;
+            return record_expr(e, ei);
+          }
+          if (e->elems.size() != at.array_len) {
+            fail(e->loc, "array initializer length mismatch: expected " +
+                         std::to_string(at.array_len) + ", got " + std::to_string(e->elems.size()));
+            return ei;
+          }
+          for (size_t i = 0; i < e->elems.size(); ++i) {
+            expr_info ai = check_expr(e->elems[i].get(), at.elem_type_id);
+            if (!ok()) return ei;
+            if (!types_assignable(ai.type_id, at.elem_type_id)) {
+              fail(e->elems[i]->loc, "array element type mismatch");
+              return ei;
+            }
+          }
+          ei.type_id = expected_tid;
+          ei.is_array_lit = true;
+          return record_expr(e, ei);
+        }
+
         // Explicit class construction via tuple conversion when expected_tid is a class
         if (expected_tid != UINT32_MAX && res_.types[expected_tid].kind == sem_type_kind::class_t) {
           const auto &ct = res_.types[expected_tid];
@@ -916,7 +2299,7 @@ private:
           for (size_t i = 0; i < e->elems.size(); ++i) {
             expr_info ai = check_expr(e->elems[i].get(), ct.fields[i].type_id);
             if (!ok()) return ei;
-            if (ai.type_id != ct.fields[i].type_id) {
+            if (!types_assignable(ai.type_id, ct.fields[i].type_id)) {
               fail(e->elems[i]->loc, "field '" + ct.fields[i].name + "' type mismatch in tuple constructor");
               return ei;
             }
@@ -1075,11 +2458,84 @@ private:
         return record_expr(e, ei);
       }
 
+      case expr_kind::is_type: {
+        // `lhs is TargetType` -> compile-time bool!
+        // `lhs` can be either a `type` parameter/type name (`T is f64`) OR a value expression (`a is f64`)
+        uint32_t lhs_tid = UINT32_MAX;
+        if (e->lhs->kind == expr_kind::ident &&
+            (cur_ct_types_.count(e->lhs->text) ||
+             (!lookup_var(e->lhs->text) && (named_types_.count(e->lhs->text) || using_map_.count(e->lhs->text))))) {
+          lhs_tid = resolve_expr_as_type(e->lhs.get());
+        } else if (e->lhs->kind == expr_kind::type_value) {
+          lhs_tid = resolve_expr_as_type(e->lhs.get());
+        } else {
+          expr_info li = check_expr(e->lhs.get(), UINT32_MAX);
+          if (!ok()) return ei;
+          lhs_tid = li.type_id;
+        }
+        if (!ok()) return ei;
+
+        bool matched = false;
+        const type_expr *tt = e->target_type.get();
+        if (is_iface_constraint_type(tt)) {
+          matched = type_satisfies_constraint(lhs_tid, tt, &cur_ct_types_, &cur_ct_consts_);
+        } else {
+          uint32_t rhs_tid = resolve_type(tt, cur_owner_class_);
+          if (!ok()) return ei;
+          matched = (lhs_tid == rhs_tid);
+        }
+        ei.type_id = tid_bool_;
+        ei.is_const_bool = true;
+        ei.const_bool = matched;
+        return record_expr(e, ei);
+      }
+
+      case expr_kind::index: {
+        expr_info li = check_expr(e->lhs.get(), UINT32_MAX);
+        if (!ok()) return ei;
+        expr_info ri = check_expr(e->rhs.get(), tid_usize_);
+        if (!ok()) return ei;
+        if (ri.type_id != tid_usize_) {
+          fail(e->rhs->loc, "index expression must be 'usize', got " + res_.types[ri.type_id].name);
+          return ei;
+        }
+        const auto &lt = res_.types[li.type_id];
+        uint32_t elem_tid = UINT32_MAX;
+        if (lt.kind == sem_type_kind::view_t || lt.kind == sem_type_kind::array_t) {
+          elem_tid = lt.elem_type_id;
+        } else if (!is_homogeneous_tuple(lt, elem_tid)) {
+          fail(e->loc, "cannot index into non-view / heterogeneous type " + lt.name);
+          return ei;
+        }
+        ei.type_id = elem_tid;
+        ei.target_elem_tid = elem_tid;
+        return record_expr(e, ei);
+      }
+
       case expr_kind::field: {
         expr_info li = check_expr(e->lhs.get(), UINT32_MAX);
         if (!ok()) return ei;
         const auto &lt = res_.types[li.type_id];
-        if (lt.kind != sem_type_kind::class_t && lt.kind != sem_type_kind::tuple_t) {
+        // Compile-time `.len` on array(T, N) or homogeneous tuple
+        if (e->text == "len") {
+          if (lt.kind == sem_type_kind::array_t) {
+            ei.type_id = tid_usize_;
+            ei.is_const_int = true;
+            ei.const_int = static_cast<int64_t>(lt.array_len);
+            ei.is_const_field = true;
+            return record_expr(e, ei);
+          }
+          uint32_t elem_tid = 0;
+          if (is_homogeneous_tuple(lt, elem_tid)) {
+            ei.type_id = tid_usize_;
+            ei.is_const_int = true;
+            ei.const_int = static_cast<int64_t>(lt.fields.size());
+            ei.is_const_field = true;
+            return record_expr(e, ei);
+          }
+        }
+        if (lt.kind != sem_type_kind::class_t && lt.kind != sem_type_kind::tuple_t &&
+            lt.kind != sem_type_kind::view_t) {
           fail(e->loc, "field access on non-composite type " + lt.name);
           return ei;
         }
@@ -1095,21 +2551,75 @@ private:
       }
 
       case expr_kind::call: {
-        // 1. Method call: obj.method(args...)
+        // 1. Method / built-in property call: obj.method(args...)
         if (e->lhs->kind == expr_kind::field) {
           expr_info obj_i = check_expr(e->lhs->lhs.get(), UINT32_MAX);
           if (!ok()) return ei;
           const auto &ot = res_.types[obj_i.type_id];
+          const std::string &mname = e->lhs->text;
+
+          // 1a. Built-in `.view()` and `.view_mut()` on array(T, N), homogeneous tuple, or view(mut T)
+          if (mname == "view" || mname == "view_mut") {
+            if (!e->elems.empty()) {
+              fail(e->loc, "." + mname + "() takes no arguments");
+              return ei;
+            }
+            bool want_mut = (mname == "view_mut");
+            if (ot.kind == sem_type_kind::view_t) {
+              if (want_mut && !ot.is_mut_view) {
+                fail(e->loc, "cannot obtain view(mut T) from immutable " + ot.name);
+                return ei;
+              }
+              ei.type_id = intern_view_type(ot.elem_type_id, want_mut);
+              ei.builtin = expr_builtin_op::view_to_ro;
+              return record_expr(e, ei);
+            }
+            uint32_t elem_tid = UINT32_MAX;
+            if (ot.kind == sem_type_kind::array_t) {
+              elem_tid = ot.elem_type_id;
+            } else if (!is_homogeneous_tuple(ot, elem_tid)) {
+              fail(e->loc, "cannot create view() from heterogeneous or non-sequence type " + ot.name);
+              return ei;
+            }
+            if (want_mut && !check_lvalue_mutable(e->lhs->lhs.get())) {
+              return ei;
+            }
+            ei.type_id = intern_view_type(elem_tid, want_mut);
+            ei.builtin = expr_builtin_op::view_from_agg;
+            ei.target_elem_tid = elem_tid;
+            return record_expr(e, ei);
+          }
+
+          // 1b. Built-in `v.slice(start, end)` on view(T) / view(mut T)
+          if (mname == "slice" && ot.kind == sem_type_kind::view_t) {
+            if (e->elems.size() != 2) {
+              fail(e->loc, ".slice(start, end) expects 2 'usize' arguments");
+              return ei;
+            }
+            expr_info a0 = check_expr(e->elems[0].get(), tid_usize_);
+            expr_info a1 = check_expr(e->elems[1].get(), tid_usize_);
+            if (!ok()) return ei;
+            if (a0.type_id != tid_usize_ || a1.type_id != tid_usize_) {
+              fail(e->loc, ".slice(start, end) arguments must be 'usize'");
+              return ei;
+            }
+            ei.type_id = obj_i.type_id;
+            ei.builtin = expr_builtin_op::view_slice;
+            ei.target_elem_tid = ot.elem_type_id;
+            return record_expr(e, ei);
+          }
+
           if (ot.kind != sem_type_kind::class_t) {
             fail(e->loc, "method call on non-class type " + ot.name);
             return ei;
           }
-          std::string mkey = ot.name + "::" + e->lhs->text;
+          std::string mkey = ot.name + "::" + mname;
           auto mit = methods_.find(mkey);
           if (mit == methods_.end()) {
             fail(e->loc, "unknown method '" + mkey + "'");
             return ei;
           }
+          res_.functions[mit->second].is_used = true;
           const auto sm = res_.functions[mit->second];
           if (sm.params.empty() || !sm.params[0].is_this) {
             fail(e->loc, "internal error: method missing receiver");
@@ -1126,10 +2636,13 @@ private:
             uint32_t pt = sm.params[i + 1].type_id;
             expr_info ai = check_expr(e->elems[i].get(), pt);
             if (!ok()) return ei;
-            if (ai.type_id != pt) {
+            if (!types_assignable(ai.type_id, pt)) {
               fail(e->elems[i]->loc, "argument type mismatch calling '" + mkey + "'");
               return ei;
             }
+            if (sm.params[i + 1].is_mut && !check_lvalue_mutable(e->elems[i].get())) return ei;
+            ei.runtime_arg_indices.push_back(static_cast<uint32_t>(i));
+            ei.runtime_arg_is_mut.push_back(sm.params[i + 1].is_mut);
           }
           ei.type_id = sm.ret_type_id;
           ei.is_method_call = true;
@@ -1160,26 +2673,72 @@ private:
           return record_expr(e, ei);
         }
 
-        // 3. Explicit scalar cast: `i64(x)`, `f64(x)`, `u32(x)`, `bool(x)` (including `using` aliases!)
+        // 2b. Built-in `sizeof(T)` and `alignof(T)`
+        if (cname == "sizeof" || cname == "alignof") {
+          if (e->elems.size() != 1) {
+            fail(e->loc, cname + "(T) expects 1 type argument");
+            return ei;
+          }
+          uint32_t ttid = resolve_expr_as_type(e->elems[0].get());
+          if (!ok()) return ei;
+          ei.type_id = tid_usize_;
+          ei.is_const_int = true;
+          ei.const_int = (cname == "sizeof") ? static_cast<int64_t>(res_.types[ttid].size)
+                                             : static_cast<int64_t>(res_.types[ttid].align);
+          ei.builtin = (cname == "sizeof") ? expr_builtin_op::sizeof_op : expr_builtin_op::alignof_op;
+          return record_expr(e, ei);
+        }
+
+        // 2c. Explicit unsafe raw-pointer constructors: `unsafe_view(T, ptr, len)` / `unsafe_view_mut(T, ptr, len)`
+        if (cname == "unsafe_view" || cname == "unsafe_view_mut") {
+          if (e->elems.size() != 3) {
+            fail(e->loc, cname + "(T, ptr, len) expects 3 arguments");
+            return ei;
+          }
+          uint32_t elem_tid = resolve_expr_as_type(e->elems[0].get());
+          if (!ok()) return ei;
+          expr_info pi = check_expr(e->elems[1].get(), tid_ptr_);
+          expr_info li = check_expr(e->elems[2].get(), tid_usize_);
+          if (!ok()) return ei;
+          if (pi.type_id != tid_ptr_) {
+            fail(e->elems[1]->loc, cname + " second argument must be 'pointer'");
+            return ei;
+          }
+          if (li.type_id != tid_usize_) {
+            fail(e->elems[2]->loc, cname + " third argument must be 'usize'");
+            return ei;
+          }
+          bool is_mut = (cname == "unsafe_view_mut");
+          ei.type_id = intern_view_type(elem_tid, is_mut);
+          ei.builtin = is_mut ? expr_builtin_op::unsafe_view_mut : expr_builtin_op::unsafe_view;
+          ei.target_elem_tid = elem_tid;
+          return record_expr(e, ei);
+        }
+
+        // 3. Explicit scalar cast: `i64(x)`, `f64(x)`, `u32(x)`, `bool(x)` (including `using` & `T : type`!)
         uint32_t cast_tid = UINT32_MAX;
-        auto tit = named_types_.find(cname);
-        if (tit != named_types_.end()) {
-          cast_tid = tit->second;
+        if (cur_ct_types_.count(cname)) {
+          cast_tid = cur_ct_types_.at(cname);
+        } else if (named_types_.count(cname)) {
+          cast_tid = named_types_.at(cname);
         } else if (using_map_.count(cname)) {
           cast_tid = resolve_type(using_map_.at(cname), cur_owner_class_);
           if (!ok()) return ei;
         }
         if (cast_tid != UINT32_MAX &&
             (is_numeric_type(res_.types[cast_tid].kind) ||
-             res_.types[cast_tid].kind == sem_type_kind::bool_t)) {
+             res_.types[cast_tid].kind == sem_type_kind::bool_t ||
+             res_.types[cast_tid].kind == sem_type_kind::pointer)) {
           if (e->elems.size() != 1) {
             fail(e->loc, "explicit cast '" + cname + "(...)' requires 1 argument");
             return ei;
           }
           expr_info ai = check_expr(e->elems[0].get(), UINT32_MAX);
           if (!ok()) return ei;
-          if (!is_numeric_type(res_.types[ai.type_id].kind) &&
-              res_.types[ai.type_id].kind != sem_type_kind::bool_t) {
+          bool ok_src = is_numeric_type(res_.types[ai.type_id].kind) ||
+                        res_.types[ai.type_id].kind == sem_type_kind::bool_t ||
+                        res_.types[ai.type_id].kind == sem_type_kind::pointer;
+          if (!ok_src) {
             fail(e->loc, "cannot cast non-scalar type to " + cname);
             return ei;
           }
@@ -1198,38 +2757,12 @@ private:
           return record_expr(e, ei);
         }
 
-        // 4. Generic `number` + `as` function call (monomorphized on demand!)
+        // 4. Template function call (`any`, `type`, `const`, interfaces, `as` in any order!)
         auto git = generic_fns_.find(cname);
         if (git != generic_fns_.end()) {
-          const fn_decl *tmpl = git->second;
-          if (e->elems.size() != tmpl->params.size()) {
-            fail(e->loc, "wrong argument count calling generic '" + cname + "'");
+          if (!instantiate_and_check_template_call(*git->second, cname, e, expected_tid, ei)) {
             return ei;
           }
-          // Deduce concrete `number` type from first `number` parameter
-          uint32_t concrete_tid = UINT32_MAX;
-          for (size_t i = 0; i < tmpl->params.size(); ++i) {
-            if (tmpl->params[i].type && tmpl->params[i].type->kind == type_expr_kind::named &&
-                tmpl->params[i].type->name == "number") {
-              expr_info ai = check_expr(e->elems[i].get(), expected_tid);
-              if (!ok()) return ei;
-              concrete_tid = ai.type_id;
-              break;
-            }
-          }
-          size_t mono_idx = instantiate_number_fn(*tmpl, concrete_tid, e->loc);
-          if (!ok()) return ei;
-          const auto sm = res_.functions[mono_idx];
-          for (size_t i = 0; i < e->elems.size(); ++i) {
-            expr_info ai = check_expr(e->elems[i].get(), sm.params[i].type_id);
-            if (!ok()) return ei;
-            if (ai.type_id != sm.params[i].type_id) {
-              fail(e->elems[i]->loc, "argument type mismatch in generic call '" + cname + "'");
-              return ei;
-            }
-          }
-          ei.type_id = sm.ret_type_id;
-          ei.resolved_symbol = sm.elf_symbol;
           return record_expr(e, ei);
         }
 
@@ -1239,6 +2772,7 @@ private:
           fail(e->loc, "unknown function: " + cname);
           return ei;
         }
+        res_.functions[fit->second].is_used = true;
         const auto sf = res_.functions[fit->second];
         if (e->elems.size() != sf.params.size()) {
           fail(e->loc, "wrong argument count calling '" + cname + "'");
@@ -1248,12 +2782,15 @@ private:
           uint32_t pt = sf.params[i].type_id;
           expr_info ai = check_expr(e->elems[i].get(), pt);
           if (!ok()) return ei;
-          if (ai.type_id != pt) {
+          if (!types_assignable(ai.type_id, pt)) {
             fail(e->elems[i]->loc, "argument " + std::to_string(i) + " type mismatch calling '" +
                                    cname + "': expected " + res_.types[pt].name +
                                    ", got " + res_.types[ai.type_id].name);
             return ei;
           }
+          if (sf.params[i].is_mut && !check_lvalue_mutable(e->elems[i].get())) return ei;
+          ei.runtime_arg_indices.push_back(static_cast<uint32_t>(i));
+          ei.runtime_arg_is_mut.push_back(sf.params[i].is_mut);
         }
         ei.type_id = sf.ret_type_id;
         ei.resolved_symbol = sf.elf_symbol;
@@ -1269,8 +2806,8 @@ private:
 
 } // namespace
 
-sema_result analyze_module(const module_ast &ast, bool include_tests) {
-  analyzer a(ast, include_tests);
+sema_result analyze_module(const module_ast &ast, bool include_tests, const sema_context &ctx) {
+  analyzer a(ast, include_tests, ctx);
   return a.run();
 }
 

@@ -1,0 +1,25 @@
+// SPDX-FileCopyrightText: 2026 Tantalum Project Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+module client
+
+import service::v1 as svc
+import mod helpers as h
+
+// Extend an imported library class locally in this module's visibility scope!
+impl svc::point {
+  fn manhattan(this : self) : i32 {
+    return this.x + this.y
+  }
+}
+
+export v1 {
+  fn run_all(x : i32, y : i32, v : i64) : i64 {
+    p := svc::make_point(x, y)
+    dist := p.manhattan()
+    off : h::v1::offset = {2, 3}
+    shifted := h::v1::shift(dist, off)
+    t := svc::transform(v)
+    return h::helper_calc(t) + i64(shifted)
+  }
+}

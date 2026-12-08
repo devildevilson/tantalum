@@ -23,18 +23,31 @@ using stmt_ptr = std::unique_ptr<stmt>;
 
 enum class type_expr_kind {
   named,    // i32, point, self, number, ...
+  any_t,    // any
+  type_kw,  // type
   as_param, // as a
   tuple,    // {i32, f64}
-  view,     // view(T)
+  view,     // view(T) or view(mut T)
+  array,    // array(T, N)
+  applied,  // my_box(i32), ring(T, N), container(i32)
   variant,  // variant(T, error)
   unique    // unique T
+};
+
+struct type_arg {
+  bool is_expr = false;
+  type_ptr type;
+  expr_ptr expr_val;
 };
 
 struct type_expr {
   type_expr_kind kind = type_expr_kind::named;
   source_loc loc;
-  std::string name;              // named / as_param target
-  std::vector<type_ptr> args;    // tuple elems / view elem / variant alts / unique inner
+  std::string name;              // named / as_param target / applied template name
+  bool is_mut = false;           // view(mut T)
+  std::vector<type_ptr> args;    // tuple elems / view elem / array elem / variant alts / unique inner
+  std::vector<expr_ptr> expr_args; // array length expr
+  std::vector<type_arg> app_args;  // applied template args (types or const exprs)
 };
 
 enum class expr_kind {
@@ -47,6 +60,8 @@ enum class expr_kind {
   tuple_lit,  // {e1, e2}
   unary,      // -e, !e
   binary,     // a + b, a == b, ...
+  is_type,    // a is f64, a is number, T is my_iface
+  type_value, // view(mut i32), array(i32, 4), etc. passed as `type` argument
   call,       // f(a, b) or i64(x)
   field,      // x.f or x.0
   index       // x[i]
@@ -62,6 +77,7 @@ struct expr {
   token_kind op = token_kind::eof;
   expr_ptr lhs;
   expr_ptr rhs;
+  type_ptr target_type;      // for is_type / type_value
   std::vector<expr_ptr> elems; // tuple_lit / call args
 };
 
@@ -74,6 +90,7 @@ enum class stmt_kind {
   if_stmt,
   while_stmt,
   for_range,     // for i in start..end { ... } or ..=
+  for_each,      // for x in view_expr { ... }
   do_block,      // do { ... }
   break_stmt,
   continue_stmt
@@ -82,11 +99,12 @@ enum class stmt_kind {
 struct stmt {
   stmt_kind kind = stmt_kind::expr_stmt;
   source_loc loc;
-  std::string name;             // var_decl / for_range loop var
+  std::string name;             // var_decl / for_range / for_each loop var
   std::vector<std::string> names; // tuple_destr names
   bool is_mut = false;
+  bool is_const_if = false;     // `if const ...`
   type_ptr type;                // optional explicit type in var_decl
-  expr_ptr expr1;               // init / cond / lhs / return val / range start
+  expr_ptr expr1;               // init / cond / lhs / return val / range start / iterable
   expr_ptr expr2;               // rhs / range end
   token_kind assign_op = token_kind::eq;
   bool range_inclusive = false;
@@ -98,6 +116,8 @@ struct param_decl {
   source_loc loc;
   std::string name;
   bool is_mut = false;
+  bool is_const = false;
+  bool is_type_param = false;
   bool is_this = false;
   type_ptr type;
 };
@@ -125,7 +145,10 @@ struct fn_decl {
 struct interface_decl {
   source_loc loc;
   std::string name;
-  std::vector<std::string> parents;
+  std::string ns_prefix;
+  std::string export_block;
+  std::vector<param_decl> template_params;
+  std::vector<type_ptr> parents;
   std::vector<field_decl> fields;
   std::vector<fn_decl> methods;
 };
@@ -133,9 +156,14 @@ struct interface_decl {
 struct class_decl {
   source_loc loc;
   std::string name;
-  std::string abi_profile = "std";
-  std::string from_iface;            // non-empty for `class C from I`
-  std::vector<std::string> ifaces;   // `class C : I1, I2`
+  std::string ns_prefix;
+  std::string export_block;
+  std::string export_abi;
+  std::string abi_profile = "native";
+  bool has_explicit_abi = false;
+  std::vector<param_decl> template_params;
+  type_ptr from_iface;               // non-null for `class C from I` or `class C from I(T)`
+  std::vector<type_ptr> ifaces;      // `class C : I1, I2(T)`
   std::vector<field_decl> fields;
   std::vector<fn_decl> methods;
 };
@@ -143,12 +171,15 @@ struct class_decl {
 struct impl_decl {
   source_loc loc;
   std::string class_name;
+  std::vector<param_decl> template_params; // `impl my_box(T : type)`
   std::vector<fn_decl> methods;
 };
 
 struct using_decl {
   source_loc loc;
   std::string alias;
+  std::string ns_prefix;
+  std::string export_block;
   type_ptr target;
 };
 

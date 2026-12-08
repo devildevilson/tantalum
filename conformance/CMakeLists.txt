@@ -107,5 +107,35 @@ if(TA_BUILD_TOOLS)
           $<TARGET_FILE:ta>
           "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/math_demo.ta"
       )
+
+      add_executable(test_stage3_imports
+        test_stage3_imports.cpp
+      )
+      target_link_libraries(test_stage3_imports PRIVATE ta_compiler ta_runtime)
+      target_compile_features(test_stage3_imports PRIVATE cxx_std_20)
+      target_compile_options(test_stage3_imports PRIVATE -Wall -Wextra -Wpedantic -Werror)
+      add_dependencies(test_stage3_imports ta)
+
+      add_test(
+        NAME conformance_stage3_imports
+        COMMAND test_stage3_imports
+          $<TARGET_FILE:ta>
+          "${CMAKE_CURRENT_SOURCE_DIR}/fixtures"
+      )
+
+      add_executable(test_stage3_templates_views
+        test_stage3_templates_views.cpp
+      )
+      target_link_libraries(test_stage3_templates_views PRIVATE ta_compiler ta_runtime)
+      target_compile_features(test_stage3_templates_views PRIVATE cxx_std_20)
+      target_compile_options(test_stage3_templates_views PRIVATE -Wall -Wextra -Wpedantic -Werror)
+      add_dependencies(test_stage3_templates_views ta)
+
+      add_test(
+        NAME conformance_stage3_templates_views
+        COMMAND test_stage3_templates_views
+          $<TARGET_FILE:ta>
+          "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/templates_views_demo.ta"
+      )
     endif()
 endif()

@@ -1,0 +1,21 @@
+// SPDX-FileCopyrightText: 2026 Tantalum Project Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+module service_bad
+
+export v1 {
+  class point {
+    x : i32
+    y : i32
+  }
+
+  fn make_point(x : i32, y : i32) : point {
+    p : point = {x, y}
+    return p
+  }
+
+  // Incompatible ABI signature: i32 instead of i64 -> different exec_api_hash!
+  fn transform(v : i32) : i32 {
+    return v + 1
+  }
+}

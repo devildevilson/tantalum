@@ -120,7 +120,7 @@ private:
     if (check(token_kind::kw_import)) {
       parse_import(mod);
     } else if (check(token_kind::kw_using)) {
-      parse_using(mod);
+      parse_using(mod, ns_pfx, exp_blk);
     } else if (check(token_kind::kw_error)) {
       parse_error_decl(mod);
     } else if (check(token_kind::kw_namespace)) {
@@ -128,9 +128,9 @@ private:
     } else if (check(token_kind::kw_export)) {
       parse_export(mod, ns_pfx);
     } else if (check(token_kind::kw_interface)) {
-      parse_interface(mod);
+      parse_interface(mod, ns_pfx, exp_blk);
     } else if (check(token_kind::kw_class)) {
-      parse_class(mod);
+      parse_class(mod, ns_pfx, exp_blk, exp_abi);
     } else if (check(token_kind::kw_impl)) {
       parse_impl(mod);
     } else if (check(token_kind::kw_fn)) {
@@ -168,13 +168,17 @@ private:
     }
     if (match(token_kind::kw_as)) {
       d.alias = expect_ident("expected alias after 'as'");
+    } else {
+      d.alias = d.primary;
     }
     if (ok()) mod.imports.push_back(std::move(d));
   }
 
-  void parse_using(module_ast &mod) {
+  void parse_using(module_ast &mod, const std::string &ns_pfx, const std::string &exp_blk) {
     using_decl d;
     d.loc = cur().loc;
+    d.ns_prefix = ns_pfx;
+    d.export_block = exp_blk;
     advance(); // 'using'
     d.alias = expect_ident("expected alias name after 'using'");
     if (!expect(token_kind::eq, "expected '=' in using declaration")) return;
@@ -222,14 +226,46 @@ private:
     expect(token_kind::rbrace, "expected '}' closing export block");
   }
 
-  void parse_interface(module_ast &mod) {
+  std::vector<param_decl> parse_param_list(bool allow_this) {
+    std::vector<param_decl> params;
+    if (!expect(token_kind::lparen, "expected '('")) return params;
+    if (!check(token_kind::rparen)) {
+      do {
+        param_decl p;
+        p.loc = cur().loc;
+        if (allow_this && match(token_kind::kw_this)) {
+          p.name = "this";
+          p.is_this = true;
+        } else {
+          p.name = expect_ident("expected parameter name");
+        }
+        if (!expect(token_kind::colon, "expected ':' after parameter name")) return params;
+        if (match(token_kind::kw_const)) p.is_const = true;
+        if (match(token_kind::kw_mut)) p.is_mut = true;
+        p.type = parse_type();
+        if (p.type && p.type->kind == type_expr_kind::type_kw) {
+          p.is_type_param = true;
+        }
+        if (ok()) params.push_back(std::move(p));
+      } while (ok() && match(token_kind::comma));
+    }
+    expect(token_kind::rparen, "expected ')' after parameter list");
+    return params;
+  }
+
+  void parse_interface(module_ast &mod, const std::string &ns_pfx, const std::string &exp_blk) {
     interface_decl d;
     d.loc = cur().loc;
+    d.ns_prefix = ns_pfx;
+    d.export_block = exp_blk;
     advance(); // 'interface'
     d.name = expect_ident("expected interface name");
+    if (check(token_kind::lparen)) {
+      d.template_params = parse_param_list(false);
+    }
     if (match(token_kind::colon)) {
       do {
-        d.parents.push_back(expect_ident("expected parent interface name"));
+        d.parents.push_back(parse_type());
       } while (ok() && match(token_kind::comma));
     }
     if (!expect(token_kind::lbrace, "expected '{' opening interface")) return;
@@ -248,24 +284,33 @@ private:
     if (ok()) mod.interfaces.push_back(std::move(d));
   }
 
-  void parse_class(module_ast &mod) {
+  void parse_class(module_ast &mod, const std::string &ns_pfx,
+                   const std::string &exp_blk, const std::string &exp_abi) {
     class_decl d;
     d.loc = cur().loc;
+    d.ns_prefix = ns_pfx;
+    d.export_block = exp_blk;
+    d.export_abi = exp_abi;
+    d.abi_profile = exp_blk.empty() ? "native" : (exp_abi.empty() ? "std" : exp_abi);
     advance(); // 'class'
     d.name = expect_ident("expected class name");
+    if (check(token_kind::lparen)) {
+      d.template_params = parse_param_list(false);
+    }
     if (match(token_kind::kw_abi)) {
       if (!expect(token_kind::lparen, "expected '(' after 'abi'")) return;
       d.abi_profile = expect_ident("expected abi profile name");
+      d.has_explicit_abi = true;
       if (!expect(token_kind::rparen, "expected ')' after abi profile")) return;
     }
     if (match(token_kind::kw_from)) {
-      d.from_iface = expect_ident("expected interface name after 'from'");
+      d.from_iface = parse_type();
       if (ok()) mod.classes.push_back(std::move(d));
       return;
     }
     if (match(token_kind::colon)) {
       do {
-        d.ifaces.push_back(expect_ident("expected interface name"));
+        d.ifaces.push_back(parse_type());
       } while (ok() && match(token_kind::comma));
     }
     if (!expect(token_kind::lbrace, "expected '{' opening class")) return;
@@ -288,7 +333,10 @@ private:
     impl_decl d;
     d.loc = cur().loc;
     advance(); // 'impl'
-    d.class_name = expect_ident("expected class name after 'impl'");
+    d.class_name = parse_qualified_name();
+    if (check(token_kind::lparen)) {
+      d.template_params = parse_param_list(false);
+    }
     if (!expect(token_kind::lbrace, "expected '{' opening impl block")) return;
     skip_semis();
     while (ok() && !check(token_kind::rbrace) && !check(token_kind::eof)) {
@@ -325,25 +373,8 @@ private:
     f.export_abi = exp_abi;
     advance(); // 'fn'
     f.name = expect_ident("expected function name");
-    if (!expect(token_kind::lparen, "expected '(' after function name")) return f;
-
-    if (!check(token_kind::rparen)) {
-      do {
-        param_decl p;
-        p.loc = cur().loc;
-        if (match(token_kind::kw_this)) {
-          p.name = "this";
-          p.is_this = true;
-        } else {
-          p.name = expect_ident("expected parameter name");
-        }
-        if (!expect(token_kind::colon, "expected ':' after parameter name")) return f;
-        if (match(token_kind::kw_mut)) p.is_mut = true;
-        p.type = parse_type();
-        if (ok()) f.params.push_back(std::move(p));
-      } while (ok() && match(token_kind::comma));
-    }
-    if (!expect(token_kind::rparen, "expected ')' after parameter list")) return f;
+    f.params = parse_param_list(true);
+    if (!ok()) return f;
 
     if (match(token_kind::colon)) {
       f.ret_type = parse_type();
@@ -381,6 +412,16 @@ private:
     auto t = std::make_unique<type_expr>();
     t->loc = cur().loc;
 
+    if (match(token_kind::kw_any)) {
+      t->kind = type_expr_kind::any_t;
+      t->name = "any";
+      return t;
+    }
+    if (match(token_kind::kw_type)) {
+      t->kind = type_expr_kind::type_kw;
+      t->name = "type";
+      return t;
+    }
     if (match(token_kind::kw_as)) {
       t->kind = type_expr_kind::as_param;
       t->name = expect_ident("expected parameter name after 'as'");
@@ -399,8 +440,18 @@ private:
     if (match(token_kind::kw_view)) {
       t->kind = type_expr_kind::view;
       if (!expect(token_kind::lparen, "expected '(' after 'view'")) return t;
+      if (match(token_kind::kw_mut)) t->is_mut = true;
       t->args.push_back(parse_type());
       expect(token_kind::rparen, "expected ')' after view element type");
+      return t;
+    }
+    if (match(token_kind::kw_array)) {
+      t->kind = type_expr_kind::array;
+      if (!expect(token_kind::lparen, "expected '(' after 'array'")) return t;
+      t->args.push_back(parse_type());
+      if (!expect(token_kind::comma, "expected ',' in array(T, N)")) return t;
+      t->expr_args.push_back(parse_expr());
+      expect(token_kind::rparen, "expected ')' after array length");
       return t;
     }
     if (match(token_kind::kw_variant)) {
@@ -430,6 +481,36 @@ private:
     if (check(token_kind::ident)) {
       t->kind = type_expr_kind::named;
       t->name = parse_qualified_name();
+      if (match(token_kind::lparen)) {
+        t->kind = type_expr_kind::applied;
+        if (!check(token_kind::rparen)) {
+          do {
+            type_arg arg;
+            bool looks_expr = check(token_kind::int_lit) || check(token_kind::float_lit) ||
+                              check(token_kind::kw_true) || check(token_kind::kw_false) ||
+                              check(token_kind::minus) || check(token_kind::bang) ||
+                              check(token_kind::lparen);
+            if (!looks_expr && check(token_kind::ident)) {
+              // Check if ident is followed by a binary operator (e.g. N + 1)
+              size_t k = 1;
+              while (peek(k).kind == token_kind::colon_colon &&
+                     peek(k + 1).kind == token_kind::ident) {
+                k += 2;
+              }
+              if (binary_prec(peek(k).kind) > 0) looks_expr = true;
+            }
+            if (looks_expr) {
+              arg.is_expr = true;
+              arg.expr_val = parse_expr();
+            } else {
+              arg.is_expr = false;
+              arg.type = parse_type();
+            }
+            if (ok()) t->app_args.push_back(std::move(arg));
+          } while (ok() && match(token_kind::comma));
+        }
+        expect(token_kind::rparen, "expected ')' after template type arguments");
+      }
       return t;
     }
 
@@ -565,6 +646,9 @@ private:
     s->kind = stmt_kind::if_stmt;
     s->loc = cur().loc;
     advance(); // 'if'
+    if (match(token_kind::kw_const)) {
+      s->is_const_if = true;
+    }
     s->expr1 = parse_expr();
     s->body = parse_block();
 
@@ -595,21 +679,22 @@ private:
 
   stmt_ptr parse_for() {
     auto s = std::make_unique<stmt>();
-    s->kind = stmt_kind::for_range;
     s->loc = cur().loc;
     advance(); // 'for'
     s->name = expect_ident("expected loop variable name after 'for'");
     if (!expect(token_kind::kw_in, "expected 'in' in for loop")) return s;
     s->expr1 = parse_expr();
     if (match(token_kind::dot_dot)) {
+      s->kind = stmt_kind::for_range;
       s->range_inclusive = false;
+      s->expr2 = parse_expr();
     } else if (match(token_kind::dot_dot_eq)) {
+      s->kind = stmt_kind::for_range;
       s->range_inclusive = true;
+      s->expr2 = parse_expr();
     } else {
-      set_error(cur().loc, "expected '..' or '..=' in for range");
-      return s;
+      s->kind = stmt_kind::for_each;
     }
-    s->expr2 = parse_expr();
     s->body = parse_block();
     return s;
   }
@@ -628,7 +713,8 @@ private:
       case token_kind::lt:
       case token_kind::lt_eq:
       case token_kind::gt:
-      case token_kind::gt_eq: return 7;
+      case token_kind::gt_eq:
+      case token_kind::kw_is: return 7;
       case token_kind::shl:
       case token_kind::shr: return 8;
       case token_kind::plus:
@@ -648,6 +734,15 @@ private:
       int prec = binary_prec(cur().kind);
       if (prec < min_prec) break;
       token op_tok = advance();
+      if (op_tok.kind == token_kind::kw_is) {
+        auto b = std::make_unique<expr>();
+        b->kind = expr_kind::is_type;
+        b->loc = op_tok.loc;
+        b->lhs = std::move(left);
+        b->target_type = parse_type();
+        left = std::move(b);
+        continue;
+      }
       expr_ptr right = parse_binary(prec + 1);
       auto b = std::make_unique<expr>();
       b->kind = expr_kind::binary;
@@ -695,6 +790,9 @@ private:
         f->lhs = std::move(e);
         if (check(token_kind::ident)) {
           f->text = advance().text;
+        } else if (check(token_kind::kw_view)) {
+          f->text = "view";
+          advance();
         } else if (check(token_kind::int_lit)) {
           f->text = advance().text; // tuple index like .0, .1
         } else {
@@ -764,6 +862,13 @@ private:
       auto e = std::make_unique<expr>();
       e->kind = expr_kind::this_expr;
       e->loc = loc;
+      return e;
+    }
+    if (check(token_kind::kw_view) || check(token_kind::kw_array)) {
+      auto e = std::make_unique<expr>();
+      e->kind = expr_kind::type_value;
+      e->loc = loc;
+      e->target_type = parse_type();
       return e;
     }
     if (check(token_kind::ident) || check(token_kind::kw_error)) {

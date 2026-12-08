@@ -4,17 +4,33 @@
 #ifndef TA_COMPILER_COMPILER_HPP
 #define TA_COMPILER_COMPILER_HPP
 
+#include <array>
 #include <cstdint>
 #include <string>
 #include <vector>
 
 namespace ta_comp {
 
+struct imported_export_input {
+  std::string lib_name;        // e.g. "lib_a"
+  std::string block_name;      // e.g. "v1"
+  std::vector<uint8_t> bytes;  // raw .taexp bytes
+};
+
+struct imported_module_input {
+  std::string mod_name;        // e.g. "helpers"
+  std::string source;          // .ta source code
+};
+
 struct compile_options {
   std::string target_triplet = "linux-x86_64-v1";
   std::string compiler_id = "ta-llvm23-v0";
   bool include_tests = false;
   bool emit_llvm_ir = false;
+  std::vector<imported_export_input> library_exports;
+  std::vector<imported_module_input> source_modules;
+  std::vector<std::string> search_paths;
+  std::vector<std::string> dep_libs;
 };
 
 struct compiled_test_entry {
@@ -22,9 +38,17 @@ struct compiled_test_entry {
   std::string title;
 };
 
+struct emitted_export_block {
+  std::string block_name;
+  std::string abi_profile;
+  std::vector<uint8_t> taexp_bytes;
+  std::array<uint8_t, 32> api_hash{};
+};
+
 struct compile_output {
   std::string module_name;
   std::vector<uint8_t> taobj_bytes;
+  std::vector<emitted_export_block> exports;
   std::string llvm_ir;
   std::vector<compiled_test_entry> tests;
   std::string error;

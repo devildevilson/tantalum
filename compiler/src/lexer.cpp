@@ -24,6 +24,8 @@ bool triggers_asi(token_kind k) {
     case token_kind::kw_continue:
     case token_kind::kw_self:
     case token_kind::kw_this:
+    case token_kind::kw_any:
+    case token_kind::kw_type:
     case token_kind::rparen:
     case token_kind::rbrace:
     case token_kind::rbracket:
@@ -50,6 +52,10 @@ const std::unordered_map<std::string, token_kind> &keyword_map() {
     {"impl", token_kind::kw_impl},
     {"mut", token_kind::kw_mut},
     {"const", token_kind::kw_const},
+    {"any", token_kind::kw_any},
+    {"type", token_kind::kw_type},
+    {"is", token_kind::kw_is},
+    {"array", token_kind::kw_array},
     {"error", token_kind::kw_error},
     {"variant", token_kind::kw_variant},
     {"view", token_kind::kw_view},
@@ -105,6 +111,10 @@ const char *token_kind_name(token_kind k) {
     case token_kind::kw_impl: return "'impl'";
     case token_kind::kw_mut: return "'mut'";
     case token_kind::kw_const: return "'const'";
+    case token_kind::kw_any: return "'any'";
+    case token_kind::kw_type: return "'type'";
+    case token_kind::kw_is: return "'is'";
+    case token_kind::kw_array: return "'array'";
     case token_kind::kw_error: return "'error'";
     case token_kind::kw_variant: return "'variant'";
     case token_kind::kw_view: return "'view'";

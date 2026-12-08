@@ -1,0 +1,21 @@
+// SPDX-FileCopyrightText: 2026 Tantalum Project Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+module helpers
+
+// Same private name `helper_calc` as in service_std/service_alt -> zero symbol collision!
+fn helper_calc(v : i64) : i64 {
+  return v + 100
+}
+
+// In code <-> code (`import mod helpers as h`), `export v1` acts purely as a namespace!
+export v1 {
+  class offset {
+    dx : i32
+    dy : i32
+  }
+
+  fn shift(base : i32, o : offset) : i32 {
+    return base + o.dx + o.dy
+  }
+}

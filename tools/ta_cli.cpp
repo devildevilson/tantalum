@@ -151,8 +151,12 @@ void print_usage() {
         << "  ta obj-pack    --in <in.o> --out <out.taobj> --module <name> [options]\n"
         << "  ta lib-pack    --in <a.taobj>... --out <out.talib> --id <library_id> [--sec <key.tasec>]\n"
         << "  ta link        --in <a.taobj|b.talib>... --out <out.tadyn> --id <library_id> [options]\n"
-        << "  ta compile     <in.ta> -o <out.taobj> [--emit-llvm] [--target <triplet>]\n"
-        << "  ta test        <in.ta>\n"
+        << "                 [--provider-exp <prov>=<file.taexp>:<obj_id>:<block>]...\n"
+        << "                 [--bind <scope>:<alias>=<prov>]... [--export-exp <file.taexp>]\n"
+        << "  ta compile     <in.ta> -o <out.taobj> [--emit-exp <blk>=<out.taexp>]...\n"
+        << "                 [--import-exp <lib>::<blk>=<file.taexp>]... [--import-mod <mod>=<file.ta>]...\n"
+        << "                 [-I <dir>]... [--dep <lib_id>]... [--emit-llvm] [--target <triplet>]\n"
+        << "  ta test        <in.ta> [-I <dir>]... [--import-mod <mod>=<file.ta>]...\n"
         << "  ta inspect     <file.taexp | file.taobj | file.talib | file.tadyn | file.tatrust | file.tapkg>\n"
         << "  ta verify      <file.taexp | file.taobj | file.talib | file.tadyn | file.tatrust | file.tapkg>\n"
         << "                 [--key <pub.takey> | --pubkey <64-hex>]\n"
@@ -1054,6 +1058,7 @@ int cmd_pkg_pack(int argc, char **argv) {
 int cmd_compile(int argc, char **argv) {
     std::string in_path, out_path;
     ta_comp::compile_options opts;
+    std::vector<std::pair<std::string, std::string>> emit_exps; // (block_name, out_path)
 
     for (int i = 2; i < argc; ++i) {
         std::string_view arg = argv[i];
@@ -1061,6 +1066,54 @@ int cmd_compile(int argc, char **argv) {
         else if (arg == "--emit-llvm") opts.emit_llvm_ir = true;
         else if (arg == "--target" && i + 1 < argc) opts.target_triplet = argv[++i];
         else if (arg == "--tests") opts.include_tests = true;
+        else if (arg == "-I" && i + 1 < argc) opts.search_paths.emplace_back(argv[++i]);
+        else if (arg == "--dep" && i + 1 < argc) opts.dep_libs.emplace_back(argv[++i]);
+        else if (arg == "--emit-exp" && i + 1 < argc) {
+            std::string spec = argv[++i];
+            auto eq = spec.find('=');
+            if (eq == std::string::npos) {
+                emit_exps.push_back({"v1", spec});
+            } else {
+                emit_exps.push_back({spec.substr(0, eq), spec.substr(eq + 1)});
+            }
+        }
+        else if (arg == "--import-exp" && i + 1 < argc) {
+            // Format: <lib>::<block>=<path.taexp>
+            std::string spec = argv[++i];
+            auto eq = spec.find('=');
+            auto cc = spec.find("::");
+            if (eq == std::string::npos || cc == std::string::npos || cc > eq) {
+                std::cerr << "error: --import-exp format is <lib>::<block>=<path.taexp>\n";
+                return 1;
+            }
+            std::string lib = spec.substr(0, cc);
+            std::string blk = spec.substr(cc + 2, eq - (cc + 2));
+            std::string fpath = spec.substr(eq + 1);
+            std::vector<uint8_t> raw;
+            if (!read_file_bytes(fpath, raw)) {
+                std::cerr << "error: cannot read --import-exp file: " << fpath << "\n";
+                return 1;
+            }
+            opts.library_exports.push_back({std::move(lib), std::move(blk), std::move(raw)});
+        }
+        else if (arg == "--import-mod" && i + 1 < argc) {
+            // Format: <mod>=<path.ta>
+            std::string spec = argv[++i];
+            auto eq = spec.find('=');
+            if (eq == std::string::npos) {
+                std::cerr << "error: --import-mod format is <mod>=<path.ta>\n";
+                return 1;
+            }
+            std::string mname = spec.substr(0, eq);
+            std::string fpath = spec.substr(eq + 1);
+            std::vector<uint8_t> raw;
+            if (!read_file_bytes(fpath, raw)) {
+                std::cerr << "error: cannot read --import-mod file: " << fpath << "\n";
+                return 1;
+            }
+            std::string msrc(reinterpret_cast<const char *>(raw.data()), raw.size());
+            opts.source_modules.push_back({std::move(mname), std::move(msrc)});
+        }
         else if (in_path.empty() && !arg.starts_with("-")) in_path = std::string(arg);
         else {
             std::cerr << "error: unexpected argument in compile: " << arg << "\n";
@@ -1091,6 +1144,25 @@ int cmd_compile(int argc, char **argv) {
         std::cerr << "error: cannot write .taobj: " << out_path << "\n";
         return 1;
     }
+    for (const auto &[blk, epath] : emit_exps) {
+        bool found = false;
+        for (const auto &eb : res.exports) {
+            if (eb.block_name == blk) {
+                if (!write_file_bytes(epath, eb.taexp_bytes.data(), eb.taexp_bytes.size())) {
+                    std::cerr << "error: cannot write .taexp: " << epath << "\n";
+                    return 1;
+                }
+                std::cout << "OK emit-exp block=" << blk
+                          << " api_hash=" << hex_str(eb.api_hash.data(), TA_HASH_SIZE) << "\n";
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            std::cerr << "error: export block '" << blk << "' not found in " << in_path << "\n";
+            return 1;
+        }
+    }
     std::cout << "OK compile module=" << res.module_name
               << " bytes=" << res.taobj_bytes.size() << "\n";
     return 0;
@@ -1102,7 +1174,37 @@ int cmd_test(int argc, char **argv) {
         std::cerr << "error: test requires <in.ta>\n";
         return 1;
     }
-    std::string in_path = argv[2];
+    std::string in_path;
+    ta_comp::compile_options opts;
+    opts.include_tests = true;
+    for (int i = 2; i < argc; ++i) {
+        std::string_view arg = argv[i];
+        if (arg == "-I" && i + 1 < argc) opts.search_paths.emplace_back(argv[++i]);
+        else if (arg == "--import-mod" && i + 1 < argc) {
+            std::string spec = argv[++i];
+            auto eq = spec.find('=');
+            if (eq == std::string::npos) {
+                std::cerr << "error: --import-mod format is <mod>=<path.ta>\n";
+                return 1;
+            }
+            std::vector<uint8_t> raw;
+            if (!read_file_bytes(spec.substr(eq + 1), raw)) {
+                std::cerr << "error: cannot read --import-mod file\n";
+                return 1;
+            }
+            opts.source_modules.push_back(
+                {spec.substr(0, eq), std::string(reinterpret_cast<const char *>(raw.data()), raw.size())});
+        }
+        else if (in_path.empty() && !arg.starts_with("-")) in_path = std::string(arg);
+        else {
+            std::cerr << "error: unexpected argument in test: " << arg << "\n";
+            return 1;
+        }
+    }
+    if (in_path.empty()) {
+        std::cerr << "error: test requires <in.ta>\n";
+        return 1;
+    }
     std::vector<uint8_t> src_bytes;
     if (!read_file_bytes(in_path, src_bytes)) {
         std::cerr << "error: cannot read source file: " << in_path << "\n";
@@ -1110,8 +1212,6 @@ int cmd_test(int argc, char **argv) {
     }
     std::string src(reinterpret_cast<const char *>(src_bytes.data()), src_bytes.size());
 
-    ta_comp::compile_options opts;
-    opts.include_tests = true;
     auto res = ta_comp::compile_source(src, opts);
     if (!res.ok()) {
         std::cerr << in_path << ":" << res.error << "\n";
