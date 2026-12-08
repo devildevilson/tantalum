@@ -91,4 +91,21 @@ if(TA_BUILD_TOOLS)
             $<TARGET_OBJECTS:link_fix_b>
             $<TARGET_OBJECTS:link_fix_app>
     )
+
+    if(TA_BUILD_COMPILER)
+      add_executable(test_stage3_compiler
+        test_stage3_compiler.cpp
+      )
+      target_link_libraries(test_stage3_compiler PRIVATE ta_compiler ta_runtime)
+      target_compile_features(test_stage3_compiler PRIVATE cxx_std_20)
+      target_compile_options(test_stage3_compiler PRIVATE -Wall -Wextra -Wpedantic -Werror)
+      add_dependencies(test_stage3_compiler ta)
+
+      add_test(
+        NAME conformance_stage3_compiler
+        COMMAND test_stage3_compiler
+          $<TARGET_FILE:ta>
+          "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/math_demo.ta"
+      )
+    endif()
 endif()

@@ -10,6 +10,7 @@
 2. [01-artifact-format-v0.md](01-artifact-format-v0.md) — **Draft v0**: триплет `linux-x86_64-v1`, профили `abi(...)`, канонический формат экспорт-блока `"TAEX"` (`.taexp` / `.ta.export.<name>`), карта секций `TAELF` динамической библиотеки `.tadyn`, форматы `.ta.manifest` / `.ta.bindings` / `.ta.imports` / `.ta.errors` / `.ta.meta` / `.ta.sig`, расчёт `payload_hash` и алгоритм допуска `std::lib::read`.
 3. [03-trust-and-package-v0.md](03-trust-and-package-v0.md) — **Draft v0**: формат подписанных документов доверия `.tatrust` (`"TATR"`), офлайн-хранилище доверия (делегирование и отзывы) и формат пакета разработки `.tapkg` (`tar+zstd`, `"TAPM"`, `cfg/` на базе `TAVL`).
 4. [04-object-and-linking-v0.md](04-object-and-linking-v0.md) — **Draft v0**: форматы `.taobj` (`"TAOB"`) и «умной» статической библиотеки `.talib` (стык `Компилятор → Линковщик`, изоляция внутренних символов, транзитивная статическая подмена сервисов и домены link-time ID).
+5. [05-language-v0.md](05-language-v0.md) — **Draft v0**: синтаксис и семантика минимального языка Tantalum v0 (без `;`, `{}` для кортежей, `do {}`, `as`, `using`, `interface`/`from`/`impl`, `for`/`while`/`if`, `test`).
 
 ## Планируемые документы
 

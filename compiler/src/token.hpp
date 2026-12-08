@@ -1,0 +1,113 @@
+// SPDX-FileCopyrightText: 2026 Tantalum Project Contributors
+// SPDX-License-Identifier: MPL-2.0
+
+#ifndef TA_COMPILER_TOKEN_HPP
+#define TA_COMPILER_TOKEN_HPP
+
+#include <cstdint>
+#include <string>
+
+namespace ta_comp {
+
+struct source_loc {
+  uint32_t line = 1;
+  uint32_t col = 1;
+};
+
+enum class token_kind {
+  eof,
+  semi, // explicit ';' or ASI-inserted virtual ';'
+
+  ident,
+  int_lit,
+  float_lit,
+  string_lit,
+
+  // Keywords
+  kw_module,
+  kw_import,
+  kw_mod,
+  kw_using,
+  kw_namespace,
+  kw_export,
+  kw_abi,
+  kw_as,
+  kw_fn,
+  kw_class,
+  kw_interface,
+  kw_from,
+  kw_impl,
+  kw_mut,
+  kw_const,
+  kw_error,
+  kw_variant,
+  kw_view,
+  kw_unique,
+  kw_if,
+  kw_else,
+  kw_while,
+  kw_for,
+  kw_in,
+  kw_do,
+  kw_return,
+  kw_break,
+  kw_continue,
+  kw_true,
+  kw_false,
+  kw_self,
+  kw_this,
+  kw_test,
+
+  // Punctuation & operators
+  lparen,     // (
+  rparen,     // )
+  lbrace,     // {
+  rbrace,     // }
+  lbracket,   // [
+  rbracket,   // ]
+  comma,      // ,
+  colon,      // :
+  colon_colon,// ::
+  colon_eq,   // :=
+  dot,        // .
+  dot_dot,    // ..
+  dot_dot_eq, // ..=
+  eq,         // =
+  eq_eq,      // ==
+  bang,       // !
+  bang_eq,    // !=
+  lt,         // <
+  lt_eq,      // <=
+  gt,         // >
+  gt_eq,      // >=
+  plus,       // +
+  plus_eq,    // +=
+  minus,      // -
+  minus_eq,   // -=
+  star,       // *
+  star_eq,    // *=
+  slash,      // /
+  percent,    // %
+  amp,        // &
+  amp_amp,    // &&
+  pipe,       // |
+  pipe_pipe,  // ||
+  caret,      // ^
+  shl,        // <<
+  shr         // >>
+};
+
+struct token {
+  token_kind kind = token_kind::eof;
+  std::string text;
+  uint64_t int_val = 0;
+  double float_val = 0.0;
+  source_loc loc;
+  bool is_virtual_semi = false;
+};
+
+const char *token_kind_name(token_kind k);
+
+} // namespace ta_comp
+
+#endif // TA_COMPILER_TOKEN_HPP

@@ -1,0 +1,13 @@
+# SPDX-FileCopyrightText: 2026 Tantalum Project Contributors
+# SPDX-License-Identifier: Apache-2.0
+---
+BasedOnStyle: LLVM
+IndentWidth: 2
+TabWidth: 2
+UseTab: Never
+ColumnLimit: 100
+BreakBeforeBraces: Attach
+PointerAlignment: Right
+AllowShortIfStatementsOnASingleLine: WithoutElse
+AllowShortFunctionsOnASingleLine: Inline
+SortIncludes: CaseSensitive

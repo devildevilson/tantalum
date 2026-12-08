@@ -1,0 +1,131 @@
+// SPDX-FileCopyrightText: 2026 Tantalum Project Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+module math_demo
+
+using word = i64
+
+interface has_xy {
+  x : i32
+  y : i32
+  fn sum_xy(this : self) : i32
+}
+
+interface has_area : has_xy {
+  fn area(this : self) : i32
+}
+
+class point abi(std) from has_xy
+
+impl point {
+  fn sum_xy(this : self) : i32 {
+    return this.x + this.y
+  }
+
+  fn translate(this : mut self, dx : i32, dy : i32) {
+    this.x += dx
+    this.y += dy
+  }
+}
+
+class rect abi(std) : has_area {
+  x : i32
+  y : i32
+  w : i32
+  h : i32
+
+  fn sum_xy(this : self) : i32 {
+    return this.x + this.y
+  }
+
+  fn area(this : self) : i32 {
+    return this.w * this.h
+  }
+}
+
+fn min_val(a : number, b : as a) : as a {
+  if a < b {
+    return a
+  }
+  return b
+}
+
+fn sum_point(p : point) : i32 {
+  return p.sum_xy()
+}
+
+export v1 abi(std) {
+  fn compute_series(n : i32) : word {
+    acc : mut word = 0
+    for i in 1..=n {
+      acc += i64(i)
+    }
+    return acc
+  }
+
+  fn demo_point_math(dx : i32, dy : i32) : i32 {
+    p : mut point = {10, 20}
+    p.translate(dx, dy)
+    zero : point = {}
+    return p.sum_xy() + zero.sum_xy()
+  }
+
+  fn demo_min_i32(a : i32, b : i32) : i32 {
+    return min_val(a, b)
+  }
+}
+
+test "constant folding and variables" {
+  c := 2 + 3 * 4
+  assert(c == 14)
+
+  acc : mut = 0
+  for i in 0..5 {
+    acc += i
+  }
+  assert(acc == 10)
+
+  do {
+    tmp := acc * 2
+    assert(tmp == 20)
+  }
+}
+
+test "tuples, constructors, interfaces and from" {
+  pair := {7, 8}
+  {a, b} := pair
+  assert(a == 7 && b == 8)
+  assert(pair.0 + pair.1 == 15)
+
+  assert(sum_point({}) == 0)
+  assert(sum_point({3, 4}) == 7)
+
+  r : rect = {1, 2, 5, 6}
+  assert(r.sum_xy() == 3)
+  assert(r.area() == 30)
+}
+
+test "generic number + as specialization and explicit casts" {
+  assert(min_val(10, 3) == 3)
+  assert(min_val(i64(100), i64(250)) == i64(100))
+  assert(min_val(2.5, 1.25) == 1.25)
+  assert(compute_series(10) == word(55))
+  assert(demo_point_math(5, -2) == 33)
+}
+
+test "while loop with break and continue" {
+  i : mut = 0
+  total : mut = 0
+  while i < 10 {
+    i += 1
+    if i == 3 {
+      continue
+    }
+    if i == 6 {
+      break
+    }
+    total += i
+  }
+  // 1 + 2 + 4 + 5 = 12
+  assert(total == 12)
+}

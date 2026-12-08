@@ -9,13 +9,13 @@ SPDX-FileCopyrightText = "2026 Tantalum Project Contributors"
 SPDX-License-Identifier = "CC-BY-4.0"
 
 [[annotations]]
-path = ["include/**", "conformance/**", "CMakeLists.txt", "*/CMakeLists.txt", "REUSE.toml"]
+path = ["include/**", "conformance/**", "CMakeLists.txt", "*/CMakeLists.txt", "REUSE.toml", ".editorconfig", ".clang-format"]
 precedence = "aggregate"
 SPDX-FileCopyrightText = "2026 Tantalum Project Contributors"
 SPDX-License-Identifier = "Apache-2.0"
 
 [[annotations]]
-path = ["runtime/**"]
+path = ["runtime/**", "compiler/**"]
 precedence = "aggregate"
 SPDX-FileCopyrightText = "2026 Tantalum Project Contributors"
 SPDX-License-Identifier = "MPL-2.0"

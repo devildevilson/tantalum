@@ -5,7 +5,7 @@
 | Область репозитория | Назначение | Лицензия (SPDX) |
 | --- | --- | --- |
 | `tools/` | CLI-инструменты (компилятор, линковщик, пакетник, утилиты `pack`/`inspect`/`verify`) | [`GPL-3.0-or-later`](LICENSES/GPL-3.0-or-later.txt) |
-| `runtime/`, `stdlib/` | Стандартная библиотека, runtime (`std::lib`, диспетчер ошибок) и библиотека компилятора | [`MPL-2.0`](LICENSES/MPL-2.0.txt) |
+| `runtime/`, `compiler/`, `stdlib/` | Стандартная библиотека, runtime (`std::lib`, диспетчер ошибок) и библиотека компилятора | [`MPL-2.0`](LICENSES/MPL-2.0.txt) |
 | `spec/`, `README.md`, `LICENSE.md` | Тексты спецификаций и документация | [`CC-BY-4.0`](LICENSES/CC-BY-4.0.txt) |
 | `include/`, `conformance/`, `CMakeLists.txt` | Заголовки бинарных контрактов, тесты совместимости (conformance suite) и сборочные скрипты | [`Apache-2.0`](LICENSES/Apache-2.0.txt) |
 

@@ -1,0 +1,196 @@
+// SPDX-FileCopyrightText: 2026 Tantalum Project Contributors
+// SPDX-License-Identifier: MPL-2.0
+
+#ifndef TA_COMPILER_AST_HPP
+#define TA_COMPILER_AST_HPP
+
+#include "token.hpp"
+
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace ta_comp {
+
+struct type_expr;
+struct expr;
+struct stmt;
+
+using type_ptr = std::unique_ptr<type_expr>;
+using expr_ptr = std::unique_ptr<expr>;
+using stmt_ptr = std::unique_ptr<stmt>;
+
+enum class type_expr_kind {
+  named,    // i32, point, self, number, ...
+  as_param, // as a
+  tuple,    // {i32, f64}
+  view,     // view(T)
+  variant,  // variant(T, error)
+  unique    // unique T
+};
+
+struct type_expr {
+  type_expr_kind kind = type_expr_kind::named;
+  source_loc loc;
+  std::string name;              // named / as_param target
+  std::vector<type_ptr> args;    // tuple elems / view elem / variant alts / unique inner
+};
+
+enum class expr_kind {
+  int_lit,
+  float_lit,
+  bool_lit,
+  string_lit,
+  ident,
+  this_expr,
+  tuple_lit,  // {e1, e2}
+  unary,      // -e, !e
+  binary,     // a + b, a == b, ...
+  call,       // f(a, b) or i64(x)
+  field,      // x.f or x.0
+  index       // x[i]
+};
+
+struct expr {
+  expr_kind kind = expr_kind::int_lit;
+  source_loc loc;
+  uint64_t int_val = 0;
+  double float_val = 0.0;
+  bool bool_val = false;
+  std::string text;          // ident / string_lit / field name
+  token_kind op = token_kind::eof;
+  expr_ptr lhs;
+  expr_ptr rhs;
+  std::vector<expr_ptr> elems; // tuple_lit / call args
+};
+
+enum class stmt_kind {
+  var_decl,      // a := expr | a : mut = expr | a : T = expr | a : mut T = expr
+  tuple_destr,   // {a, b} := expr
+  assign,        // lhs = rhs (or +=, -=, *=)
+  expr_stmt,
+  return_stmt,
+  if_stmt,
+  while_stmt,
+  for_range,     // for i in start..end { ... } or ..=
+  do_block,      // do { ... }
+  break_stmt,
+  continue_stmt
+};
+
+struct stmt {
+  stmt_kind kind = stmt_kind::expr_stmt;
+  source_loc loc;
+  std::string name;             // var_decl / for_range loop var
+  std::vector<std::string> names; // tuple_destr names
+  bool is_mut = false;
+  type_ptr type;                // optional explicit type in var_decl
+  expr_ptr expr1;               // init / cond / lhs / return val / range start
+  expr_ptr expr2;               // rhs / range end
+  token_kind assign_op = token_kind::eq;
+  bool range_inclusive = false;
+  std::vector<stmt_ptr> body;
+  std::vector<stmt_ptr> else_body;
+};
+
+struct param_decl {
+  source_loc loc;
+  std::string name;
+  bool is_mut = false;
+  bool is_this = false;
+  type_ptr type;
+};
+
+struct field_decl {
+  source_loc loc;
+  std::string name;
+  bool is_mut = false;
+  type_ptr type;
+};
+
+struct fn_decl {
+  source_loc loc;
+  std::string name;
+  std::string owner_class;   // non-empty for methods inside class/impl
+  std::string export_block;  // non-empty if exported (e.g. "v1")
+  std::string export_abi;    // e.g. "std", "C"
+  std::string ns_prefix;     // namespace prefix if inside namespace
+  std::vector<param_decl> params;
+  type_ptr ret_type;         // nullptr => unit
+  std::vector<stmt_ptr> body;
+  bool has_body = true;
+};
+
+struct interface_decl {
+  source_loc loc;
+  std::string name;
+  std::vector<std::string> parents;
+  std::vector<field_decl> fields;
+  std::vector<fn_decl> methods;
+};
+
+struct class_decl {
+  source_loc loc;
+  std::string name;
+  std::string abi_profile = "std";
+  std::string from_iface;            // non-empty for `class C from I`
+  std::vector<std::string> ifaces;   // `class C : I1, I2`
+  std::vector<field_decl> fields;
+  std::vector<fn_decl> methods;
+};
+
+struct impl_decl {
+  source_loc loc;
+  std::string class_name;
+  std::vector<fn_decl> methods;
+};
+
+struct using_decl {
+  source_loc loc;
+  std::string alias;
+  type_ptr target;
+};
+
+struct import_decl {
+  source_loc loc;
+  bool is_source_mod = false; // `import mod foo` vs `import lib::v1`
+  std::string primary;        // lib or mod name
+  std::string block;          // v1 (for library import)
+  std::string alias;          // optional `as alias`
+};
+
+struct error_decl {
+  source_loc loc;
+  std::string path; // e.g. "oom" or "parse::eof"
+};
+
+struct test_decl {
+  source_loc loc;
+  std::string name;
+  std::vector<stmt_ptr> body;
+};
+
+struct module_ast {
+  std::string module_name;
+  std::vector<import_decl> imports;
+  std::vector<using_decl> usings;
+  std::vector<error_decl> errors;
+  std::vector<interface_decl> interfaces;
+  std::vector<class_decl> classes;
+  std::vector<impl_decl> impls;
+  std::vector<fn_decl> functions;
+  std::vector<test_decl> tests;
+  // Re-exported symbols inside `export v1 abi(std) { detail::helper }`
+  struct reexport {
+    source_loc loc;
+    std::string block_name;
+    std::string abi_profile;
+    std::string target_name;
+  };
+  std::vector<reexport> reexports;
+};
+
+} // namespace ta_comp
+
+#endif // TA_COMPILER_AST_HPP

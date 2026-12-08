@@ -12,8 +12,13 @@
 #include "ta_runtime/obj.h"
 #include "ta_runtime/pkg.h"
 #include "ta_runtime/trust.h"
+#include "ta_runtime/loader.h"
+#ifdef TA_HAS_COMPILER
+#include "ta_compiler/compiler.hpp"
+#endif
 
 #include <elf.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <cstdio>
@@ -146,6 +151,8 @@ void print_usage() {
         << "  ta obj-pack    --in <in.o> --out <out.taobj> --module <name> [options]\n"
         << "  ta lib-pack    --in <a.taobj>... --out <out.talib> --id <library_id> [--sec <key.tasec>]\n"
         << "  ta link        --in <a.taobj|b.talib>... --out <out.tadyn> --id <library_id> [options]\n"
+        << "  ta compile     <in.ta> -o <out.taobj> [--emit-llvm] [--target <triplet>]\n"
+        << "  ta test        <in.ta>\n"
         << "  ta inspect     <file.taexp | file.taobj | file.talib | file.tadyn | file.tatrust | file.tapkg>\n"
         << "  ta verify      <file.taexp | file.taobj | file.talib | file.tadyn | file.tatrust | file.tapkg>\n"
         << "                 [--key <pub.takey> | --pubkey <64-hex>]\n"
@@ -1043,6 +1050,138 @@ int cmd_pkg_pack(int argc, char **argv) {
     return 0;
 }
 
+#ifdef TA_HAS_COMPILER
+int cmd_compile(int argc, char **argv) {
+    std::string in_path, out_path;
+    ta_comp::compile_options opts;
+
+    for (int i = 2; i < argc; ++i) {
+        std::string_view arg = argv[i];
+        if ((arg == "-o" || arg == "--out") && i + 1 < argc) out_path = argv[++i];
+        else if (arg == "--emit-llvm") opts.emit_llvm_ir = true;
+        else if (arg == "--target" && i + 1 < argc) opts.target_triplet = argv[++i];
+        else if (arg == "--tests") opts.include_tests = true;
+        else if (in_path.empty() && !arg.starts_with("-")) in_path = std::string(arg);
+        else {
+            std::cerr << "error: unexpected argument in compile: " << arg << "\n";
+            return 1;
+        }
+    }
+    if (in_path.empty() || out_path.empty()) {
+        std::cerr << "error: compile requires <in.ta> and -o <out.taobj>\n";
+        return 1;
+    }
+
+    std::vector<uint8_t> src_bytes;
+    if (!read_file_bytes(in_path, src_bytes)) {
+        std::cerr << "error: cannot read source file: " << in_path << "\n";
+        return 1;
+    }
+    std::string src(reinterpret_cast<const char *>(src_bytes.data()), src_bytes.size());
+
+    auto res = ta_comp::compile_source(src, opts);
+    if (!res.ok()) {
+        std::cerr << in_path << ":" << res.error << "\n";
+        return 1;
+    }
+    if (opts.emit_llvm_ir) {
+        std::cout << res.llvm_ir << "\n";
+    }
+    if (!write_file_bytes(out_path, res.taobj_bytes.data(), res.taobj_bytes.size())) {
+        std::cerr << "error: cannot write .taobj: " << out_path << "\n";
+        return 1;
+    }
+    std::cout << "OK compile module=" << res.module_name
+              << " bytes=" << res.taobj_bytes.size() << "\n";
+    return 0;
+}
+
+int cmd_test(int argc, char **argv) {
+    namespace fs = std::filesystem;
+    if (argc < 3) {
+        std::cerr << "error: test requires <in.ta>\n";
+        return 1;
+    }
+    std::string in_path = argv[2];
+    std::vector<uint8_t> src_bytes;
+    if (!read_file_bytes(in_path, src_bytes)) {
+        std::cerr << "error: cannot read source file: " << in_path << "\n";
+        return 1;
+    }
+    std::string src(reinterpret_cast<const char *>(src_bytes.data()), src_bytes.size());
+
+    ta_comp::compile_options opts;
+    opts.include_tests = true;
+    auto res = ta_comp::compile_source(src, opts);
+    if (!res.ok()) {
+        std::cerr << in_path << ":" << res.error << "\n";
+        return 1;
+    }
+    if (res.tests.empty()) {
+        std::cout << "0 tests found in " << in_path << "\n";
+        return 0;
+    }
+
+    fs::path tmp = fs::temp_directory_path() / ("ta_test_" + std::to_string(getpid()));
+    fs::create_directories(tmp);
+    std::string obj_path = (tmp / "tests.taobj").string();
+    std::string dyn_path = (tmp / "tests.tadyn").string();
+    if (!write_file_bytes(obj_path, res.taobj_bytes.data(), res.taobj_bytes.size())) {
+        fs::remove_all(tmp);
+        std::cerr << "error: failed to write temp .taobj\n";
+        return 1;
+    }
+
+    // Link tests.taobj -> tests.tadyn using our own ta link!
+    std::vector<std::string> largs = {
+        "ta", "link", "--in", obj_path, "--out", dyn_path,
+        "--id", "ta.test." + res.module_name, "--export-name", "ta_test"
+    };
+    std::vector<char *> largv;
+    for (auto &a : largs) largv.push_back(a.data());
+    if (ta_tools::cmd_link(static_cast<int>(largv.size()), largv.data()) != 0) {
+        fs::remove_all(tmp);
+        return 1;
+    }
+
+    // Load tests.tadyn via trusted loader ta_lib_open (NO dlopen!)
+    ta_lib_handle_t *h = nullptr;
+    uint32_t init_err = 0;
+    ta_status_t st = ta_lib_open(dyn_path.c_str(), nullptr, &h, &init_err);
+    if (st != TA_OK) {
+        fs::remove_all(tmp);
+        std::cerr << "error: failed to load test .tadyn: " << ta_status_str(st) << "\n";
+        return 1;
+    }
+
+    using test_fn_t = uint32_t (*)();
+    size_t passed = 0, failed = 0;
+    for (const auto &t : res.tests) {
+        auto fn = reinterpret_cast<test_fn_t>(ta_lib_get_fn_by_name(h, "ta_test", t.symbol_name.c_str()));
+        if (!fn) {
+            std::cerr << "[FAIL] " << t.title << " (symbol missing)\n";
+            failed++;
+            continue;
+        }
+        uint32_t rc = fn();
+        if (rc == 0) {
+            std::cout << "[PASS] " << t.title << "\n";
+            passed++;
+        } else {
+            std::cerr << "[FAIL] " << t.title << " (assertion failed, code=" << rc << ")\n";
+            failed++;
+        }
+    }
+
+    uint32_t fini_err = 0;
+    ta_lib_close(h, &fini_err);
+    fs::remove_all(tmp);
+
+    std::cout << "test result: " << passed << " passed, " << failed << " failed\n";
+    return failed == 0 ? 0 : 1;
+}
+#endif
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -1073,6 +1212,10 @@ int main(int argc, char **argv) {
     if (cmd == "obj-pack")    return ta_tools::cmd_obj_pack(argc, argv);
     if (cmd == "lib-pack")    return ta_tools::cmd_lib_pack(argc, argv);
     if (cmd == "link")        return ta_tools::cmd_link(argc, argv);
+#ifdef TA_HAS_COMPILER
+    if (cmd == "compile")     return cmd_compile(argc, argv);
+    if (cmd == "test")        return cmd_test(argc, argv);
+#endif
 
     if ((cmd == "inspect" || cmd == "verify") && argc >= 3) {
         std::string path = argv[2];
