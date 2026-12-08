@@ -8,9 +8,9 @@
 
 1. [00-artifacts-v0.md](00-artifacts-v0.md) — **Draft v0**: таксономия артефактов (`.ta`, `.tah`, `.tamod`, `.taobj`, `.taexp`, `.talib`, `.tadyn`, `taexe`, `.tapkg`, `.takey`, `.tasec`, `.tatrust`, `.tadbg`), контейнер `TAELF`, границы ответственности и структура `.tapkg` (`tar+zstd` + `TAVL`).
 2. [01-artifact-format-v0.md](01-artifact-format-v0.md) — **Draft v0**: триплет `linux-x86_64-v1`, профили `abi(...)`, канонический формат экспорт-блока `"TAEX"` (`.taexp` / `.ta.export.<name>`), карта секций `TAELF` динамической библиотеки `.tadyn`, форматы `.ta.manifest` / `.ta.bindings` / `.ta.imports` / `.ta.errors` / `.ta.meta` / `.ta.sig`, расчёт `payload_hash` и алгоритм допуска `std::lib::read`.
+3. [03-trust-and-package-v0.md](03-trust-and-package-v0.md) — **Draft v0**: формат подписанных документов доверия `.tatrust` (`"TATR"`), офлайн-хранилище доверия (делегирование и отзывы) и формат пакета разработки `.tapkg` (`tar+zstd`, `"TAPM"`, `cfg/` на базе `TAVL`).
 
 ## Планируемые документы
 
 - `02-loader-and-runtime-v0.md` — контракт `std::lib::read`/`open`, `runtime_context`, диспетчер ошибок и привязка сервисов.
-- `03-trust-and-package-v0.md` — формат `.takey`/`.tatrust` (TUF-модель), локальное хранилище доверия и спецификация `.tapkg` (`tar+zstd` + `TAVL`).
 - `04-object-and-linking-v0.md` — форматы `.taobj` и «умной» статической библиотеки `.talib` (стык `Компилятор → Линковщик`, привязанные импорты, LTO и домены link-time ID).

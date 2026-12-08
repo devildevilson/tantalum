@@ -8,11 +8,14 @@
 #include "ta_runtime/crypto.h"
 #include "ta_runtime/elf_verify.h"
 #include "ta_runtime/format.h"
+#include "ta_runtime/pkg.h"
+#include "ta_runtime/trust.h"
 
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <map>
@@ -28,15 +31,6 @@ std::string hex_str(const uint8_t *data, size_t len) {
     std::vector<char> tmp(len * 2 + 1, '\0');
     ta_hex_encode(data, len, tmp.data());
     return std::string(tmp.data(), len * 2);
-}
-
-const char *abi_profile_name(uint8_t prof) {
-    switch (prof) {
-        case TA_ABI_NATIVE: return "native";
-        case TA_ABI_STD:    return "std";
-        case TA_ABI_C:      return "C";
-        default:            return "unknown";
-    }
 }
 
 const char *sig_role_name(uint8_t role) {
@@ -84,6 +78,29 @@ bool is_taex_magic(const std::vector<uint8_t> &bytes) {
     return bytes.size() >= 4 && std::memcmp(bytes.data(), TA_MAGIC_EXPORT, 4) == 0;
 }
 
+bool is_trust_magic(const std::vector<uint8_t> &bytes) {
+    return bytes.size() >= 4 && std::memcmp(bytes.data(), TA_MAGIC_TRUST, 4) == 0;
+}
+
+bool is_zstd_magic(const std::vector<uint8_t> &bytes) {
+    return bytes.size() >= 4 &&
+           bytes[0] == 0x28u && bytes[1] == 0xB5u && bytes[2] == 0x2Fu && bytes[3] == 0xFDu;
+}
+
+const char *pkg_role_name(uint8_t r) {
+    switch (r) {
+        case TA_PKG_ROLE_CFG: return "cfg";
+        case TA_PKG_ROLE_SRC: return "src";
+        case TA_PKG_ROLE_EXP: return "exp";
+        case TA_PKG_ROLE_DOC: return "doc";
+        case TA_PKG_ROLE_LIB: return "lib";
+        case TA_PKG_ROLE_BIN: return "bin";
+        case TA_PKG_ROLE_DBG: return "dbg";
+        case TA_PKG_ROLE_KEY: return "key";
+        default:              return "unknown";
+    }
+}
+
 std::vector<std::string> split_char(const std::string &s, char delim) {
     std::vector<std::string> parts;
     std::stringstream ss(s);
@@ -100,16 +117,26 @@ void print_usage() {
         << "Usage:\n"
         << "  ta keygen  --pub <out.takey> --sec <out.tasec>\n"
         << "  ta pack    --in <in.so> --out <out.tadyn> --id <library_id> [options]\n"
-        << "             [--version <tag>] [--export-name <v1>] [--abi std|C]\n"
+        << "             [--version <tag>] [--target <triplet>] [--export-name <v1>]\n"
+        << "             [--abi <profile>] [--cc <conv>] [--cpu-features <csv>]\n"
         << "             [--embed-export] [--external-export <out.taexp>]\n"
         << "             [--fn <sym>]... [--pub-error <path>]...\n"
         << "             [--init <sym>] [--fini <sym>]\n"
         << "             [--import <alias>:<block>:<api_hash_hex>:<fn_idx>:<fn_name>:<slot_idx>]...\n"
         << "             [--error-slot <own|imp|int>:<owner_idx>:<path>:<slot_idx>]...\n"
         << "             [--sec <key.tasec>] [--role publisher|builder]\n"
-        << "  ta sign    --in <in.tadyn> --out <out.tadyn> --sec <key.tasec> [--role publisher|builder]\n"
-        << "  ta inspect <file.taexp | file.tadyn>\n"
-        << "  ta verify  <file.taexp | file.tadyn> [--key <pub.takey> | --pubkey <64-hex>] [--role publisher|builder]\n"
+        << "  ta sign        --in <in.tadyn> --out <out.tadyn> --sec <key.tasec> [--role publisher|builder]\n"
+        << "  ta trust-grant --issuer-sec <issuer.tasec> --out <out.tatrust> [options]\n"
+        << "                 [--grant <pub.takey>:<exact|prefix>:<scope>:<roles_csv>]...\n"
+        << "                 [--revoke-key <64-hex>]... [--revoke-payload <64-hex>]...\n"
+        << "                 [--seq <n>] [--expires <unix>]\n"
+        << "  ta pkg-pack    --family <fam> --name <name> --version <tag> --dir <staging> --out <out.tapkg>\n"
+        << "                 [--sec <key.tasec>] [--role publisher|builder]\n"
+        << "  ta inspect     <file.taexp | file.tadyn | file.tatrust | file.tapkg>\n"
+        << "  ta verify      <file.taexp | file.tadyn | file.tatrust | file.tapkg>\n"
+        << "                 [--key <pub.takey> | --pubkey <64-hex>]\n"
+        << "                 [--root <root.takey>]... [--trust <doc.tatrust>]... [--now <unix>]\n"
+        << "                 [--role publisher|builder]\n"
         << "  ta --version | --help\n";
 }
 
@@ -279,9 +306,12 @@ struct ParsedErrorSlotArg {
 int cmd_pack(int argc, char **argv) {
     std::string in_path, out_path, lib_id, ext_exp_path, sec_path;
     std::string version_tag = "0.1.0";
+    std::string target_triplet = TA_TRIPLET_LINUX_X86_64_V1;
     std::string export_name = "v1";
+    std::string abi_profile = TA_ABI_PROFILE_STD;
+    std::string target_cc = TA_CC_SYSV_AMD64;
+    std::string cpu_features;
     std::string init_sym, fini_sym;
-    uint8_t abi_profile = TA_ABI_STD;
     uint8_t role = TA_SIG_ROLE_PUBLISHER;
     bool embed_export = false;
     std::vector<std::string> fn_names;
@@ -295,13 +325,11 @@ int cmd_pack(int argc, char **argv) {
         else if (arg == "--out" && i + 1 < argc) out_path = argv[++i];
         else if (arg == "--id" && i + 1 < argc) lib_id = argv[++i];
         else if (arg == "--version" && i + 1 < argc) version_tag = argv[++i];
+        else if (arg == "--target" && i + 1 < argc) target_triplet = argv[++i];
         else if (arg == "--export-name" && i + 1 < argc) export_name = argv[++i];
-        else if (arg == "--abi" && i + 1 < argc) {
-            std::string_view a = argv[++i];
-            if (a == "std") abi_profile = TA_ABI_STD;
-            else if (a == "C") abi_profile = TA_ABI_C;
-            else { std::cerr << "error: --abi must be std or C\n"; return 1; }
-        }
+        else if (arg == "--abi" && i + 1 < argc) abi_profile = argv[++i];
+        else if (arg == "--cc" && i + 1 < argc) target_cc = argv[++i];
+        else if (arg == "--cpu-features" && i + 1 < argc) cpu_features = argv[++i];
         else if (arg == "--embed-export") embed_export = true;
         else if (arg == "--external-export" && i + 1 < argc) ext_exp_path = argv[++i];
         else if (arg == "--fn" && i + 1 < argc) fn_names.emplace_back(argv[++i]);
@@ -384,7 +412,7 @@ int cmd_pack(int argc, char **argv) {
         }
         ta_fn_spec_t fs{};
         fs.name = fn_names[i].c_str();
-        fs.calling_conv = TA_CC_SYSV_AMD64;
+        fs.calling_conv = nullptr; /* inherit ExportHeader.target_cc */
         fs.flags = 0;
         fs.ret_type_id = TA_TYPE_UNIT;
         fn_specs.push_back(fs);
@@ -401,11 +429,9 @@ int cmd_pack(int argc, char **argv) {
     for (const auto &pe : pub_errors) err_ptrs.push_back(pe.c_str());
 
     ta_export_build_input_t ein{};
-    ein.abi_profile = abi_profile;
-    ein.target_platform = TA_PLATFORM_LINUX;
-    ein.target_arch = TA_ARCH_X86_64;
-    ein.target_abi_ver = TA_ABI_VER_V1;
-    ein.target_cc = TA_CC_SYSV_AMD64;
+    ein.target_triplet = target_triplet.c_str();
+    ein.abi_profile = abi_profile.c_str();
+    ein.target_cc = target_cc.c_str();
     ein.fns = fn_specs.empty() ? nullptr : fn_specs.data();
     ein.fn_count = static_cast<uint32_t>(fn_specs.size());
     ein.pub_errors = err_ptrs.empty() ? nullptr : err_ptrs.data();
@@ -498,16 +524,15 @@ int cmd_pack(int argc, char **argv) {
     ta_manifest_export_spec_t mexp{};
     mexp.name = export_name.c_str();
     mexp.section_name = embed_export ? exp_sec_name.c_str() : nullptr;
-    mexp.abi_profile = abi_profile;
+    mexp.abi_profile = abi_profile.c_str();
     mexp.is_embedded = embed_export ? 1 : 0;
     mexp.has_compile_layer = 0;
     std::memcpy(mexp.exec_api_hash, api_hash, TA_HASH_SIZE);
 
     ta_manifest_build_input_t min{};
     min.flags = man_flags;
-    min.target_platform = TA_PLATFORM_LINUX;
-    min.target_arch = TA_ARCH_X86_64;
-    min.target_abi_ver = TA_ABI_VER_V1;
+    min.target_triplet = target_triplet.c_str();
+    min.cpu_features = cpu_features.empty() ? nullptr : cpu_features.c_str();
     min.library_id = lib_id.c_str();
     min.version_tag = version_tag.c_str();
     min.init_rva = init_rva;
@@ -618,8 +643,8 @@ int cmd_inspect_taexp(const std::vector<uint8_t> &bytes) {
     }
 
     std::cout << "Artifact:     TAEX export block (v" << view.header.format_version << ")\n";
-    std::cout << "Target:       linux-x86_64-v1 (sysv_amd64)\n";
-    std::cout << "ABI profile:  abi(" << abi_profile_name(view.header.abi_profile) << ")\n";
+    std::cout << "Target:       " << view.header.target_triplet << " (" << view.header.target_cc << ")\n";
+    std::cout << "ABI profile:  abi(" << view.header.abi_profile << ")\n";
     std::cout << "API SHA-256:  " << hex_str(view.exec_api_hash, TA_HASH_SIZE) << "\n";
     std::cout << "Counts:       deps=" << view.header.dep_api_count
               << " types=" << view.header.type_count
@@ -657,7 +682,10 @@ int cmd_inspect_tadyn(const std::vector<uint8_t> &bytes) {
     std::cout << "Artifact:     TAELF .tadyn (manifest v" << res.manifest.header.format_version << ")\n";
     std::cout << "Library ID:   " << pool_sv(res.manifest.strings, res.manifest.header.library_id_str) << "\n";
     std::cout << "Version tag:  " << pool_sv(res.manifest.strings, res.manifest.header.version_tag_str) << "\n";
-    std::cout << "Target:       linux-x86_64-v1\n";
+    std::cout << "Target:       " << res.manifest.header.target_triplet << "\n";
+    if (res.manifest.header.cpu_features_str != 0) {
+        std::cout << "CPU features: " << pool_sv(res.manifest.strings, res.manifest.header.cpu_features_str) << "\n";
+    }
     std::cout << "Payload hash: " << hex_str(res.payload_hash, TA_HASH_SIZE) << "\n";
     std::cout << "ELF layout:   PT_LOAD=" << res.pt_load_count
               << " .ta.* sections=" << res.ta_section_count
@@ -668,7 +696,7 @@ int cmd_inspect_tadyn(const std::vector<uint8_t> &bytes) {
     for (uint32_t i = 0; i < res.manifest.header.export_count; ++i) {
         const auto &e = res.manifest.exports[i];
         std::cout << "  - " << pool_sv(res.manifest.strings, e.name_str)
-                  << " abi(" << abi_profile_name(e.abi_profile) << ")"
+                  << " abi(" << e.abi_profile << ")"
                   << (e.is_embedded ? " [embedded]" : " [external]")
                   << " api=" << hex_str(e.exec_api_hash, TA_HASH_SIZE) << "\n";
     }
@@ -686,6 +714,297 @@ int cmd_inspect_tadyn(const std::vector<uint8_t> &bytes) {
     }
 
     ta_elf_verify_result_free(&res);
+    return 0;
+}
+
+int cmd_inspect_trust(const std::vector<uint8_t> &bytes) {
+    ta_trust_doc_view_t doc{};
+    ta_status_t st = ta_parse_trust_doc(bytes.data(), bytes.size(), &doc);
+    if (st != TA_OK) {
+        std::cerr << "error: invalid .tatrust document: " << ta_status_str(st) << "\n";
+        return 1;
+    }
+    std::cout << "Artifact:     .tatrust document (v" << doc.header.format_version << ")\n";
+    std::cout << "Issuer key:   " << hex_str(doc.header.issuer_key_id, TA_HASH_SIZE) << "\n";
+    std::cout << "Seq / Dates:  seq=" << doc.header.seq_no
+              << " issued=" << doc.header.issued_unix
+              << " expires=" << doc.header.expires_unix << "\n";
+    std::cout << "Grants (" << doc.header.grant_count << "):\n";
+    for (uint32_t i = 0; i < doc.header.grant_count; ++i) {
+        const auto &g = doc.grants[i];
+        uint8_t kid[TA_HASH_SIZE]{};
+        ta_ed25519_key_id(g.subject_pubkey, kid);
+        std::cout << "  - key_id=" << hex_str(kid, TA_HASH_SIZE)
+                  << " scope=" << (g.scope_kind == TA_TRUST_SCOPE_EXACT ? "exact:" : "prefix:")
+                  << pool_sv(doc.strings, g.scope_str)
+                  << " roles=0x" << std::hex << static_cast<unsigned>(g.allowed_roles) << std::dec << "\n";
+    }
+    std::cout << "Revocations (" << doc.header.revoke_count << "):\n";
+    for (uint32_t i = 0; i < doc.header.revoke_count; ++i) {
+        const auto &r = doc.revokes[i];
+        std::cout << "  - " << (r.target_kind == TA_TRUST_REVOKE_KEY_ID ? "key_id=" : "payload=")
+                  << hex_str(r.target_hash, TA_HASH_SIZE) << "\n";
+    }
+    ta_trust_doc_view_free(&doc);
+    return 0;
+}
+
+int cmd_inspect_pkg(const std::vector<uint8_t> &bytes) {
+    ta_pkg_verify_result_t res{};
+    ta_status_t st = ta_pkg_verify_bytes(bytes.data(), bytes.size(), nullptr, &res);
+    if (st != TA_OK) {
+        std::cerr << "error: invalid .tapkg package: " << ta_status_str(st) << "\n";
+        return 1;
+    }
+    std::cout << "Artifact:     .tapkg development package (v" << res.manifest.header.format_version << ")\n";
+    std::cout << "Package ref:  " << pool_sv(res.manifest.strings, res.manifest.header.family_str)
+              << "/" << pool_sv(res.manifest.strings, res.manifest.header.name_str)
+              << ":" << pool_sv(res.manifest.strings, res.manifest.header.version_tag_str) << "\n";
+    std::cout << "Revision:     " << hex_str(res.revision_hash, TA_HASH_SIZE) << "\n";
+    std::cout << "Files (" << res.manifest.header.file_count << "):\n";
+    for (uint32_t i = 0; i < res.manifest.header.file_count; ++i) {
+        const auto &fe = res.manifest.files[i];
+        std::cout << "  - [" << pkg_role_name(fe.role) << "] "
+                  << pool_sv(res.manifest.strings, fe.path_str)
+                  << " (" << fe.size << " bytes)\n";
+    }
+    if (res.has_sig) {
+        std::cout << "Signatures (" << res.sig.header.sig_count << "):\n";
+        for (uint16_t i = 0; i < res.sig.header.sig_count; ++i) {
+            std::cout << "  - role=" << sig_role_name(res.sig.entries[i].role)
+                      << " key_id=" << hex_str(res.sig.entries[i].key_id, TA_HASH_SIZE) << "\n";
+        }
+    } else {
+        std::cout << "Signatures:   none (unsigned)\n";
+    }
+    ta_pkg_verify_result_free(&res);
+    return 0;
+}
+
+int cmd_trust_grant(int argc, char **argv) {
+    std::string issuer_sec_path, out_path;
+    uint64_t seq_no = 1;
+    uint64_t expires_unix = 0;
+    struct GrantArg {
+        uint8_t pk[TA_PUBKEY_SIZE]{};
+        uint8_t roles = 0;
+        uint8_t scope_kind = TA_TRUST_SCOPE_PREFIX;
+        std::string scope;
+    };
+    struct RevokeArg {
+        uint8_t kind = 0;
+        uint8_t hash[TA_HASH_SIZE]{};
+    };
+    std::vector<GrantArg> grants;
+    std::vector<RevokeArg> revokes;
+
+    for (int i = 2; i < argc; ++i) {
+        std::string_view arg = argv[i];
+        if (arg == "--issuer-sec" && i + 1 < argc) issuer_sec_path = argv[++i];
+        else if (arg == "--out" && i + 1 < argc) out_path = argv[++i];
+        else if (arg == "--seq" && i + 1 < argc) seq_no = std::stoull(argv[++i]);
+        else if (arg == "--expires" && i + 1 < argc) expires_unix = std::stoull(argv[++i]);
+        else if (arg == "--grant" && i + 1 < argc) {
+            /* Format: pub.takey:exact|prefix:scope:roles_csv */
+            std::string spec = argv[++i];
+            auto p1 = spec.find(':');
+            auto p2 = (p1 != std::string::npos) ? spec.find(':', p1 + 1) : std::string::npos;
+            auto p3 = spec.rfind(':');
+            if (p1 == std::string::npos || p2 == std::string::npos || p3 <= p2) {
+                std::cerr << "error: --grant format is <pub.takey>:<exact|prefix>:<scope>:<roles_csv>\n";
+                return 1;
+            }
+            std::string pub_path = spec.substr(0, p1);
+            std::string kind_s = spec.substr(p1 + 1, p2 - p1 - 1);
+            std::string scope_s = spec.substr(p2 + 1, p3 - p2 - 1);
+            std::string roles_s = spec.substr(p3 + 1);
+
+            std::vector<uint8_t> kbytes;
+            if (!read_file_bytes(pub_path, kbytes)) {
+                std::cerr << "error: cannot read subject .takey: " << pub_path << "\n";
+                return 1;
+            }
+            GrantArg ga;
+            if (ta_decode_pubkey_file(kbytes.data(), kbytes.size(), ga.pk) != TA_OK) {
+                std::cerr << "error: invalid subject .takey: " << pub_path << "\n";
+                return 1;
+            }
+            if (kind_s == "exact") ga.scope_kind = TA_TRUST_SCOPE_EXACT;
+            else if (kind_s == "prefix") ga.scope_kind = TA_TRUST_SCOPE_PREFIX;
+            else { std::cerr << "error: grant scope kind must be exact or prefix\n"; return 1; }
+            ga.scope = scope_s;
+            for (const auto &r : split_char(roles_s, ',')) {
+                if (r == "publisher") ga.roles |= TA_TRUST_ROLE_PUBLISHER;
+                else if (r == "builder") ga.roles |= TA_TRUST_ROLE_BUILDER_ATTESTATION;
+                else if (r == "delegator") ga.roles |= TA_TRUST_ROLE_DELEGATOR;
+                else { std::cerr << "error: unknown role in --grant: " << r << "\n"; return 1; }
+            }
+            grants.push_back(ga);
+        }
+        else if ((arg == "--revoke-key" || arg == "--revoke-payload") && i + 1 < argc) {
+            RevokeArg ra;
+            ra.kind = (arg == "--revoke-key") ? TA_TRUST_REVOKE_KEY_ID : TA_TRUST_REVOKE_PAYLOAD_HASH;
+            if (!ta_hex_decode(argv[++i], ra.hash, TA_HASH_SIZE)) {
+                std::cerr << "error: revocation hash must be 64 hex chars\n";
+                return 1;
+            }
+            revokes.push_back(ra);
+        }
+        else {
+            std::cerr << "error: unexpected argument: " << arg << "\n";
+            return 1;
+        }
+    }
+
+    if (issuer_sec_path.empty() || out_path.empty()) {
+        std::cerr << "error: trust-grant requires --issuer-sec and --out\n";
+        return 1;
+    }
+
+    std::vector<uint8_t> sec_bytes;
+    if (!read_file_bytes(issuer_sec_path, sec_bytes)) {
+        std::cerr << "error: cannot read issuer .tasec\n";
+        return 1;
+    }
+    ta_trust_build_input_t in{};
+    if (ta_decode_seckey_file(sec_bytes.data(), sec_bytes.size(), in.issuer_pk, in.issuer_sk) != TA_OK) {
+        std::cerr << "error: invalid issuer .tasec\n";
+        return 1;
+    }
+    in.seq_no = seq_no;
+    in.issued_unix = static_cast<uint64_t>(std::time(nullptr));
+    in.expires_unix = expires_unix;
+
+    std::vector<ta_trust_grant_spec_t> gspecs;
+    for (const auto &g : grants) {
+        ta_trust_grant_spec_t s{};
+        std::memcpy(s.subject_pubkey, g.pk, TA_PUBKEY_SIZE);
+        s.allowed_roles = g.roles;
+        s.scope_kind = g.scope_kind;
+        s.scope = g.scope.c_str();
+        gspecs.push_back(s);
+    }
+    std::vector<ta_trust_revoke_spec_t> rspecs;
+    for (const auto &r : revokes) {
+        ta_trust_revoke_spec_t s{};
+        s.target_kind = r.kind;
+        std::memcpy(s.target_hash, r.hash, TA_HASH_SIZE);
+        rspecs.push_back(s);
+    }
+    in.grants = gspecs.empty() ? nullptr : gspecs.data();
+    in.grant_count = static_cast<uint32_t>(gspecs.size());
+    in.revokes = rspecs.empty() ? nullptr : rspecs.data();
+    in.revoke_count = static_cast<uint32_t>(rspecs.size());
+
+    ta_buf_t doc_buf{};
+    ta_status_t st = ta_build_trust_doc(&in, &doc_buf);
+    if (st != TA_OK) {
+        std::cerr << "error: failed to build .tatrust: " << ta_status_str(st) << "\n";
+        return 1;
+    }
+    bool ok = write_file_bytes(out_path, doc_buf.data, doc_buf.len);
+    ta_buf_free(&doc_buf);
+    if (!ok) {
+        std::cerr << "error: failed to write .tatrust\n";
+        return 1;
+    }
+    std::cout << "OK trust-grant grants=" << gspecs.size() << " revokes=" << rspecs.size() << "\n";
+    return 0;
+}
+
+int cmd_pkg_pack(int argc, char **argv) {
+    namespace fs = std::filesystem;
+    std::string family, name, version_tag, dir_path, out_path, sec_path;
+    uint8_t role = TA_SIG_ROLE_PUBLISHER;
+
+    for (int i = 2; i < argc; ++i) {
+        std::string_view arg = argv[i];
+        if (arg == "--family" && i + 1 < argc) family = argv[++i];
+        else if (arg == "--name" && i + 1 < argc) name = argv[++i];
+        else if (arg == "--version" && i + 1 < argc) version_tag = argv[++i];
+        else if (arg == "--dir" && i + 1 < argc) dir_path = argv[++i];
+        else if (arg == "--out" && i + 1 < argc) out_path = argv[++i];
+        else if (arg == "--sec" && i + 1 < argc) sec_path = argv[++i];
+        else if (arg == "--role" && i + 1 < argc) {
+            std::string_view r = argv[++i];
+            if (r == "publisher") role = TA_SIG_ROLE_PUBLISHER;
+            else if (r == "builder") role = TA_SIG_ROLE_BUILDER_ATTESTATION;
+            else { std::cerr << "error: invalid --role\n"; return 1; }
+        } else {
+            std::cerr << "error: unexpected argument: " << arg << "\n";
+            return 1;
+        }
+    }
+    if (family.empty() || name.empty() || version_tag.empty() || dir_path.empty() || out_path.empty()) {
+        std::cerr << "error: pkg-pack requires --family, --name, --version, --dir, --out\n";
+        return 1;
+    }
+
+    struct LoadedFile {
+        std::string rel_path;
+        std::vector<uint8_t> data;
+    };
+    std::vector<LoadedFile> loaded;
+    fs::path root(dir_path);
+    if (!fs::exists(root) || !fs::is_directory(root)) {
+        std::cerr << "error: staging directory does not exist: " << dir_path << "\n";
+        return 1;
+    }
+    for (const auto &ent : fs::recursive_directory_iterator(root)) {
+        if (ent.is_directory()) continue;
+        if (!ent.is_regular_file()) {
+            std::cerr << "error: non-regular file forbidden in .tapkg: " << ent.path() << "\n";
+            return 1;
+        }
+        std::string rel = fs::relative(ent.path(), root).generic_string();
+        std::vector<uint8_t> data;
+        if (!read_file_bytes(ent.path().string(), data)) {
+            std::cerr << "error: failed to read file: " << ent.path() << "\n";
+            return 1;
+        }
+        loaded.push_back({std::move(rel), std::move(data)});
+    }
+
+    std::vector<ta_pkg_input_file_t> fspecs;
+    for (const auto &lf : loaded) {
+        fspecs.push_back({lf.rel_path.c_str(), lf.data.empty() ? nullptr : lf.data.data(), lf.data.size()});
+    }
+
+    ta_pkg_build_input_t in{};
+    in.family = family.c_str();
+    in.name = name.c_str();
+    in.version_tag = version_tag.c_str();
+    in.files = fspecs.empty() ? nullptr : fspecs.data();
+    in.file_count = static_cast<uint32_t>(fspecs.size());
+
+    if (!sec_path.empty()) {
+        std::vector<uint8_t> sec_bytes;
+        if (!read_file_bytes(sec_path, sec_bytes) ||
+            ta_decode_seckey_file(sec_bytes.data(), sec_bytes.size(), in.signer_pk, in.signer_sk) != TA_OK) {
+            std::cerr << "error: invalid .tasec file\n";
+            return 1;
+        }
+        in.sign = true;
+        in.signer_role = role;
+        in.timestamp_unix = static_cast<uint64_t>(std::time(nullptr));
+    }
+
+    ta_buf_t pkg_buf{};
+    uint8_t rev_hash[TA_HASH_SIZE]{};
+    ta_status_t st = ta_pkg_build(&in, &pkg_buf, rev_hash);
+    if (st != TA_OK) {
+        std::cerr << "error: pkg-pack failed: " << ta_status_str(st) << "\n";
+        return 1;
+    }
+    bool ok = write_file_bytes(out_path, pkg_buf.data, pkg_buf.len);
+    ta_buf_free(&pkg_buf);
+    if (!ok) {
+        std::cerr << "error: failed to write .tapkg\n";
+        return 1;
+    }
+    std::cout << "OK pkg-pack ref=" << family << "/" << name << ":" << version_tag
+              << " revision=" << hex_str(rev_hash, TA_HASH_SIZE)
+              << (in.sign ? " signed\n" : " unsigned\n");
     return 0;
 }
 
@@ -711,9 +1030,11 @@ int main(int argc, char **argv) {
         std::cout << "ta 0.0.1-dev (linux-x86_64-v1)\n";
         return 0;
     }
-    if (cmd == "keygen") return cmd_keygen(argc, argv);
-    if (cmd == "pack")   return cmd_pack(argc, argv);
-    if (cmd == "sign")   return cmd_sign(argc, argv);
+    if (cmd == "keygen")      return cmd_keygen(argc, argv);
+    if (cmd == "pack")        return cmd_pack(argc, argv);
+    if (cmd == "sign")        return cmd_sign(argc, argv);
+    if (cmd == "trust-grant") return cmd_trust_grant(argc, argv);
+    if (cmd == "pkg-pack")    return cmd_pkg_pack(argc, argv);
 
     if ((cmd == "inspect" || cmd == "verify") && argc >= 3) {
         std::string path = argv[2];
@@ -724,15 +1045,20 @@ int main(int argc, char **argv) {
         }
 
         if (cmd == "inspect") {
-            if (is_taex_magic(bytes)) return cmd_inspect_taexp(bytes);
-            if (is_elf_magic(bytes))  return cmd_inspect_tadyn(bytes);
-            std::cerr << "error: unrecognized file format (expected TAEX or TAELF .tadyn)\n";
+            if (is_taex_magic(bytes))  return cmd_inspect_taexp(bytes);
+            if (is_elf_magic(bytes))   return cmd_inspect_tadyn(bytes);
+            if (is_trust_magic(bytes)) return cmd_inspect_trust(bytes);
+            if (is_zstd_magic(bytes))  return cmd_inspect_pkg(bytes);
+            std::cerr << "error: unrecognized file format (expected .taexp, .tadyn, .tatrust or .tapkg)\n";
             return 1;
         }
 
         uint8_t pubkey[TA_PUBKEY_SIZE]{};
         bool has_pubkey = false;
         uint8_t req_role = 0;
+        uint64_t now_unix = 0;
+        std::vector<std::string> root_paths;
+        std::vector<std::string> trust_paths;
 
         for (int i = 3; i < argc; ++i) {
             std::string_view arg = argv[i];
@@ -754,6 +1080,12 @@ int main(int argc, char **argv) {
                     return 1;
                 }
                 has_pubkey = true;
+            } else if (arg == "--root" && i + 1 < argc) {
+                root_paths.emplace_back(argv[++i]);
+            } else if (arg == "--trust" && i + 1 < argc) {
+                trust_paths.emplace_back(argv[++i]);
+            } else if (arg == "--now" && i + 1 < argc) {
+                now_unix = std::stoull(argv[++i]);
             } else if (arg == "--role" && i + 1 < argc) {
                 std::string_view r = argv[++i];
                 if (r == "publisher") req_role = TA_SIG_ROLE_PUBLISHER;
@@ -768,9 +1100,39 @@ int main(int argc, char **argv) {
             }
         }
 
+        ta_trust_store_t *store = nullptr;
+        if (!root_paths.empty()) {
+            store = ta_trust_store_create();
+            for (const auto &rp : root_paths) {
+                std::vector<uint8_t> kb;
+                uint8_t rpk[TA_PUBKEY_SIZE]{};
+                if (!read_file_bytes(rp, kb) || ta_decode_pubkey_file(kb.data(), kb.size(), rpk) != TA_OK) {
+                    std::cerr << "FAIL: invalid --root .takey: " << rp << "\n";
+                    ta_trust_store_destroy(store);
+                    return 1;
+                }
+                ta_trust_store_add_root(store, rpk);
+            }
+            for (const auto &tp : trust_paths) {
+                std::vector<uint8_t> tb;
+                if (!read_file_bytes(tp, tb)) {
+                    std::cerr << "FAIL: cannot read --trust file: " << tp << "\n";
+                    ta_trust_store_destroy(store);
+                    return 1;
+                }
+                ta_status_t tst = ta_trust_store_add_doc(store, tb.data(), tb.size(), now_unix);
+                if (tst != TA_OK) {
+                    std::cerr << "FAIL: --trust rejected (" << tp << "): " << ta_status_str(tst) << "\n";
+                    ta_trust_store_destroy(store);
+                    return 1;
+                }
+            }
+        }
+
         if (is_taex_magic(bytes)) {
+            ta_trust_store_destroy(store);
             if (has_pubkey) {
-                std::cerr << "error: --key/--pubkey applies to .tadyn (TAELF) artifacts, not raw .taexp blocks\n";
+                std::cerr << "error: --key/--pubkey applies to .tadyn/.tapkg, not raw .taexp blocks\n";
                 return 1;
             }
             ta_export_view_t view{};
@@ -784,13 +1146,38 @@ int main(int argc, char **argv) {
             return 0;
         }
 
+        if (is_trust_magic(bytes)) {
+            if (!store) {
+                ta_trust_doc_view_t doc{};
+                ta_status_t st = ta_parse_trust_doc(bytes.data(), bytes.size(), &doc);
+                if (st != TA_OK) {
+                    std::cerr << "FAIL: " << ta_status_str(st) << "\n";
+                    return 1;
+                }
+                std::cout << "OK tatrust (syntax-only) seq=" << doc.header.seq_no << "\n";
+                ta_trust_doc_view_free(&doc);
+                return 0;
+            }
+            ta_status_t st = ta_trust_store_add_doc(store, bytes.data(), bytes.size(), now_unix);
+            ta_trust_store_destroy(store);
+            if (st != TA_OK) {
+                std::cerr << "FAIL: " << ta_status_str(st) << "\n";
+                return 1;
+            }
+            std::cout << "OK tatrust verified\n";
+            return 0;
+        }
+
         if (is_elf_magic(bytes)) {
             ta_elf_verify_opts_t opts{};
             opts.required_pubkey = has_pubkey ? pubkey : nullptr;
             opts.required_role = req_role;
+            opts.trust_store = store;
+            opts.now_unix = now_unix;
 
             ta_elf_verify_result_t res{};
             ta_status_t st = ta_verify_tadyn_bytes(bytes.data(), bytes.size(), &opts, &res);
+            ta_trust_store_destroy(store);
             if (st != TA_OK) {
                 std::cerr << "FAIL: " << ta_status_str(st) << "\n";
                 return 1;
@@ -802,6 +1189,28 @@ int main(int argc, char **argv) {
             return 0;
         }
 
+        if (is_zstd_magic(bytes)) {
+            ta_pkg_verify_opts_t opts{};
+            opts.required_pubkey = has_pubkey ? pubkey : nullptr;
+            opts.required_role = req_role;
+            opts.trust_store = store;
+            opts.now_unix = now_unix;
+
+            ta_pkg_verify_result_t res{};
+            ta_status_t st = ta_pkg_verify_bytes(bytes.data(), bytes.size(), &opts, &res);
+            ta_trust_store_destroy(store);
+            if (st != TA_OK) {
+                std::cerr << "FAIL: " << ta_status_str(st) << "\n";
+                return 1;
+            }
+            std::cout << "OK tapkg revision=" << hex_str(res.revision_hash, TA_HASH_SIZE)
+                      << " sig=" << (res.sig_verified ? "verified" : (res.has_sig ? "present-unchecked" : "unsigned"))
+                      << "\n";
+            ta_pkg_verify_result_free(&res);
+            return 0;
+        }
+
+        ta_trust_store_destroy(store);
         std::cerr << "FAIL: unrecognized file format\n";
         return 1;
     }

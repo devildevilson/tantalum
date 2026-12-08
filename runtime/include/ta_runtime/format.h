@@ -41,7 +41,7 @@ bool ta_strpool_get(const ta_strpool_view_t *pool, uint32_t idx,
 /* Decoded summary of a validated TAEX export block */
 typedef struct ta_export_fn_info_s {
     uint32_t name_str;
-    uint16_t calling_conv;
+    uint32_t calling_conv_str; /* 0 = inherit ExportHeader.target_cc */
     uint16_t flags;
     uint32_t ret_type_id;
     uint32_t param_count;
@@ -154,7 +154,7 @@ typedef struct ta_fn_param_spec_s {
 
 typedef struct ta_fn_spec_s {
     const char               *name;
-    uint16_t                  calling_conv;
+    const char               *calling_conv; /* NULL = inherit ExportHeader.target_cc */
     uint16_t                  flags;
     uint32_t                  ret_type_id;
     const ta_fn_param_spec_t *params;
@@ -162,11 +162,9 @@ typedef struct ta_fn_spec_s {
 } ta_fn_spec_t;
 
 typedef struct ta_export_build_input_s {
-    uint8_t             abi_profile;
-    uint16_t            target_platform;
-    uint16_t            target_arch;
-    uint16_t            target_abi_ver;
-    uint16_t            target_cc;
+    const char         *target_triplet; /* e.g. "linux-x86_64-v1" or custom ASCII */
+    const char         *abi_profile;    /* e.g. "std", "C" ("native" forbidden) */
+    const char         *target_cc;      /* e.g. "sysv_amd64" */
     const ta_fn_spec_t *fns;
     uint32_t            fn_count;
     const char *const  *pub_errors;
@@ -181,7 +179,7 @@ ta_status_t ta_build_export_block(const ta_export_build_input_t *in,
 typedef struct ta_manifest_export_spec_s {
     const char *name;
     const char *section_name; /* NULL if is_embedded == 0 */
-    uint8_t     abi_profile;
+    const char *abi_profile;  /* e.g. "std", "C" */
     uint8_t     is_embedded;
     uint8_t     has_compile_layer;
     uint8_t     exec_api_hash[TA_HASH_SIZE];
@@ -190,10 +188,8 @@ typedef struct ta_manifest_export_spec_s {
 
 typedef struct ta_manifest_build_input_s {
     uint16_t                         flags;
-    uint16_t                         target_platform;
-    uint16_t                         target_arch;
-    uint16_t                         target_abi_ver;
-    uint64_t                         cpu_features_required;
+    const char                      *target_triplet; /* e.g. "linux-x86_64-v1" */
+    const char                      *cpu_features;   /* NULL or "" = baseline */
     const char                      *library_id;
     const char                      *version_tag;
     uint64_t                         init_rva;

@@ -3,6 +3,7 @@
 
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(SODIUM REQUIRED IMPORTED_TARGET libsodium)
+pkg_check_modules(ZSTD REQUIRED IMPORTED_TARGET libzstd)
 
 add_library(ta_runtime STATIC
     src/crypto_sodium.c
@@ -10,6 +11,8 @@ add_library(ta_runtime STATIC
     src/elf_verify.c
     src/error_registry.c
     src/loader.c
+    src/trust.c
+    src/pkg.c
 )
 
 target_include_directories(ta_runtime
@@ -21,6 +24,7 @@ target_include_directories(ta_runtime
 target_link_libraries(ta_runtime
     PUBLIC
         PkgConfig::SODIUM
+        PkgConfig::ZSTD
 )
 
 target_compile_features(ta_runtime PUBLIC c_std_11)

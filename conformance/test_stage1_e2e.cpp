@@ -130,11 +130,11 @@ void run_stage1_e2e(const std::string &ta_cli, const std::string &sample_so) {
         ta_fn_param_spec_t p_alloc[1] = {{TA_TYPE_USIZE, TA_PASS_BORROW}};
         ta_fn_param_spec_t p_free[2]  = {{TA_TYPE_POINTER, TA_PASS_BORROW}, {TA_TYPE_USIZE, TA_PASS_BORROW}};
         ta_fn_spec_t afns[2] = {
-            {"alloc", TA_CC_SYSV_AMD64, 0, TA_TYPE_POINTER, p_alloc, 1},
-            {"free",  TA_CC_SYSV_AMD64, 0, TA_TYPE_ERROR,   p_free,  2},
+            {"alloc", nullptr, 0, TA_TYPE_POINTER, p_alloc, 1},
+            {"free",  nullptr, 0, TA_TYPE_ERROR,   p_free,  2},
         };
         ta_export_build_input_t aein{
-            TA_ABI_STD, TA_PLATFORM_LINUX, TA_ARCH_X86_64, TA_ABI_VER_V1, TA_CC_SYSV_AMD64,
+            TA_TRIPLET_LINUX_X86_64_V1, TA_ABI_PROFILE_STD, TA_CC_SYSV_AMD64,
             afns, 2, nullptr, 0
         };
         ta_buf_t abuf{};
@@ -197,7 +197,7 @@ void run_stage1_e2e(const std::string &ta_cli, const std::string &sample_so) {
     ta_import_provider_t prov_a{"sys_alloc", "v1", alloc_api_hash, fns_a, 2};
     ta_import_provider_t prov_b{"sys_alloc", "v1", alloc_api_hash, fns_b, 2};
 
-    ta_elf_verify_opts_t vopts_ok{pub_pk, TA_SIG_ROLE_PUBLISHER};
+    ta_elf_verify_opts_t vopts_ok{pub_pk, TA_SIG_ROLE_PUBLISHER, nullptr, 0};
     ta_lib_read_opts_t ropts_a{&vopts_ok, reg, &prov_a, 1};
     ta_lib_read_opts_t ropts_b{&vopts_ok, reg, &prov_b, 1};
 
@@ -267,7 +267,7 @@ void run_stage1_e2e(const std::string &ta_cli, const std::string &sample_so) {
 
     /* 5. Security fail-closed checks on loader (unauthorized key & tampered bytes) */
     {
-        ta_elf_verify_opts_t vopts_unauth{unauth_pk, TA_SIG_ROLE_PUBLISHER};
+        ta_elf_verify_opts_t vopts_unauth{unauth_pk, TA_SIG_ROLE_PUBLISHER, nullptr, 0};
         ta_lib_read_opts_t ropts_unauth{&vopts_unauth, reg, &prov_a, 1};
         ta_lib_handle_t *bad_h = nullptr;
         CHECK_EQ(ta_lib_open(tadyn_path.c_str(), &ropts_unauth, &bad_h, &init_err),
@@ -281,6 +281,27 @@ void run_stage1_e2e(const std::string &ta_cli, const std::string &sample_so) {
         ta_lib_read_opts_t ropts_bad_api{&vopts_ok, reg, &bad_prov, 1};
         CHECK_EQ(ta_lib_open(tadyn_path.c_str(), &ropts_bad_api, &bad_h, &init_err),
                  TA_ERR_HASH_MISMATCH);
+        CHECK_TRUE(bad_h == nullptr);
+        /* Foreign custom triplet "abracadabra777" can be packed & inspected,
+           but native linux-x86_64-v1 loader must reject it with TA_ERR_BAD_TARGET */
+        std::string foreign_tadyn = (tmp_dir / "foreign.tadyn").string();
+        std::string cmd_pack_foreign =
+            "\"" + ta_cli + "\" pack"
+            " --in \"" + sample_so + "\""
+            " --out \"" + foreign_tadyn + "\""
+            " --id org.tantalum.foreign"
+            " --target abracadabra777"
+            " --embed-export"
+            " --fn sample_inc_and_get"
+            " --sec \"" + sec_key_path + "\"";
+        CHECK_EQ(std::system(cmd_pack_foreign.c_str()), 0);
+        std::string cmd_verify_foreign =
+            "\"" + ta_cli + "\" verify \"" + foreign_tadyn + "\" --key \"" + pub_key_path + "\"";
+        CHECK_EQ(std::system(cmd_verify_foreign.c_str()), 0);
+
+        ta_lib_read_opts_t ropts_foreign{&vopts_ok, reg, nullptr, 0};
+        CHECK_EQ(ta_lib_open(foreign_tadyn.c_str(), &ropts_foreign, &bad_h, &init_err),
+                 TA_ERR_BAD_TARGET);
         CHECK_TRUE(bad_h == nullptr);
     }
 

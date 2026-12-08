@@ -152,6 +152,12 @@ ta_status_t ta_lib_read(const uint8_t *bytes, size_t len,
     st = ta_parse_manifest(h->manifest_raw, (size_t)man_shdr.sh_size, &h->manifest);
     if (st != TA_OK) goto fail;
 
+    /* Step 3 (host compatibility): native loader requires host triplet match */
+    if (strcmp(h->manifest.header.target_triplet, TA_TRIPLET_LINUX_X86_64_V1) != 0) {
+        st = TA_ERR_BAD_TARGET;
+        goto fail;
+    }
+
     /* Parse .ta.bindings */
     Elf64_Shdr bind_shdr;
     if (!find_section(bytes, &ehdr, shstrtab, TA_SEC_BINDINGS, &bind_shdr)) {

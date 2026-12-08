@@ -50,6 +50,15 @@ ta_status_t ta_ed25519_verify_artifact(const uint8_t payload_hash[TA_HASH_SIZE],
                                        uint8_t role,
                                        const uint8_t sig[TA_SIG_SIZE]);
 
+/* .tatrust document signing & verification: Ed25519("tantalum-trust-v1\0" || body_hash) */
+ta_status_t ta_ed25519_sign_trust(const uint8_t body_hash[TA_HASH_SIZE],
+                                  const uint8_t sk[TA_SECKEY_SIZE],
+                                  uint8_t out_sig[TA_SIG_SIZE]);
+
+ta_status_t ta_ed25519_verify_trust(const uint8_t body_hash[TA_HASH_SIZE],
+                                    const uint8_t pk[TA_PUBKEY_SIZE],
+                                    const uint8_t sig[TA_SIG_SIZE]);
+
 /* Hex helpers */
 void ta_hex_encode(const uint8_t *in, size_t in_len, char *out_hex_nul);
 bool ta_hex_decode(const char *hex, uint8_t *out, size_t out_len);

@@ -32,6 +32,8 @@ extern "C" {
 #define TA_MAGIC_SIG      "TASG"
 #define TA_MAGIC_PUBKEY   "TAKY" /* .takey */
 #define TA_MAGIC_SECKEY   "TASK" /* .tasec (never allowed in .tapkg) */
+#define TA_MAGIC_TRUST    "TATR" /* .tatrust */
+#define TA_MAGIC_PKGMN    "TAPM" /* pkg.manifest inside .tapkg */
 
 /* Standard ELF64 section names */
 #define TA_SEC_MANIFEST     ".ta.manifest"
@@ -53,35 +55,29 @@ extern "C" {
 #define TA_DOMAIN_SIG_V1     "tantalum-artifact-sig-v1"
 #define TA_DOMAIN_SIG_V1_LEN 25u /* includes '\0' */
 
+#define TA_DOMAIN_TRUST_V1     "tantalum-trust-v1"
+#define TA_DOMAIN_TRUST_V1_LEN 18u /* includes '\0' */
+
+#define TA_DOMAIN_PKG_V1     "tantalum-pkg-v1"
+#define TA_DOMAIN_PKG_V1_LEN 16u /* includes '\0' */
+
 /* Cryptographic primitive sizes */
 #define TA_HASH_SIZE   32u /* SHA-256 */
 #define TA_PUBKEY_SIZE 32u /* Ed25519 public key */
 #define TA_SECKEY_SIZE 64u /* Ed25519 expanded secret key (libsodium format) */
 #define TA_SIG_SIZE    64u /* Ed25519 detached signature */
 
-/* Target triplet components (linux-x86_64-v1) */
-typedef enum ta_platform_e {
-    TA_PLATFORM_LINUX = 1u
-} ta_platform_t;
+/* Fixed-width canonical ASCII identifier field sizes (zero-padded, no central ID registry) */
+#define TA_TRIPLET_SIZE     32u
+#define TA_ABI_PROFILE_SIZE 16u
+#define TA_CC_SIZE          16u
 
-typedef enum ta_arch_e {
-    TA_ARCH_X86_64 = 1u
-} ta_arch_t;
-
-typedef enum ta_abi_ver_e {
-    TA_ABI_VER_V1 = 1u
-} ta_abi_ver_t;
-
-typedef enum ta_calling_conv_e {
-    TA_CC_SYSV_AMD64 = 1u
-} ta_calling_conv_t;
-
-/* abi(...) layout/calling profiles */
-typedef enum ta_abi_profile_e {
-    TA_ABI_NATIVE = 0u, /* forbidden for public export blocks */
-    TA_ABI_STD    = 1u,
-    TA_ABI_C      = 2u
-} ta_abi_profile_t;
+/* Standard canonical names (users may freely define custom ASCII names) */
+#define TA_TRIPLET_LINUX_X86_64_V1 "linux-x86_64-v1"
+#define TA_ABI_PROFILE_NATIVE      "native" /* forbidden for public export blocks */
+#define TA_ABI_PROFILE_STD         "std"
+#define TA_ABI_PROFILE_C           "C"
+#define TA_CC_SYSV_AMD64           "sysv_amd64"
 
 /* ManifestHeader.flags */
 typedef enum ta_manifest_flags_e {
@@ -176,11 +172,41 @@ typedef enum ta_sig_role_e {
     TA_SIG_ROLE_BUILDER_ATTESTATION = 2u
 } ta_sig_role_t;
 
+/* .tatrust grant role bitmask, scope kind, and revocation target kind */
+typedef enum ta_trust_role_mask_e {
+    TA_TRUST_ROLE_PUBLISHER           = 1u << 0,
+    TA_TRUST_ROLE_BUILDER_ATTESTATION = 1u << 1,
+    TA_TRUST_ROLE_DELEGATOR           = 1u << 2,
+    TA_TRUST_ROLES_KNOWN_MASK         = 0x07u
+} ta_trust_role_mask_t;
+
+typedef enum ta_trust_scope_kind_e {
+    TA_TRUST_SCOPE_EXACT  = 1u,
+    TA_TRUST_SCOPE_PREFIX = 2u
+} ta_trust_scope_kind_t;
+
+typedef enum ta_trust_revoke_kind_e {
+    TA_TRUST_REVOKE_KEY_ID       = 1u,
+    TA_TRUST_REVOKE_PAYLOAD_HASH = 2u
+} ta_trust_revoke_kind_t;
+
+/* .tapkg file roles (strictly 3-letter directories) */
+typedef enum ta_pkg_file_role_e {
+    TA_PKG_ROLE_CFG = 1u, /* cfg/ (TAVL configs) */
+    TA_PKG_ROLE_SRC = 2u, /* src/ (.ta sources) */
+    TA_PKG_ROLE_EXP = 3u, /* exp/ (.taexp contracts) */
+    TA_PKG_ROLE_DOC = 4u, /* doc/ (.tah headers & docs) */
+    TA_PKG_ROLE_LIB = 5u, /* lib/ (.talib, .tadyn) */
+    TA_PKG_ROLE_BIN = 6u, /* bin/ (taexe executables) */
+    TA_PKG_ROLE_DBG = 7u, /* dbg/ (.tadbg debug info) */
+    TA_PKG_ROLE_KEY = 8u  /* key/ (.takey, .tatrust) */
+} ta_pkg_file_role_t;
+
 /* Exact canonical wire sizes (in bytes, little-endian, no tail padding) */
 enum {
-    TA_WIRE_MANIFEST_HEADER_SIZE = 68u,
-    TA_WIRE_EXPORT_ENTRY_SIZE    = 76u,
-    TA_WIRE_EXPORT_HEADER_SIZE   = 40u,
+    TA_WIRE_MANIFEST_HEADER_SIZE = 92u,
+    TA_WIRE_EXPORT_ENTRY_SIZE    = 92u,
+    TA_WIRE_EXPORT_HEADER_SIZE   = 96u,
     TA_WIRE_DEP_API_REF_SIZE     = 36u,
     TA_WIRE_PUB_ERROR_DEF_SIZE   = 4u,
     TA_WIRE_BINDING_HEADER_SIZE  = 16u,
@@ -194,7 +220,14 @@ enum {
     TA_WIRE_SIG_HEADER_SIZE      = 40u,
     TA_WIRE_SIG_ENTRY_SIZE       = 108u,
     TA_WIRE_PUBKEY_FILE_SIZE     = 40u,  /* "TAKY" + u16 ver + u8 alg + u8 res + pk[32] */
-    TA_WIRE_SECKEY_FILE_SIZE     = 104u  /* "TASK" + u16 ver + u8 alg + u8 res + pk[32] + sk[64] */
+    TA_WIRE_SECKEY_FILE_SIZE     = 104u, /* "TASK" + u16 ver + u8 alg + u8 res + pk[32] + sk[64] */
+    TA_WIRE_TRUST_HEADER_SIZE    = 76u,
+    TA_WIRE_TRUST_GRANT_SIZE     = 48u,
+    TA_WIRE_TRUST_REVOKE_SIZE    = 40u,
+    TA_WIRE_TRUST_SIG_TAIL_SIZE  = 68u,
+    TA_WIRE_PKG_HEADER_SIZE      = 32u,
+    TA_WIRE_PKG_FILE_ENTRY_SIZE  = 48u,
+    TA_WIRE_PKG_DEP_ENTRY_SIZE   = 48u
 };
 
 /*
@@ -216,13 +249,11 @@ enum {
 typedef struct ta_manifest_header_s {
     uint16_t format_version;
     uint16_t flags;
-    uint16_t target_platform;
-    uint16_t target_arch;
-    uint16_t target_abi_ver;
-    uint16_t reserved0;
-    uint64_t cpu_features_required;
+    char     target_triplet[TA_TRIPLET_SIZE + 1]; /* NUL-terminated decoded ASCII */
+    uint32_t cpu_features_str;
     uint32_t library_id_str;
     uint32_t version_tag_str;
+    uint32_t reserved0;
     uint64_t init_rva;
     uint64_t fini_rva;
     uint32_t export_count;
@@ -235,22 +266,20 @@ typedef struct ta_manifest_header_s {
 typedef struct ta_export_entry_s {
     uint32_t name_str;
     uint32_t section_name_str;
-    uint8_t  abi_profile;
+    char     abi_profile[TA_ABI_PROFILE_SIZE + 1]; /* NUL-terminated decoded ASCII */
     uint8_t  is_embedded;
     uint8_t  has_compile_layer;
-    uint8_t  reserved;
+    uint16_t reserved;
     uint8_t  exec_api_hash[TA_HASH_SIZE];
     uint8_t  compile_api_hash[TA_HASH_SIZE];
 } ta_export_entry_t;
 
 typedef struct ta_export_header_s {
     uint16_t format_version;
-    uint8_t  abi_profile;
-    uint8_t  reserved;
-    uint16_t target_platform;
-    uint16_t target_arch;
-    uint16_t target_abi_ver;
-    uint16_t target_cc;
+    uint16_t reserved;
+    char     target_triplet[TA_TRIPLET_SIZE + 1];  /* NUL-terminated decoded ASCII */
+    char     abi_profile[TA_ABI_PROFILE_SIZE + 1]; /* NUL-terminated decoded ASCII */
+    char     target_cc[TA_CC_SIZE + 1];            /* NUL-terminated decoded ASCII */
     uint32_t dep_api_count;
     uint32_t type_count;
     uint32_t iface_count;
@@ -342,6 +371,62 @@ typedef struct ta_sig_entry_s {
     uint8_t  signature[TA_SIG_SIZE];
 } ta_sig_entry_t;
 
+typedef struct ta_trust_header_s {
+    uint16_t format_version;
+    uint16_t reserved;
+    uint64_t seq_no;
+    uint64_t issued_unix;
+    uint64_t expires_unix;
+    uint8_t  issuer_key_id[TA_HASH_SIZE];
+    uint32_t grant_count;
+    uint32_t revoke_count;
+    uint32_t string_count;
+} ta_trust_header_t;
+
+typedef struct ta_trust_grant_s {
+    uint8_t  subject_pubkey[TA_PUBKEY_SIZE];
+    uint8_t  allowed_roles;
+    uint8_t  scope_kind;
+    uint16_t reserved;
+    uint32_t scope_str;
+    uint64_t not_after_unix;
+} ta_trust_grant_t;
+
+typedef struct ta_trust_revoke_s {
+    uint8_t  target_kind;
+    uint8_t  reserved[3];
+    uint8_t  target_hash[TA_HASH_SIZE];
+    uint32_t reason_str;
+} ta_trust_revoke_t;
+
+typedef struct ta_pkg_header_s {
+    uint16_t format_version;
+    uint16_t reserved;
+    uint32_t family_str;
+    uint32_t name_str;
+    uint32_t version_tag_str;
+    uint32_t file_count;
+    uint32_t dep_count;
+    uint32_t string_count;
+} ta_pkg_header_t;
+
+typedef struct ta_pkg_file_entry_s {
+    uint32_t path_str;
+    uint8_t  role;
+    uint8_t  reserved[3];
+    uint64_t size;
+    uint8_t  sha256[TA_HASH_SIZE];
+} ta_pkg_file_entry_t;
+
+typedef struct ta_pkg_dep_entry_s {
+    uint32_t family_str;
+    uint32_t name_str;
+    uint32_t ref_str;
+    uint8_t  expected_api[TA_HASH_SIZE];
+    uint8_t  has_api_hash;
+    uint8_t  reserved[3];
+} ta_pkg_dep_entry_t;
+
 /* Verification & error codes (shared contract across runtime & validators) */
 typedef enum ta_status_e {
     TA_OK = 0,
@@ -374,7 +459,13 @@ typedef enum ta_status_e {
     TA_ERR_UNSUPPORTED_RELOC = 27,
     TA_ERR_UNRESOLVED_IMPORT = 28,
     TA_ERR_INIT_FAILED = 29,
-    TA_ERR_IO = 30
+    TA_ERR_IO = 30,
+    TA_ERR_TRUST_UNAUTHORIZED = 31,
+    TA_ERR_TRUST_REVOKED = 32,
+    TA_ERR_TRUST_EXPIRED = 33,
+    TA_ERR_PKG_FORMAT = 34,
+    TA_ERR_PKG_FORBIDDEN_FILE = 35,
+    TA_ERR_PKG_COMPRESS = 36
 } ta_status_t;
 
 #ifdef __cplusplus

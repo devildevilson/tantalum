@@ -42,6 +42,12 @@ const char *ta_status_str(ta_status_t st) {
         case TA_ERR_UNRESOLVED_IMPORT:        return "unresolved library/service import";
         case TA_ERR_INIT_FAILED:              return "library init() returned error";
         case TA_ERR_IO:                       return "I/O error";
+        case TA_ERR_TRUST_UNAUTHORIZED:       return "signer not authorized for subject scope";
+        case TA_ERR_TRUST_REVOKED:            return "key or artifact payload has been revoked";
+        case TA_ERR_TRUST_EXPIRED:            return "trust document or grant has expired";
+        case TA_ERR_PKG_FORMAT:               return "malformed .tapkg archive or manifest";
+        case TA_ERR_PKG_FORBIDDEN_FILE:       return "forbidden path or file (.tasec/traversal/non-regular) in .tapkg";
+        case TA_ERR_PKG_COMPRESS:             return "zstd compression or decompression failed";
         default:                              return "unknown error";
     }
 }
@@ -113,6 +119,43 @@ static bool is_all_zero(const uint8_t *p, size_t n) {
         if (p[i] != 0) return false;
     }
     return true;
+}
+
+static bool is_valid_ascii_ident_str(const char *s, size_t max_len) {
+    if (!s || s[0] == '\0') return false;
+    size_t n = strlen(s);
+    if (n > max_len) return false;
+    for (size_t i = 0; i < n; ++i) {
+        uint8_t ch = (uint8_t)s[i];
+        if (ch < 0x21u || ch > 0x7Eu) return false;
+    }
+    return true;
+}
+
+static ta_status_t cur_read_ascii_field(cursor_t *c, char *out_nul,
+                                        size_t field_size, ta_status_t bad_char_err) {
+    uint8_t raw[64];
+    if (field_size > sizeof(raw)) return TA_ERR_INVALID_ARG;
+    if (!cur_read_bytes(c, raw, field_size)) return TA_ERR_TRUNCATED;
+
+    size_t len = 0;
+    while (len < field_size && raw[len] != 0) {
+        if (raw[len] < 0x21u || raw[len] > 0x7Eu) {
+            return bad_char_err;
+        }
+        out_nul[len] = (char)raw[len];
+        len++;
+    }
+    if (len == 0) {
+        return bad_char_err;
+    }
+    out_nul[len] = '\0';
+    for (size_t i = len; i < field_size; ++i) {
+        if (raw[i] != 0) {
+            return TA_ERR_NONZERO_RESERVED;
+        }
+    }
+    return TA_OK;
 }
 
 /* ============================================================================
@@ -303,13 +346,30 @@ ta_status_t ta_parse_export_block(const uint8_t *data, size_t len,
 
     ta_export_header_t *h = &out_view->header;
     if (!cur_read_u16(&c, &h->format_version) ||
-        !cur_read_u8(&c, &h->abi_profile) ||
-        !cur_read_u8(&c, &h->reserved) ||
-        !cur_read_u16(&c, &h->target_platform) ||
-        !cur_read_u16(&c, &h->target_arch) ||
-        !cur_read_u16(&c, &h->target_abi_ver) ||
-        !cur_read_u16(&c, &h->target_cc) ||
-        !cur_read_u32(&c, &h->dep_api_count) ||
+        !cur_read_u16(&c, &h->reserved)) {
+        return TA_ERR_TRUNCATED;
+    }
+    if (h->format_version != TA_FORMAT_VERSION_V1) {
+        return TA_ERR_UNSUPPORTED_VERSION;
+    }
+    if (h->reserved != 0) {
+        return TA_ERR_NONZERO_RESERVED;
+    }
+
+    ta_status_t st = cur_read_ascii_field(&c, h->target_triplet, TA_TRIPLET_SIZE, TA_ERR_BAD_TARGET);
+    if (st != TA_OK) return st;
+
+    st = cur_read_ascii_field(&c, h->abi_profile, TA_ABI_PROFILE_SIZE, TA_ERR_BAD_ABI_PROFILE);
+    if (st != TA_OK) return st;
+    /* abi(native) is forbidden for public export blocks */
+    if (strcmp(h->abi_profile, TA_ABI_PROFILE_NATIVE) == 0) {
+        return TA_ERR_BAD_ABI_PROFILE;
+    }
+
+    st = cur_read_ascii_field(&c, h->target_cc, TA_CC_SIZE, TA_ERR_BAD_TARGET);
+    if (st != TA_OK) return st;
+
+    if (!cur_read_u32(&c, &h->dep_api_count) ||
         !cur_read_u32(&c, &h->type_count) ||
         !cur_read_u32(&c, &h->iface_count) ||
         !cur_read_u32(&c, &h->fn_count) ||
@@ -317,25 +377,6 @@ ta_status_t ta_parse_export_block(const uint8_t *data, size_t len,
         !cur_read_u32(&c, &h->string_count)) {
         return TA_ERR_TRUNCATED;
     }
-
-    if (h->format_version != TA_FORMAT_VERSION_V1) {
-        return TA_ERR_UNSUPPORTED_VERSION;
-    }
-    if (h->reserved != 0) {
-        return TA_ERR_NONZERO_RESERVED;
-    }
-    /* abi(native) is forbidden for public export blocks */
-    if (h->abi_profile != TA_ABI_STD && h->abi_profile != TA_ABI_C) {
-        return TA_ERR_BAD_ABI_PROFILE;
-    }
-    if (h->target_platform != TA_PLATFORM_LINUX ||
-        h->target_arch != TA_ARCH_X86_64 ||
-        h->target_abi_ver != TA_ABI_VER_V1 ||
-        h->target_cc != TA_CC_SYSV_AMD64) {
-        return TA_ERR_BAD_TARGET;
-    }
-
-    ta_status_t st = TA_OK;
 
     /* 1. DepApiRef[] */
     if (h->dep_api_count > 0) {
@@ -390,18 +431,17 @@ ta_status_t ta_parse_export_block(const uint8_t *data, size_t len,
 
             switch (kind) {
                 case TA_TYPE_KIND_CLASS: {
-                    uint8_t prof = 0, r3[3];
+                    uint32_t prof_str = 0;
                     uint32_t sz = 0, al = 0, flags = 0;
                     uint32_t p_cnt = 0, f_cnt = 0, i_cnt = 0;
-                    if (!cur_read_u8(&c, &prof) || !cur_read_bytes(&c, r3, 3) ||
+                    if (!cur_read_u32(&c, &prof_str) ||
                         !cur_read_u32(&c, &sz) || !cur_read_u32(&c, &al) ||
                         !cur_read_u32(&c, &flags) || !cur_read_u32(&c, &p_cnt) ||
                         !cur_read_u32(&c, &f_cnt) || !cur_read_u32(&c, &i_cnt)) {
                         st = TA_ERR_TRUNCATED;
                         goto fail;
                     }
-                    if (!is_all_zero(r3, 3)) { st = TA_ERR_NONZERO_RESERVED; goto fail; }
-                    if (prof != TA_ABI_STD && prof != TA_ABI_C) { st = TA_ERR_BAD_ABI_PROFILE; goto fail; }
+                    if (prof_str >= h->string_count) { st = TA_ERR_INVALID_INDEX; goto fail; }
                     if (al == 0 || (al & (al - 1u)) != 0) { st = TA_ERR_INVALID_KIND; goto fail; }
                     out_view->types[i].size = sz;
                     out_view->types[i].align = al;
@@ -591,7 +631,7 @@ ta_status_t ta_parse_export_block(const uint8_t *data, size_t len,
 
     /* 4. FnDef[] */
     if (h->fn_count > 0) {
-        if ((uint64_t)h->fn_count * 16u > (len - c.pos)) {
+        if ((uint64_t)h->fn_count * 20u > (len - c.pos)) {
             st = TA_ERR_TRUNCATED;
             goto fail;
         }
@@ -602,16 +642,22 @@ ta_status_t ta_parse_export_block(const uint8_t *data, size_t len,
         }
         for (uint32_t i = 0; i < h->fn_count; ++i) {
             ta_export_fn_info_t *fn = &out_view->fns[i];
+            uint16_t fn_res = 0;
             if (!cur_read_u32(&c, &fn->name_str) ||
-                !cur_read_u16(&c, &fn->calling_conv) ||
+                !cur_read_u32(&c, &fn->calling_conv_str) ||
                 !cur_read_u16(&c, &fn->flags) ||
+                !cur_read_u16(&c, &fn_res) ||
                 !cur_read_u32(&c, &fn->ret_type_id) ||
                 !cur_read_u32(&c, &fn->param_count)) {
                 st = TA_ERR_TRUNCATED;
                 goto fail;
             }
-            if (fn->calling_conv != TA_CC_SYSV_AMD64) {
-                st = TA_ERR_BAD_TARGET;
+            if (fn_res != 0) {
+                st = TA_ERR_NONZERO_RESERVED;
+                goto fail;
+            }
+            if (fn->calling_conv_str >= h->string_count) {
+                st = TA_ERR_INVALID_INDEX;
                 goto fail;
             }
             if ((fn->flags & ~TA_FN_FLAGS_KNOWN_MASK) != 0) {
@@ -762,14 +808,23 @@ ta_status_t ta_parse_manifest(const uint8_t *data, size_t len,
 
     ta_manifest_header_t *h = &out_view->header;
     if (!cur_read_u16(&c, &h->format_version) ||
-        !cur_read_u16(&c, &h->flags) ||
-        !cur_read_u16(&c, &h->target_platform) ||
-        !cur_read_u16(&c, &h->target_arch) ||
-        !cur_read_u16(&c, &h->target_abi_ver) ||
-        !cur_read_u16(&c, &h->reserved0) ||
-        !cur_read_u64(&c, &h->cpu_features_required) ||
+        !cur_read_u16(&c, &h->flags)) {
+        return TA_ERR_TRUNCATED;
+    }
+    if (h->format_version != TA_FORMAT_VERSION_V1) {
+        return TA_ERR_UNSUPPORTED_VERSION;
+    }
+    if ((h->flags & ~TA_MANIFEST_FLAGS_KNOWN_MASK) != 0) {
+        return TA_ERR_INVALID_FLAGS;
+    }
+
+    ta_status_t st = cur_read_ascii_field(&c, h->target_triplet, TA_TRIPLET_SIZE, TA_ERR_BAD_TARGET);
+    if (st != TA_OK) return st;
+
+    if (!cur_read_u32(&c, &h->cpu_features_str) ||
         !cur_read_u32(&c, &h->library_id_str) ||
         !cur_read_u32(&c, &h->version_tag_str) ||
+        !cur_read_u32(&c, &h->reserved0) ||
         !cur_read_u64(&c, &h->init_rva) ||
         !cur_read_u64(&c, &h->fini_rva) ||
         !cur_read_u32(&c, &h->export_count) ||
@@ -780,14 +835,8 @@ ta_status_t ta_parse_manifest(const uint8_t *data, size_t len,
         return TA_ERR_TRUNCATED;
     }
 
-    if (h->format_version != TA_FORMAT_VERSION_V1) {
-        return TA_ERR_UNSUPPORTED_VERSION;
-    }
     if (h->reserved0 != 0) {
         return TA_ERR_NONZERO_RESERVED;
-    }
-    if ((h->flags & ~TA_MANIFEST_FLAGS_KNOWN_MASK) != 0) {
-        return TA_ERR_INVALID_FLAGS;
     }
     bool has_init = (h->flags & TA_MANIFEST_FLAG_HAS_INIT) != 0;
     bool has_fini = (h->flags & TA_MANIFEST_FLAG_HAS_FINI) != 0;
@@ -795,13 +844,6 @@ ta_status_t ta_parse_manifest(const uint8_t *data, size_t len,
         (has_fini && h->fini_rva == 0) || (!has_fini && h->fini_rva != 0)) {
         return TA_ERR_INVALID_FLAGS;
     }
-    if (h->target_platform != TA_PLATFORM_LINUX ||
-        h->target_arch != TA_ARCH_X86_64 ||
-        h->target_abi_ver != TA_ABI_VER_V1) {
-        return TA_ERR_BAD_TARGET;
-    }
-
-    ta_status_t st = TA_OK;
 
     if (h->export_count > 0) {
         if ((uint64_t)h->export_count * TA_WIRE_EXPORT_ENTRY_SIZE > (len - c.pos)) {
@@ -816,11 +858,19 @@ ta_status_t ta_parse_manifest(const uint8_t *data, size_t len,
         for (uint32_t i = 0; i < h->export_count; ++i) {
             ta_export_entry_t *e = &out_view->exports[i];
             if (!cur_read_u32(&c, &e->name_str) ||
-                !cur_read_u32(&c, &e->section_name_str) ||
-                !cur_read_u8(&c, &e->abi_profile) ||
-                !cur_read_u8(&c, &e->is_embedded) ||
+                !cur_read_u32(&c, &e->section_name_str)) {
+                st = TA_ERR_TRUNCATED;
+                goto fail;
+            }
+            st = cur_read_ascii_field(&c, e->abi_profile, TA_ABI_PROFILE_SIZE, TA_ERR_BAD_ABI_PROFILE);
+            if (st != TA_OK) goto fail;
+            if (strcmp(e->abi_profile, TA_ABI_PROFILE_NATIVE) == 0) {
+                st = TA_ERR_BAD_ABI_PROFILE;
+                goto fail;
+            }
+            if (!cur_read_u8(&c, &e->is_embedded) ||
                 !cur_read_u8(&c, &e->has_compile_layer) ||
-                !cur_read_u8(&c, &e->reserved) ||
+                !cur_read_u16(&c, &e->reserved) ||
                 !cur_read_bytes(&c, e->exec_api_hash, TA_HASH_SIZE) ||
                 !cur_read_bytes(&c, e->compile_api_hash, TA_HASH_SIZE)) {
                 st = TA_ERR_TRUNCATED;
@@ -828,10 +878,6 @@ ta_status_t ta_parse_manifest(const uint8_t *data, size_t len,
             }
             if (e->reserved != 0) {
                 st = TA_ERR_NONZERO_RESERVED;
-                goto fail;
-            }
-            if (e->abi_profile != TA_ABI_STD && e->abi_profile != TA_ABI_C) {
-                st = TA_ERR_BAD_ABI_PROFILE;
                 goto fail;
             }
             if (e->is_embedded > 1 || e->has_compile_layer > 1) {
@@ -850,7 +896,8 @@ ta_status_t ta_parse_manifest(const uint8_t *data, size_t len,
         goto fail;
     }
 
-    if (h->library_id_str == 0 || h->library_id_str >= h->string_count ||
+    if (h->cpu_features_str >= h->string_count ||
+        h->library_id_str == 0 || h->library_id_str >= h->string_count ||
         h->version_tag_str >= h->string_count) {
         st = TA_ERR_INVALID_INDEX;
         goto fail;
@@ -1339,6 +1386,16 @@ static bool buf_push_u64(ta_buf_t *b, uint64_t v) {
     return buf_push_bytes(b, le, 8);
 }
 
+static bool buf_push_ascii_field(ta_buf_t *b, const char *s, size_t field_size) {
+    uint8_t padded[64];
+    if (field_size > sizeof(padded) || !is_valid_ascii_ident_str(s, field_size)) {
+        return false;
+    }
+    memset(padded, 0, field_size);
+    memcpy(padded, s, strlen(s));
+    return buf_push_bytes(b, padded, field_size);
+}
+
 /* Simple canonical string set builder */
 typedef struct strset_s {
     const char **items;
@@ -1430,14 +1487,20 @@ ta_status_t ta_build_export_block(const ta_export_build_input_t *in,
     }
     memset(out_buf, 0, sizeof(*out_buf));
 
-    if (in->abi_profile != TA_ABI_STD && in->abi_profile != TA_ABI_C) {
-        return TA_ERR_BAD_ABI_PROFILE;
-    }
-    if (in->target_platform != TA_PLATFORM_LINUX ||
-        in->target_arch != TA_ARCH_X86_64 ||
-        in->target_abi_ver != TA_ABI_VER_V1 ||
-        in->target_cc != TA_CC_SYSV_AMD64) {
+    const char *triplet = (in->target_triplet && in->target_triplet[0])
+                              ? in->target_triplet : TA_TRIPLET_LINUX_X86_64_V1;
+    const char *abi = (in->abi_profile && in->abi_profile[0])
+                          ? in->abi_profile : TA_ABI_PROFILE_STD;
+    const char *cc = (in->target_cc && in->target_cc[0])
+                         ? in->target_cc : TA_CC_SYSV_AMD64;
+
+    if (!is_valid_ascii_ident_str(triplet, TA_TRIPLET_SIZE) ||
+        !is_valid_ascii_ident_str(cc, TA_CC_SIZE)) {
         return TA_ERR_BAD_TARGET;
+    }
+    if (!is_valid_ascii_ident_str(abi, TA_ABI_PROFILE_SIZE) ||
+        strcmp(abi, TA_ABI_PROFILE_NATIVE) == 0) {
+        return TA_ERR_BAD_ABI_PROFILE;
     }
 
     strset_t strs = {0};
@@ -1456,6 +1519,9 @@ ta_status_t ta_build_export_block(const ta_export_build_input_t *in,
             }
             sorted_fns[i] = &in->fns[i];
             if (!strset_add(&strs, in->fns[i].name)) { st = TA_ERR_BAD_UTF8; goto fail; }
+            if (in->fns[i].calling_conv && in->fns[i].calling_conv[0] != '\0') {
+                if (!strset_add(&strs, in->fns[i].calling_conv)) { st = TA_ERR_BAD_UTF8; goto fail; }
+            }
         }
         qsort(sorted_fns, in->fn_count, sizeof(const ta_fn_spec_t *), cmp_fn_spec_ptr);
         for (uint32_t i = 1; i < in->fn_count; ++i) {
@@ -1485,15 +1551,13 @@ ta_status_t ta_build_export_block(const ta_export_build_input_t *in,
 
     strset_finalize(&strs);
 
-    /* Header (40 bytes) */
+    /* Header (96 bytes) */
     if (!buf_push_bytes(out_buf, TA_MAGIC_EXPORT, 4) ||
         !buf_push_u16(out_buf, TA_FORMAT_VERSION_V1) ||
-        !buf_push_u8(out_buf, in->abi_profile) ||
-        !buf_push_u8(out_buf, 0) ||
-        !buf_push_u16(out_buf, in->target_platform) ||
-        !buf_push_u16(out_buf, in->target_arch) ||
-        !buf_push_u16(out_buf, in->target_abi_ver) ||
-        !buf_push_u16(out_buf, in->target_cc) ||
+        !buf_push_u16(out_buf, 0) ||
+        !buf_push_ascii_field(out_buf, triplet, TA_TRIPLET_SIZE) ||
+        !buf_push_ascii_field(out_buf, abi, TA_ABI_PROFILE_SIZE) ||
+        !buf_push_ascii_field(out_buf, cc, TA_CC_SIZE) ||
         !buf_push_u32(out_buf, 0) || /* dep_api_count */
         !buf_push_u32(out_buf, 0) || /* type_count */
         !buf_push_u32(out_buf, 0) || /* iface_count */
@@ -1508,9 +1572,12 @@ ta_status_t ta_build_export_block(const ta_export_build_input_t *in,
     for (uint32_t i = 0; i < in->fn_count; ++i) {
         const ta_fn_spec_t *f = sorted_fns[i];
         uint32_t nidx = strset_index(&strs, f->name);
+        uint32_t cc_idx = (f->calling_conv && f->calling_conv[0])
+                              ? strset_index(&strs, f->calling_conv) : 0u;
         if (!buf_push_u32(out_buf, nidx) ||
-            !buf_push_u16(out_buf, f->calling_conv ? f->calling_conv : TA_CC_SYSV_AMD64) ||
+            !buf_push_u32(out_buf, cc_idx) ||
             !buf_push_u16(out_buf, f->flags) ||
+            !buf_push_u16(out_buf, 0) ||
             !buf_push_u32(out_buf, f->ret_type_id) ||
             !buf_push_u32(out_buf, f->param_count)) {
             st = TA_ERR_OUT_OF_MEMORY;
@@ -1572,11 +1639,18 @@ ta_status_t ta_build_manifest(const ta_manifest_build_input_t *in,
     }
     memset(out_buf, 0, sizeof(*out_buf));
 
+    const char *triplet = (in->target_triplet && in->target_triplet[0])
+                              ? in->target_triplet : TA_TRIPLET_LINUX_X86_64_V1;
+    if (!is_valid_ascii_ident_str(triplet, TA_TRIPLET_SIZE)) {
+        return TA_ERR_BAD_TARGET;
+    }
+
     strset_t strs = {0};
     const ta_manifest_export_spec_t **sorted_exps = NULL;
     ta_status_t st = TA_OK;
 
     if (!strset_add(&strs, "") ||
+        !strset_add(&strs, in->cpu_features ? in->cpu_features : "") ||
         !strset_add(&strs, in->library_id) ||
         !strset_add(&strs, in->version_tag ? in->version_tag : "")) {
         st = TA_ERR_BAD_UTF8;
@@ -1589,6 +1663,12 @@ ta_status_t ta_build_manifest(const ta_manifest_build_input_t *in,
         for (uint32_t i = 0; i < in->export_count; ++i) {
             if (!in->exports[i].name || in->exports[i].name[0] == '\0') {
                 st = TA_ERR_INVALID_ARG; goto fail;
+            }
+            const char *eabi = (in->exports[i].abi_profile && in->exports[i].abi_profile[0])
+                                   ? in->exports[i].abi_profile : TA_ABI_PROFILE_STD;
+            if (!is_valid_ascii_ident_str(eabi, TA_ABI_PROFILE_SIZE) ||
+                strcmp(eabi, TA_ABI_PROFILE_NATIVE) == 0) {
+                st = TA_ERR_BAD_ABI_PROFILE; goto fail;
             }
             sorted_exps[i] = &in->exports[i];
             if (!strset_add(&strs, in->exports[i].name)) { st = TA_ERR_BAD_UTF8; goto fail; }
@@ -1610,19 +1690,18 @@ ta_status_t ta_build_manifest(const ta_manifest_build_input_t *in,
 
     strset_finalize(&strs);
 
+    uint32_t cpu_idx = strset_index(&strs, in->cpu_features ? in->cpu_features : "");
     uint32_t lib_idx = strset_index(&strs, in->library_id);
     uint32_t ver_idx = strset_index(&strs, in->version_tag ? in->version_tag : "");
 
     if (!buf_push_bytes(out_buf, TA_MAGIC_MANIFEST, 4) ||
         !buf_push_u16(out_buf, TA_FORMAT_VERSION_V1) ||
         !buf_push_u16(out_buf, in->flags) ||
-        !buf_push_u16(out_buf, in->target_platform) ||
-        !buf_push_u16(out_buf, in->target_arch) ||
-        !buf_push_u16(out_buf, in->target_abi_ver) ||
-        !buf_push_u16(out_buf, 0) || /* reserved0 */
-        !buf_push_u64(out_buf, in->cpu_features_required) ||
+        !buf_push_ascii_field(out_buf, triplet, TA_TRIPLET_SIZE) ||
+        !buf_push_u32(out_buf, cpu_idx) ||
         !buf_push_u32(out_buf, lib_idx) ||
         !buf_push_u32(out_buf, ver_idx) ||
+        !buf_push_u32(out_buf, 0) || /* reserved0 */
         !buf_push_u64(out_buf, in->init_rva) ||
         !buf_push_u64(out_buf, in->fini_rva) ||
         !buf_push_u32(out_buf, in->export_count) ||
@@ -1638,12 +1717,13 @@ ta_status_t ta_build_manifest(const ta_manifest_build_input_t *in,
         const ta_manifest_export_spec_t *e = sorted_exps[i];
         uint32_t nidx = strset_index(&strs, e->name);
         uint32_t sidx = e->is_embedded ? strset_index(&strs, e->section_name) : 0u;
+        const char *eabi = (e->abi_profile && e->abi_profile[0]) ? e->abi_profile : TA_ABI_PROFILE_STD;
         if (!buf_push_u32(out_buf, nidx) ||
             !buf_push_u32(out_buf, sidx) ||
-            !buf_push_u8(out_buf, e->abi_profile) ||
+            !buf_push_ascii_field(out_buf, eabi, TA_ABI_PROFILE_SIZE) ||
             !buf_push_u8(out_buf, e->is_embedded) ||
             !buf_push_u8(out_buf, e->has_compile_layer) ||
-            !buf_push_u8(out_buf, 0) ||
+            !buf_push_u16(out_buf, 0) ||
             !buf_push_bytes(out_buf, e->exec_api_hash, TA_HASH_SIZE) ||
             !buf_push_bytes(out_buf, e->compile_api_hash, TA_HASH_SIZE)) {
             st = TA_ERR_OUT_OF_MEMORY;

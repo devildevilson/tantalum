@@ -47,4 +47,17 @@ if(TA_BUILD_TOOLS)
         NAME conformance_stage1_e2e
         COMMAND test_stage1_e2e $<TARGET_FILE:ta> $<TARGET_FILE:sample_lib_raw>
     )
+
+    add_executable(test_stage2_trust_pkg
+        test_stage2_trust_pkg.cpp
+    )
+    target_link_libraries(test_stage2_trust_pkg PRIVATE ta_runtime)
+    target_compile_features(test_stage2_trust_pkg PRIVATE cxx_std_20)
+    target_compile_options(test_stage2_trust_pkg PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    add_dependencies(test_stage2_trust_pkg ta sample_lib_raw)
+
+    add_test(
+        NAME conformance_stage2_trust_pkg
+        COMMAND test_stage2_trust_pkg $<TARGET_FILE:ta> $<TARGET_FILE:sample_lib_raw>
+    )
 endif()

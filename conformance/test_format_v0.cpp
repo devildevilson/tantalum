@@ -227,8 +227,8 @@ void test_taex_canonical_roundtrip() {
         {TA_TYPE_I32, TA_PASS_BORROW},
     };
     ta_fn_spec_t fns_a[2] = {
-        {"zeta", TA_CC_SYSV_AMD64, TA_FN_FLAG_PURE, TA_TYPE_I32, p_add, 2},
-        {"alpha", TA_CC_SYSV_AMD64, 0, TA_TYPE_ERROR, nullptr, 0},
+        {"zeta", nullptr, TA_FN_FLAG_PURE, TA_TYPE_I32, p_add, 2},
+        {"alpha", nullptr, 0, TA_TYPE_ERROR, nullptr, 0},
     };
     ta_fn_spec_t fns_b[2] = {fns_a[1], fns_a[0]};
 
@@ -236,11 +236,11 @@ void test_taex_canonical_roundtrip() {
     const char *errs_b[2] = {"alloc::oom", "parse::eof"};
 
     ta_export_build_input_t in_a{
-        TA_ABI_STD, TA_PLATFORM_LINUX, TA_ARCH_X86_64, TA_ABI_VER_V1, TA_CC_SYSV_AMD64,
+        TA_TRIPLET_LINUX_X86_64_V1, TA_ABI_PROFILE_STD, TA_CC_SYSV_AMD64,
         fns_a, 2, errs_a, 2
     };
     ta_export_build_input_t in_b{
-        TA_ABI_STD, TA_PLATFORM_LINUX, TA_ARCH_X86_64, TA_ABI_VER_V1, TA_CC_SYSV_AMD64,
+        TA_TRIPLET_LINUX_X86_64_V1, TA_ABI_PROFILE_STD, TA_CC_SYSV_AMD64,
         fns_b, 2, errs_b, 2
     };
 
@@ -272,25 +272,48 @@ void test_taex_canonical_roundtrip() {
 }
 
 void test_taex_negative_cases() {
+    /* 0. Custom user-defined triplet / profile / cc (no central ID registry!) */
+    {
+        ta_export_build_input_t custom_in{
+            "abracadabra777", "gpu.std140", "my_fastcc",
+            nullptr, 0, nullptr, 0
+        };
+        ta_buf_t cbuf{};
+        CHECK_EQ(ta_build_export_block(&custom_in, &cbuf, nullptr), TA_OK);
+        ta_export_view_t cv{};
+        CHECK_EQ(ta_parse_export_block(cbuf.data, cbuf.len, &cv), TA_OK);
+        CHECK_TRUE(std::string(cv.header.target_triplet) == "abracadabra777");
+        CHECK_TRUE(std::string(cv.header.abi_profile) == "gpu.std140");
+        CHECK_TRUE(std::string(cv.header.target_cc) == "my_fastcc");
+        ta_export_view_free(&cv);
+        ta_buf_free(&cbuf);
+    }
+
     ta_export_build_input_t in{
-        TA_ABI_STD, TA_PLATFORM_LINUX, TA_ARCH_X86_64, TA_ABI_VER_V1, TA_CC_SYSV_AMD64,
+        TA_TRIPLET_LINUX_X86_64_V1, TA_ABI_PROFILE_STD, TA_CC_SYSV_AMD64,
         nullptr, 0, nullptr, 0
     };
     ta_buf_t buf{};
     CHECK_EQ(ta_build_export_block(&in, &buf, nullptr), TA_OK);
 
-    /* 1. Reject abi(native) */
+    /* 1. Reject abi("native") */
     std::vector<uint8_t> bad_abi(buf.data, buf.data + buf.len);
-    bad_abi[6] = TA_ABI_NATIVE;
+    std::memset(bad_abi.data() + 40, 0, TA_ABI_PROFILE_SIZE);
+    std::memcpy(bad_abi.data() + 40, "native", 6);
     ta_export_view_t v{};
     CHECK_EQ(ta_parse_export_block(bad_abi.data(), bad_abi.size(), &v), TA_ERR_BAD_ABI_PROFILE);
 
     /* 2. Reject non-zero reserved field */
     std::vector<uint8_t> bad_res(buf.data, buf.data + buf.len);
-    bad_res[7] = 1;
+    bad_res[6] = 1;
     CHECK_EQ(ta_parse_export_block(bad_res.data(), bad_res.size(), &v), TA_ERR_NONZERO_RESERVED);
 
-    /* 3. Reject trailing garbage bytes */
+    /* 3. Reject non-zero garbage after '\0' inside target_triplet[32] */
+    std::vector<uint8_t> bad_pad(buf.data, buf.data + buf.len);
+    bad_pad[8 + TA_TRIPLET_SIZE - 1] = 'X';
+    CHECK_EQ(ta_parse_export_block(bad_pad.data(), bad_pad.size(), &v), TA_ERR_NONZERO_RESERVED);
+
+    /* 4. Reject trailing garbage bytes */
     std::vector<uint8_t> bad_trail(buf.data, buf.data + buf.len);
     bad_trail.push_back(0x00);
     CHECK_EQ(ta_parse_export_block(bad_trail.data(), bad_trail.size(), &v), TA_ERR_TRAILING_BYTES);
@@ -299,9 +322,9 @@ void test_taex_negative_cases() {
 }
 
 void test_tadyn_verify_payload_hash_and_ed25519() {
-    ta_fn_spec_t fn{"hello", TA_CC_SYSV_AMD64, TA_FN_FLAG_PURE, TA_TYPE_U32, nullptr, 0};
+    ta_fn_spec_t fn{"hello", nullptr, TA_FN_FLAG_PURE, TA_TYPE_U32, nullptr, 0};
     ta_export_build_input_t ein{
-        TA_ABI_STD, TA_PLATFORM_LINUX, TA_ARCH_X86_64, TA_ABI_VER_V1, TA_CC_SYSV_AMD64,
+        TA_TRIPLET_LINUX_X86_64_V1, TA_ABI_PROFILE_STD, TA_CC_SYSV_AMD64,
         &fn, 1, nullptr, 0
     };
     ta_buf_t taex{};
@@ -311,16 +334,15 @@ void test_tadyn_verify_payload_hash_and_ed25519() {
     ta_manifest_export_spec_t exp_spec{};
     exp_spec.name = "v1";
     exp_spec.section_name = ".ta.export.v1";
-    exp_spec.abi_profile = TA_ABI_STD;
+    exp_spec.abi_profile = TA_ABI_PROFILE_STD;
     exp_spec.is_embedded = 1;
     exp_spec.has_compile_layer = 0;
     std::memcpy(exp_spec.exec_api_hash, api_hash, TA_HASH_SIZE);
 
     ta_manifest_build_input_t min{};
     min.flags = 0;
-    min.target_platform = TA_PLATFORM_LINUX;
-    min.target_arch = TA_ARCH_X86_64;
-    min.target_abi_ver = TA_ABI_VER_V1;
+    min.target_triplet = TA_TRIPLET_LINUX_X86_64_V1;
+    min.cpu_features = nullptr;
     min.library_id = "org.tantalum.testlib";
     min.version_tag = "0.1.0";
     min.exports = &exp_spec;
@@ -422,9 +444,7 @@ void test_tadyn_verify_payload_hash_and_ed25519() {
 
 void test_tadyn_security_rejections() {
     ta_manifest_build_input_t min{};
-    min.target_platform = TA_PLATFORM_LINUX;
-    min.target_arch = TA_ARCH_X86_64;
-    min.target_abi_ver = TA_ABI_VER_V1;
+    min.target_triplet = TA_TRIPLET_LINUX_X86_64_V1;
     min.library_id = "org.tantalum.sec";
     min.version_tag = "0.1.0";
 

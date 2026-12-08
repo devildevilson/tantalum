@@ -379,9 +379,15 @@ ta_status_t ta_verify_tadyn_bytes(const uint8_t *bytes, size_t len,
         if (st != TA_OK) goto fail;
 
         bool hash_ok = (memcmp(exp_view.exec_api_hash, entry->exec_api_hash, TA_HASH_SIZE) == 0);
-        bool prof_ok = (exp_view.header.abi_profile == entry->abi_profile);
+        bool prof_ok = (strcmp(exp_view.header.abi_profile, entry->abi_profile) == 0);
+        bool trip_ok = (strcmp(exp_view.header.target_triplet,
+                               out_result->manifest.header.target_triplet) == 0);
         ta_export_view_free(&exp_view);
 
+        if (!trip_ok) {
+            st = TA_ERR_BAD_TARGET;
+            goto fail;
+        }
         if (!prof_ok) {
             st = TA_ERR_BAD_ABI_PROFILE;
             goto fail;
@@ -486,6 +492,34 @@ ta_status_t ta_verify_tadyn_bytes(const uint8_t *bytes, size_t len,
             st = TA_ERR_SIG_INVALID;
             goto fail;
         }
+        out_result->sig_verified = true;
+    }
+
+    if (opts && opts->trust_store) {
+        if (!found_sig) {
+            st = TA_ERR_SIG_NOT_FOUND;
+            goto fail;
+        }
+        ta_str_slice_t lib_s;
+        if (!ta_strpool_get(&out_result->manifest.strings,
+                            out_result->manifest.header.library_id_str, &lib_s)) {
+            st = TA_ERR_INVALID_INDEX;
+            goto fail;
+        }
+        char lib_id_buf[512];
+        if (lib_s.len >= sizeof(lib_id_buf)) {
+            st = TA_ERR_INVALID_INDEX;
+            goto fail;
+        }
+        memcpy(lib_id_buf, lib_s.ptr, lib_s.len);
+        lib_id_buf[lib_s.len] = '\0';
+
+        st = ta_trust_store_verify_sig(opts->trust_store, lib_id_buf,
+                                       out_result->payload_hash,
+                                       &out_result->sig,
+                                       opts->required_role,
+                                       opts->now_unix);
+        if (st != TA_OK) goto fail;
         out_result->sig_verified = true;
     }
 

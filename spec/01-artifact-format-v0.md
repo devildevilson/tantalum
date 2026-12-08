@@ -13,27 +13,37 @@
 
 ## 1. Триплет и профили `abi(...)`
 
-### 1.1. Триплет цели
+### 1.1. Триплет цели (`target_triplet`)
 
-Триплет имеет вид `<platform>-<arch>-<abi_version>`, для v0 — **`linux-x86_64-v1`**:
+Триплет хранится как **свободная каноническая ASCII-строка фиксированной длины 32 байта (`[u8; 32]`)** с заполнением оставшихся байтов нулями `'\0'` (никакого глобального числового реестра платформ и архитектур не вводится).
 
-| Часть | Значение в `linux-x86_64-v1` | Смысл |
+Правила каноничности фиксированных ASCII-полей (`target_triplet[32]`, `abi_profile[16]`, `target_cc[16]`):
+- строка непуста, состоит только из печатных ASCII-символов `0x21..0x7E` (без пробелов и управляющих символов);
+- все байты начиная с первого `'\0'` до конца поля **обязаны быть `0x00`** (иначе валидатор отклоняет артефакт).
+
+Для основных ОС и архитектур спецификация закрепляет стандартные имена вида `<platform>-<arch>-<abi_version>` (базовый триплет v0 — **`"linux-x86_64-v1"`**):
+
+| Часть стандартного имени | Значение в `linux-x86_64-v1` | Смысл |
 | --- | --- | --- |
-| `platform` | `linux` | Целевая ОС и системное окружение (`ELF64`, `LP64`) |
+| `platform` | `linux` | Целевая ОС и системное окружение (`TAELF` / `ELF64`, `LP64`) |
 | `arch` | `x86_64` | Целевая архитектура процессора (`64-bit`, `little-endian`) |
-| `abi_version` | `v1` | Версия самого ABI языка Tantalum (для будущей расширяемости) |
+| `abi_version` | `v1` | Версия ABI языка Tantalum для данной платформы |
 
-**Набор инструкций CPU** (например, SSE4.2, AVX2 и т. п.) **не входит в ABI-триплет и хеш API**: это свойство кодогенерации конкретного бинарника, если оно не меняет соглашение вызова и layout на публичной границе. Требуемые инструкции конкретного бинарника указываются отдельно в `.ta.manifest` (`cpu_features_required`) для проверки совместимости с железом при загрузке.
+Пользователи и сторонние платформы вправе определять произвольные имена триплетов (например, `"myos-riscv64-v1"` или `"abracadabra777"`), самостоятельно отвечая за их совместимость; парсеры и упаковщики принимают любой валидный ASCII-триплет, а загрузчик сверяет совпадение с триплетом текущей среды исполнения.
+
+**Набор инструкций CPU** (например, `"sse4.2,avx2"`) **не входит в `target_triplet` и хеш API**: это свойство кодогенерации конкретного бинарника, если оно не меняет соглашение вызова и layout на публичной границе. Требуемые инструкции указываются отдельно в `.ta.manifest` строкой `cpu_features_str` (отсортированный список через запятую в `string_pool`, `0` = базовый ISA триплета).
 
 ### 1.2. Профили `abi(...)`
 
-| Профиль | Код (`u8`) | Назначение |
-| --- | --- | --- |
-| `abi(native)` | `0` | Свободная реализация ABI для платформы (по умолчанию для внутренних типов; не образует стабильного кросс-компиляторного контракта) |
-| `abi(std)` | `1` | Стандартизованный ABI между любыми библиотеками Tantalum |
-| `abi(C)` | `2` | C ABI целевой платформы (`System V AMD64 LP64` для `linux-x86_64-v1`) |
+Профиль `abi(...)` хранится как **каноническая ASCII-строка длиной 16 байт (`[u8; 16]`)** с `\0`-заполнением. Стандартные имена:
 
-*(Коды `3..255` зарезервированы для будущих профилей.)*
+| Профиль | Строка (`[u8; 16]`) | Назначение |
+| --- | --- | --- |
+| `abi(native)` | `"native"` | Свободная реализация ABI для платформы (по умолчанию для внутренних типов; **запрещён** для публичного экспорт-блока) |
+| `abi(std)` | `"std"` | Стандартизованный ABI между любыми библиотеками Tantalum |
+| `abi(C)` | `"C"` | C ABI целевой платформы (`System V AMD64 LP64` для `linux-x86_64-v1`) |
+
+*(Сторонние и будущие профили, например `"gpu.std140"` или пользовательские, задаются свободными ASCII-именами без центрального реестра.)*
 
 ### 1.3. Нормализованные правила `linux-x86_64-v1`
 
@@ -116,34 +126,32 @@
 
 ```text
 ManifestHeader {
-    magic                 : [u8; 4] = "TAMN"
-    format_version        : u16     = 1
-    flags                 : u16     // bit0=HAS_INIT, bit1=HAS_FINI, bit2=HAS_TLS, bit3=VERIFIED_MODE
-    target_platform       : u16     // 1 = linux
-    target_arch           : u16     // 1 = x86_64
-    target_abi_ver        : u16     // 1 = v1
-    reserved0             : u16     = 0
-    cpu_features_required : u64     // битовая маска ISA (кодогенерация, не входит в ABI-хеш)
-    library_id_str        : u32     // сквозной ID библиотеки (напр. "org.example.parser")
-    version_tag_str       : u32     // произвольный человекочитаемый тег
-    init_rva              : u64     // RVA явной init() : error (0 = нет)
-    fini_rva              : u64     // RVA явной fini() : error (0 = нет)
-    export_count          : u32     // ExportEntry[]
+    magic                 : [u8; 4]  = "TAMN"
+    format_version        : u16      = 1
+    flags                 : u16      // bit0=HAS_INIT, bit1=HAS_FINI, bit2=HAS_TLS, bit3=VERIFIED_MODE
+    target_triplet        : [u8; 32] // канонический ASCII + '\0'-паддинг, напр. "linux-x86_64-v1"
+    cpu_features_str      : u32      // список требуемых ISA в string_pool (0 = базовый ISA, не входит в ABI-хеш)
+    library_id_str        : u32      // сквозной ID библиотеки (напр. "org.example.parser")
+    version_tag_str       : u32      // произвольный человекочитаемый тег
+    reserved0             : u32      = 0
+    init_rva              : u64      // RVA явной init() : error (0 = нет)
+    fini_rva              : u64      // RVA явной fini() : error (0 = нет)
+    export_count          : u32      // ExportEntry[]
     import_lib_count      : u32
-    import_slot_count     : u32     // число u64-слотов в .ta.import_slots
-    error_slot_count      : u32     // число u32-слотов в .ta.error_slots
-    string_count          : u32     // таблица смещений u32[string_count + 1] + UTF-8 байты
+    import_slot_count     : u32      // число u64-слотов в .ta.import_slots
+    error_slot_count      : u32      // число u32-слотов в .ta.error_slots
+    string_count          : u32      // таблица смещений u32[string_count + 1] + UTF-8 байты
 }
 
 ExportEntry {
-    name_str              : u32     // имя блока (тег), напр. "v1"
-    section_name_str      : u32     // ".ta.export.v1" (0 если is_embedded == 0)
-    abi_profile           : u8      // 0 = native, 1 = std, 2 = C
-    is_embedded           : u8      // 0 = внешний .taexp, 1 = встроенная секция .ta.export.<name>
-    has_compile_layer     : u8      // 0/1
-    reserved              : u8      = 0
-    exec_api_hash         : [u8; 32]// SHA-256 канонического экспорт-блока "TAEX"
-    compile_api_hash      : [u8; 32]// 0..0 если слоя компиляции нет
+    name_str              : u32      // имя блока (тег), напр. "v1"
+    section_name_str      : u32      // ".ta.export.v1" (0 если is_embedded == 0)
+    abi_profile           : [u8; 16] // канонический ASCII + '\0'-паддинг, напр. "std", "C"
+    is_embedded           : u8       // 0 = внешний .taexp, 1 = встроенная секция .ta.export.<name>
+    has_compile_layer     : u8       // 0/1
+    reserved              : u16      = 0
+    exec_api_hash         : [u8; 32] // SHA-256 канонического экспорт-блока "TAEX"
+    compile_api_hash      : [u8; 32] // 0..0 если слоя компиляции нет
 }
 ```
 
@@ -153,19 +161,17 @@ ExportEntry {
 
 ```text
 ExportHeader {
-    magic           : [u8; 4] = "TAEX"
-    format_version  : u16     = 1
-    abi_profile     : u8      // 1 = std, 2 = C (0 = native запрещён для публичного экспорта)
-    reserved        : u8      = 0
-    target_platform : u16     // 1 = linux
-    target_arch     : u16     // 1 = x86_64
-    target_abi_ver  : u16     // 1 = v1
-    target_cc       : u16     // 1 = sysv_amd64
-    dep_api_count   : u32     // DepApiRef[]   (сортировка по api_hash)
-    type_count      : u32     // TypeDef[]     (сортировка по каноническому имени)
-    iface_count     : u32     // IfaceDef[]    (сортировка по имени)
-    fn_count        : u32     // FnDef[]       (сортировка по каноническому имени)
-    pub_error_count : u32     // PubErrorDef[] (сортировка по пути)
+    magic           : [u8; 4]  = "TAEX"
+    format_version  : u16      = 1
+    reserved        : u16      = 0
+    target_triplet  : [u8; 32] // канонический ASCII + '\0'-паддинг, напр. "linux-x86_64-v1"
+    abi_profile     : [u8; 16] // "std", "C", и т.д. ("native" запрещён для публичного экспорта)
+    target_cc       : [u8; 16] // соглашение вызова по умолчанию, напр. "sysv_amd64"
+    dep_api_count   : u32      // DepApiRef[]   (сортировка по api_hash)
+    type_count      : u32      // TypeDef[]     (сортировка по каноническому имени)
+    iface_count     : u32      // IfaceDef[]    (сортировка по имени)
+    fn_count        : u32      // FnDef[]       (сортировка по каноническому имени)
+    pub_error_count : u32      // PubErrorDef[] (сортировка по пути)
     string_count    : u32
 }
 ```
@@ -184,7 +190,7 @@ ExportHeader {
   - `10 = RUNTIME_IFACE`: `iface_idx`, `ownership : u8` (`0=borrow`, `1=unique`, `2=shared`).
   - `11 = EXTERNAL_TYPE`: `dep_api_idx`, `remote_type_name_str`.
 - **`IfaceDef`:** `name_str`, `req_fields[]` (`name_str`, `type_id`, `is_mut`), `req_methods[]` (`name_str`, `receiver_kind`, `params[]`, `ret_type_id`).
-- **`FnDef`:** `name_str`, `calling_conv`, `flags` (`pure`, `unsafe_boundary`, `drop_has_error`), `params[]` (`type_id`, `pass_mode`), `ret_type_id`.
+- **`FnDef`:** `name_str`, `calling_conv_str` (`0` = наследовать `ExportHeader.target_cc`), `flags` (`pure`, `unsafe_boundary`, `drop_has_error`), `reserved : u16 = 0`, `params[]` (`type_id`, `pass_mode`), `ret_type_id`.
 - **`PubErrorDef`:** `path_str` (канонический ключ при `intern` = `(block_name, exec_api_hash, path)`).
 
 ### 5.3. `.ta.bindings`
@@ -303,7 +309,7 @@ SigEntry {
 
 1. **Проверка контейнера (чистые данные):** проверить ELF64-заголовок, границы всех сегментов/секций внутри `bytes`, строгий W^X, отсутствие `DT_INIT`/`INIT_ARRAY`/`FINI_ARRAY`/`IFUNC`/`IRELATIVE`.
 2. **Расчёт `payload_hash` и проверка доверия:** независимо вычислить `payload_hash`, проверить `.ta.sig` по локальному хранилищу доверия, отзывам и `policy` (`Exact` / `Publisher` / `Compatible` / `Local`).
-3. **Проверка `.ta.manifest` и железа:** сверить `target_platform/arch/abi_ver`, `cpu_features_required` с текущим процессором.
+3. **Проверка `.ta.manifest` и железа:** сверить `target_triplet` с триплетом среды исполнения (напр. `"linux-x86_64-v1"`) и `cpu_features_str` с текущим процессором.
 4. **Проверка экспорт-блоков:** для каждого требуемого блока:
    - если `is_embedded == 1`: пересчитать `SHA-256(.ta.export.<name>)` и проверить совпадение с `ExportEntry.exec_api_hash` и ожиданием потребителя;
    - если `is_embedded == 0`: проверить `ExportEntry.exec_api_hash` (защищён подписью в `payload_hash`) и, если передан внешний `.taexp`, сверить его `SHA-256`.

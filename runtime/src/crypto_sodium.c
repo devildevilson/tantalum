@@ -157,6 +157,32 @@ ta_status_t ta_ed25519_verify_artifact(const uint8_t payload_hash[TA_HASH_SIZE],
     return TA_OK;
 }
 
+ta_status_t ta_ed25519_sign_trust(const uint8_t body_hash[TA_HASH_SIZE],
+                                  const uint8_t sk[TA_SECKEY_SIZE],
+                                  uint8_t out_sig[TA_SIG_SIZE]) {
+    if (!body_hash || !sk || !out_sig) return TA_ERR_INVALID_ARG;
+    uint8_t msg[TA_DOMAIN_TRUST_V1_LEN + TA_HASH_SIZE];
+    memcpy(msg, TA_DOMAIN_TRUST_V1, TA_DOMAIN_TRUST_V1_LEN);
+    memcpy(msg + TA_DOMAIN_TRUST_V1_LEN, body_hash, TA_HASH_SIZE);
+    if (crypto_sign_ed25519_detached(out_sig, NULL, msg, sizeof(msg), sk) != 0) {
+        return TA_ERR_SIG_INVALID;
+    }
+    return TA_OK;
+}
+
+ta_status_t ta_ed25519_verify_trust(const uint8_t body_hash[TA_HASH_SIZE],
+                                    const uint8_t pk[TA_PUBKEY_SIZE],
+                                    const uint8_t sig[TA_SIG_SIZE]) {
+    if (!body_hash || !pk || !sig) return TA_ERR_INVALID_ARG;
+    uint8_t msg[TA_DOMAIN_TRUST_V1_LEN + TA_HASH_SIZE];
+    memcpy(msg, TA_DOMAIN_TRUST_V1, TA_DOMAIN_TRUST_V1_LEN);
+    memcpy(msg + TA_DOMAIN_TRUST_V1_LEN, body_hash, TA_HASH_SIZE);
+    if (crypto_sign_ed25519_verify_detached(sig, msg, sizeof(msg), pk) != 0) {
+        return TA_ERR_SIG_INVALID;
+    }
+    return TA_OK;
+}
+
 void ta_hex_encode(const uint8_t *in, size_t in_len, char *out_hex_nul) {
     static const char hex_chars[] = "0123456789abcdef";
     for (size_t i = 0; i < in_len; ++i) {
