@@ -177,5 +177,21 @@ if(TA_BUILD_TOOLS)
           $<TARGET_OBJECTS:budget_alloc_obj>
           "${CMAKE_CURRENT_SOURCE_DIR}/fixtures"
       )
+
+      add_executable(test_stage3_runtime_iface
+        test_stage3_runtime_iface.cpp
+      )
+      target_link_libraries(test_stage3_runtime_iface PRIVATE ta_compiler ta_runtime)
+      target_compile_features(test_stage3_runtime_iface PRIVATE cxx_std_20)
+      target_compile_options(test_stage3_runtime_iface PRIVATE -Wall -Wextra -Wpedantic -Werror)
+      add_dependencies(test_stage3_runtime_iface ta budget_alloc_obj)
+
+      add_test(
+        NAME conformance_stage3_runtime_iface
+        COMMAND test_stage3_runtime_iface
+          $<TARGET_FILE:ta>
+          $<TARGET_OBJECTS:budget_alloc_obj>
+          "${CMAKE_CURRENT_SOURCE_DIR}/fixtures"
+      )
     endif()
 endif()

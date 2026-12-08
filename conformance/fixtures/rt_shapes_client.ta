@@ -1,0 +1,201 @@
+// SPDX-FileCopyrightText: 2026 Tantalum Project Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+// Client library importing `rt_shapes::v1` ONLY via `.taexp` (never sees private `circle` or `rect`),
+// consuming provider's `unique/shared runtime shape` AND passing its own private `triangle` back to provider!
+module rt_client
+
+import sys_alloc::v1 as alloc
+import rt_shapes::v1 as geom
+
+error arena_oom
+
+// Client's OWN private class implementing imported `geom::shape` (`tag` at offset 8!)
+class triangle : geom::shape {
+  dummy : i64
+  tag : i32
+  base : i32
+  height : i32
+
+  fn area(this : self) : i32 {
+    return (this.base * this.height) / 2
+  }
+
+  fn scale(this : mut self, factor : i32) {
+    this.base = this.base * factor
+    this.height = this.height * factor
+  }
+}
+
+// Single-inheritance child interface extending imported `geom::shape`
+interface labeled_shape : geom::shape {
+  label : i32
+  fn get_label(this : self) : i32
+}
+
+class box_labeled : labeled_shape {
+  tag : i32
+  side : i32
+  label : i32
+
+  fn area(this : self) : i32 {
+    return this.side * this.side
+  }
+
+  fn scale(this : mut self, factor : i32) {
+    this.side = this.side * factor
+  }
+
+  fn get_label(this : self) : i32 {
+    return this.label
+  }
+}
+
+class local_arena {
+  buf : array(u8, 1024)
+  offset : usize
+  alloc_count : u64
+  free_count : u64
+
+  fn allocate(this : mut self, size : usize, align : usize) : variant(pointer, error) {
+    v := this.buf.view_mut()
+    base := usize(v.ptr)
+    cur := base + this.offset
+    mask := align - 1
+    aligned := (cur + mask) & (usize(0) - align)
+    next_off := (aligned - base) + size
+    if next_off > 1024 {
+      return arena_oom
+    }
+    this.offset = next_off
+    this.alloc_count = this.alloc_count + 1
+    return pointer(aligned)
+  }
+
+  fn free(this : mut self, ptr : pointer, size : usize, align : usize) : error {
+    this.free_count = this.free_count + 1
+    return error(0)
+  }
+}
+
+export v1 abi(std) {
+  // 1. Provider -> Client `unique runtime geom::shape` + heterogeneous view + private dtors
+  fn test_cross_lib_unique() : i32 {
+    alloc::reset()
+    drops : mut array(i32, 1) = {}
+    dv := drops.view_mut()
+    tri : mut triangle = {0, 3, 10, 4} // area = 20
+
+    do {
+      r1 : mut = geom::make_unique_shape(0, 5, 0, dv) // circle r=5 -> area=75, tag=1
+      r2 : mut = geom::make_unique_shape(1, 3, 4, dv) // rect 3x4 -> area=12, tag=2
+      if r1 is error || r2 is error { return -1 }
+      if alloc::get_live_allocs() != 2 { return -2 }
+
+      if r1 is unique runtime geom::shape {
+        if r2 is unique runtime geom::shape {
+          // Verify dynamic field reads at different offsets + dynamic method calls
+          if r1.tag != 1 || r1.area() != 75 { return -3 }
+          if r2.tag != 2 || r2.area() != 12 { return -4 }
+
+          // Mutate private provider objects directly from client via `unique runtime geom::shape`
+          r1.scale(2)       // r=10 -> area=300
+          r2.scale(3)       // 9x12 -> area=108
+          r2.tag = 7
+          if r1.area() != 300 || r2.area() != 108 || r2.tag != 7 { return -5 }
+
+          // Pass heterogeneous array [provider circle, provider rect, client triangle] to provider!
+          arr : array(runtime geom::shape, 3) = {r1, r2, tri}
+          total := geom::sum_view(arr.view()) // 300 + 108 + 20 = 428
+          if total != 428 { return -6 }
+          if geom::eval_runtime(r2) != 7108 { return -7 }
+        }
+      }
+    }
+    // Both private dtors ran inside provider library AND heap freed cleanly!
+    if drops[0] != 2 { return -8 }
+    if alloc::get_live_allocs() != 0 { return -9 }
+    return 100
+  }
+
+  // 2. Provider -> Client `shared runtime geom::shape` (clone, strong_count, zero refcount churn on borrow)
+  fn test_cross_lib_shared() : i32 {
+    alloc::reset()
+    drops : mut array(i32, 1) = {}
+    dv := drops.view_mut()
+
+    do {
+      rs := geom::make_shared_shape(1, 6, 7, dv) // rect 6x7 -> area=42, tag=2
+      if rs is error { return -20 }
+      if alloc::get_live_allocs() != 1 { return -21 }
+
+      if rs is shared runtime geom::shape {
+        if rs.strong_count() != 1 { return -22 }
+        if rs.tag != 2 || rs.area() != 42 { return -23 }
+
+        do {
+          c1 := rs.clone()
+          if rs.strong_count() != 2 || c1.strong_count() != 2 { return -24 }
+          if alloc::get_live_allocs() != 1 { return -25 }
+
+          // Borrowing `c1` as `runtime geom::shape` into provider must NOT bump refcount!
+          if geom::eval_runtime(c1) != 2042 { return -26 }
+          if rs.strong_count() != 2 { return -27 }
+          if drops[0] != 0 { return -28 }
+        }
+        if rs.strong_count() != 1 { return -29 }
+        if drops[0] != 0 { return -30 }
+      }
+    }
+    if drops[0] != 1 { return -31 }
+    if alloc::get_live_allocs() != 0 { return -32 }
+    return 200
+  }
+
+  // 3. Client -> Provider `runtime geom::shape`, `runtime mut geom::shape`, upcast & `with allocator = arena`
+  fn test_client_to_provider_and_arena() : i32 {
+    alloc::reset()
+    tri : mut triangle = {123, 5, 4, 6} // area = 12, tag = 5
+    if geom::eval_runtime(tri) != 5012 { return -40 }
+
+    // Provider mutates client's private `triangle` through `runtime mut geom::shape`!
+    geom::mutate_runtime(tri, 3, 9) // base=12, height=18 -> area=108, tag=9
+    if tri.tag != 9 || tri.base != 12 || tri.height != 18 || tri.area() != 108 { return -41 }
+    if geom::eval_runtime(tri) != 9108 { return -42 }
+
+    // Upcast `runtime labeled_shape` -> `runtime geom::shape` (single inheritance prefix reuse!)
+    bx : mut box_labeled = {4, 5, 77} // area=25, tag=4, label=77
+    rl : runtime labeled_shape = bx
+    if rl.get_label() != 77 || rl.label != 77 { return -43 }
+    if geom::eval_runtime(rl) != 4025 { return -44 }
+
+    // `unique runtime geom::shape` allocated in local pure-Tantalum arena (zero global allocs!)
+    ar : mut local_arena = {}
+    do {
+      r_ar : variant(unique runtime geom::shape, error) = do_make_in_arena(ar, 8, 5)
+      if r_ar is error { return -45 }
+      if ar.alloc_count != 1 || alloc::get_total_allocs() != 0 { return -46 }
+      if r_ar is unique runtime geom::shape {
+        if geom::eval_runtime(r_ar) != 8020 { return -47 } // tag=8, area=(8*5)/2=20
+      }
+    }
+    if ar.free_count != 1 || alloc::get_total_allocs() != 0 { return -48 }
+
+    return 300
+  }
+
+  fn get_live_allocs() : u64 {
+    return alloc::get_live_allocs()
+  }
+}
+
+fn do_make_in_arena(ar : mut local_arena, b : i32, h : i32) : variant(unique runtime geom::shape, error) {
+  with allocator = ar {
+    u := unique(triangle, {0, 8, b, h})
+    if u is unique triangle {
+      return move u
+    } else {
+      return u
+    }
+  }
+}

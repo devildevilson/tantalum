@@ -73,17 +73,42 @@ typedef struct ta_export_type_info_s {
     uint32_t               *alt_type_ids; /* VARIANT */
     uint32_t                field_count;
     ta_export_field_info_t *fields;
+    uint32_t                iface_idx;    /* RUNTIME_IFACE */
+    uint8_t                 ownership;    /* RUNTIME_IFACE (ta_runtime_iface_ownership_t) */
 } ta_export_type_info_t;
 
+typedef struct ta_export_iface_field_info_s {
+    uint32_t name_str;
+    uint32_t type_id;
+    uint8_t  is_mut;
+} ta_export_iface_field_info_t;
+
+typedef struct ta_export_iface_method_info_s {
+    uint32_t            name_str;
+    uint8_t             receiver_mode;
+    uint32_t            ret_type_id;
+    uint32_t            param_count;
+    ta_fn_param_spec_t *params;
+} ta_export_iface_method_info_t;
+
+typedef struct ta_export_iface_info_s {
+    uint32_t                       name_str;
+    uint32_t                       field_count;
+    ta_export_iface_field_info_t  *fields;
+    uint32_t                       method_count;
+    ta_export_iface_method_info_t *methods;
+} ta_export_iface_info_t;
+
 typedef struct ta_export_view_s {
-    ta_export_header_t     header;
-    uint8_t                exec_api_hash[TA_HASH_SIZE];
-    ta_dep_api_ref_t      *dep_apis;
-    ta_export_type_info_t *types;
-    uint32_t              *iface_name_strs;
-    ta_export_fn_info_t   *fns;
-    uint32_t              *pub_error_strs;
-    ta_strpool_view_t      strings;
+    ta_export_header_t      header;
+    uint8_t                 exec_api_hash[TA_HASH_SIZE];
+    ta_dep_api_ref_t       *dep_apis;
+    ta_export_type_info_t  *types;
+    uint32_t               *iface_name_strs;
+    ta_export_iface_info_t *ifaces;
+    ta_export_fn_info_t    *fns;
+    uint32_t               *pub_error_strs;
+    ta_strpool_view_t       strings;
 } ta_export_view_t;
 
 ta_status_t ta_parse_export_block(const uint8_t *data, size_t len,
@@ -175,12 +200,12 @@ typedef struct ta_type_field_spec_s {
 } ta_type_field_spec_t;
 
 typedef struct ta_type_spec_s {
-    uint8_t                     kind;         /* TA_TYPE_KIND_CLASS, TUPLE, VIEW, or VARIANT */
+    uint8_t                     kind;         /* TA_TYPE_KIND_CLASS, TUPLE, VIEW, VARIANT, UNIQUE, SHARED, RUNTIME_IFACE */
     const char                 *name;
     const char                 *abi_profile;  /* CLASS only: NULL -> inherit header abi */
     uint32_t                    size;
     uint32_t                    align;
-    uint32_t                    elem_type_id; /* VIEW only */
+    uint32_t                    elem_type_id; /* VIEW / UNIQUE / SHARED */
     uint8_t                     is_mut;       /* VIEW only */
     uint8_t                     tag_bytes;    /* VARIANT only (0, 1, 2, 4) */
     uint32_t                    payload_off;  /* VARIANT only */
@@ -188,7 +213,31 @@ typedef struct ta_type_spec_s {
     uint32_t                    alt_count;    /* VARIANT only */
     const ta_type_field_spec_t *fields;
     uint32_t                    field_count;
+    uint32_t                    iface_idx;    /* RUNTIME_IFACE only */
+    uint8_t                     ownership;    /* RUNTIME_IFACE only */
 } ta_type_spec_t;
+
+typedef struct ta_iface_field_spec_s {
+    const char *name;
+    uint32_t    type_id;
+    uint8_t     is_mut;
+} ta_iface_field_spec_t;
+
+typedef struct ta_iface_method_spec_s {
+    const char               *name;
+    uint8_t                   receiver_mode;
+    uint32_t                  ret_type_id;
+    const ta_fn_param_spec_t *params;
+    uint32_t                  param_count;
+} ta_iface_method_spec_t;
+
+typedef struct ta_iface_spec_s {
+    const char                   *name;
+    const ta_iface_field_spec_t  *fields;
+    uint32_t                      field_count;
+    const ta_iface_method_spec_t *methods;
+    uint32_t                      method_count;
+} ta_iface_spec_t;
 
 typedef struct ta_fn_spec_s {
     const char               *name;
@@ -200,15 +249,17 @@ typedef struct ta_fn_spec_s {
 } ta_fn_spec_t;
 
 typedef struct ta_export_build_input_s {
-    const char           *target_triplet; /* e.g. "linux-x86_64-v1" or custom ASCII */
-    const char           *abi_profile;    /* e.g. "std", "C" ("native" forbidden) */
-    const char           *target_cc;      /* e.g. "sysv_amd64" */
-    const ta_type_spec_t *types;
-    uint32_t              type_count;
-    const ta_fn_spec_t   *fns;
-    uint32_t              fn_count;
-    const char *const    *pub_errors;
-    uint32_t              pub_error_count;
+    const char            *target_triplet; /* e.g. "linux-x86_64-v1" or custom ASCII */
+    const char            *abi_profile;    /* e.g. "std", "C" ("native" forbidden) */
+    const char            *target_cc;      /* e.g. "sysv_amd64" */
+    const ta_type_spec_t  *types;
+    uint32_t               type_count;
+    const ta_fn_spec_t    *fns;
+    uint32_t               fn_count;
+    const char *const     *pub_errors;
+    uint32_t               pub_error_count;
+    const ta_iface_spec_t *ifaces;
+    uint32_t               iface_count;
 } ta_export_build_input_t;
 
 /* Builds a strictly canonical TAEX block (sorts strings, fns, errors automatically) */

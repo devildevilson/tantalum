@@ -114,6 +114,7 @@ public:
     build_llvm_types();
     declare_error_slots();
     declare_functions();
+    emit_witness_tables();
 
     for (const auto &sf : sema_.functions) {
       if (sf.is_extern) continue;
@@ -289,6 +290,7 @@ private:
   std::unordered_map<uint32_t, LLVMValueRef> shared_deleters_;
   std::unordered_map<uint64_t, LLVMValueRef> unique_with_deleters_;
   std::unordered_map<uint64_t, LLVMValueRef> shared_with_deleters_;
+  std::unordered_map<uint64_t, LLVMValueRef> witness_globals_;
 
   struct local_slot {
     LLVMValueRef ptr = nullptr;
@@ -339,6 +341,11 @@ private:
   LLVMTypeRef unique_struct_type() {
     LLVMTypeRef elems[2] = {ptr_type(), ptr_type()};
     return LLVMStructTypeInContext(ctx_, elems, 2, 0);
+  }
+
+  LLVMTypeRef unique_runtime_struct_type() {
+    LLVMTypeRef elems[3] = {ptr_type(), ptr_type(), ptr_type()};
+    return LLVMStructTypeInContext(ctx_, elems, 3, 0);
   }
 
   LLVMValueRef get_trap_fn() {
@@ -405,6 +412,11 @@ private:
         case sem_type_kind::view_t:   llvm_types_[i] = view_struct_type(); body_done[i] = true; break;
         case sem_type_kind::unique_t: llvm_types_[i] = unique_struct_type(); body_done[i] = true; break;
         case sem_type_kind::shared_t: llvm_types_[i] = ptr_type(); body_done[i] = true; break;
+        case sem_type_kind::runtime_iface_t:
+          llvm_types_[i] = (t.runtime_own == TA_OWN_UNIQUE) ? unique_runtime_struct_type()
+                                                            : unique_struct_type();
+          body_done[i] = true;
+          break;
         case sem_type_kind::variant_t: {
           // Match SysV AMD64 ABI packing: <=8 bytes in single integer register,
           // 9..16 bytes in two 64-bit registers, >16 bytes as aligned array.
@@ -547,39 +559,117 @@ private:
     }
   }
 
+  void emit_witness_tables() {
+    LLVMTypeRef i32_ty = LLVMInt32TypeInContext(ctx_);
+    LLVMTypeRef i64_ty = LLVMInt64TypeInContext(ctx_);
+    LLVMTypeRef p_ty   = ptr_type();
+
+    for (const auto &w : sema_.witnesses) {
+      const auto &ct = sema_.types[w.class_tid];
+      uint32_t al = ct.align ? ct.align : 1u;
+      uint32_t pay_off = round_up_u32(16u, al);
+      uint32_t flags = ct.drop_has_error ? 1u : 0u;
+
+      LLVMTypeRef f_arr_ty = LLVMArrayType2(i64_ty, w.field_offsets.size());
+      LLVMTypeRef m_arr_ty = LLVMArrayType2(p_ty, w.method_symbols.size());
+      LLVMTypeRef elems_ty[8] = {i32_ty, i32_ty, i32_ty, i32_ty, p_ty, i64_ty, f_arr_ty, m_arr_ty};
+      LLVMTypeRef wty = LLVMStructTypeInContext(ctx_, elems_ty, 8, 0);
+
+      std::vector<LLVMValueRef> f_vals;
+      f_vals.reserve(w.field_offsets.size());
+      for (uint64_t off : w.field_offsets) {
+        f_vals.push_back(LLVMConstInt(i64_ty, off, 0));
+      }
+      std::vector<LLVMValueRef> m_vals;
+      m_vals.reserve(w.method_symbols.size());
+      for (const auto &msym : w.method_symbols) {
+        m_vals.push_back(fn_vals_.at(msym));
+      }
+
+      uint64_t methods_off = 32u + 8u * w.field_offsets.size();
+      LLVMValueRef init_elems[8] = {
+          LLVMConstInt(i32_ty, ct.size, 0),
+          LLVMConstInt(i32_ty, al, 0),
+          LLVMConstInt(i32_ty, pay_off, 0),
+          LLVMConstInt(i32_ty, flags, 0),
+          LLVMConstNull(p_ty),
+          LLVMConstInt(i64_ty, methods_off, 0),
+          LLVMConstArray2(i64_ty, f_vals.empty() ? nullptr : f_vals.data(), f_vals.size()),
+          LLVMConstArray2(p_ty, m_vals.empty() ? nullptr : m_vals.data(), m_vals.size())
+      };
+      LLVMValueRef init = LLVMConstStructInContext(ctx_, init_elems, 8, 0);
+
+      LLVMValueRef gv = LLVMAddGlobal(mod_, wty, w.global_sym.c_str());
+      LLVMSetInitializer(gv, init);
+      LLVMSetLinkage(gv, LLVMPrivateLinkage);
+      LLVMSetAlignment(gv, 8);
+      // Place in .data.rel.ro (RW segment under -z norelro) so R_X86_64_RELATIVE relocs on method_ptrs pass TAELF W^X!
+      LLVMSetSection(gv, ".data.rel.ro");
+
+      uint64_t key = (static_cast<uint64_t>(w.class_tid) << 32) | static_cast<uint64_t>(w.iface_idx);
+      witness_globals_[key] = gv;
+    }
+  }
+
   bool build_exported_taexps(std::vector<emitted_export_block> &out_exps, std::string &out_err) {
     struct block_group {
       std::string abi = "std";
       std::vector<const sem_fn *> fns;
       std::set<uint32_t> user_tids;
+      std::set<uint32_t> user_ifaces;
     };
     std::map<std::string, block_group> blocks;
 
-    auto collect_type_rec = [&](auto &self_rec, uint32_t tid, std::set<uint32_t> &set) -> void {
-      if (tid <= TA_TYPE_BUILTIN_MAX_DEFINED) return;
-      if (set.count(tid)) return;
-      set.insert(tid);
-      const auto &t = sema_.types[tid];
-      if (t.kind == sem_type_kind::view_t || t.kind == sem_type_kind::array_t ||
-          t.kind == sem_type_kind::unique_t || t.kind == sem_type_kind::shared_t) {
-        self_rec(self_rec, t.elem_type_id, set);
-      } else if (t.kind == sem_type_kind::variant_t) {
-        for (uint32_t atid : t.variant_alts) {
-          self_rec(self_rec, atid, set);
-        }
-      } else if (t.kind == sem_type_kind::class_t || t.kind == sem_type_kind::tuple_t) {
-        for (const auto &f : t.fields) {
-          self_rec(self_rec, f.type_id, set);
+    auto collect_iface_rec = [&](auto &self_type, auto &self_iface, uint32_t iidx, block_group &bg) -> void {
+      if (bg.user_ifaces.count(iidx)) return;
+      bg.user_ifaces.insert(iidx);
+      const auto &ifc = sema_.ifaces[iidx];
+      for (const auto &f : ifc.fields) {
+        self_type(self_type, self_iface, f.type_id, bg);
+      }
+      for (const auto &m : ifc.methods) {
+        self_type(self_type, self_iface, m.ret_type, bg);
+        for (uint32_t pt : m.param_types) {
+          self_type(self_type, self_iface, pt, bg);
         }
       }
     };
+
+    auto collect_type_rec = [&](auto &self_type, auto &self_iface, uint32_t tid, block_group &bg) -> void {
+      if (tid <= TA_TYPE_BUILTIN_MAX_DEFINED) return;
+      if (bg.user_tids.count(tid)) return;
+      bg.user_tids.insert(tid);
+      const auto &t = sema_.types[tid];
+      if (t.kind == sem_type_kind::view_t || t.kind == sem_type_kind::array_t ||
+          t.kind == sem_type_kind::unique_t || t.kind == sem_type_kind::shared_t) {
+        self_type(self_type, self_iface, t.elem_type_id, bg);
+      } else if (t.kind == sem_type_kind::runtime_iface_t) {
+        self_iface(self_type, self_iface, t.runtime_iface_idx, bg);
+      } else if (t.kind == sem_type_kind::variant_t) {
+        for (uint32_t atid : t.variant_alts) {
+          self_type(self_type, self_iface, atid, bg);
+        }
+      } else if (t.kind == sem_type_kind::class_t || t.kind == sem_type_kind::tuple_t) {
+        for (const auto &f : t.fields) {
+          self_type(self_type, self_iface, f.type_id, bg);
+        }
+      }
+    };
+
+    for (uint32_t iidx = 0; iidx < sema_.ifaces.size(); ++iidx) {
+      const auto &ifc = sema_.ifaces[iidx];
+      if (!ifc.export_block.empty() && ifc.export_block != "ta_test") {
+        auto &bg = blocks[ifc.export_block];
+        collect_iface_rec(collect_type_rec, collect_iface_rec, iidx, bg);
+      }
+    }
 
     for (uint32_t tid = 0; tid < sema_.types.size(); ++tid) {
       const auto &t = sema_.types[tid];
       if (!t.export_block.empty() && t.export_block != "ta_test") {
         auto &bg = blocks[t.export_block];
         if (!t.abi_profile.empty() && t.abi_profile != "native") bg.abi = t.abi_profile;
-        collect_type_rec(collect_type_rec, tid, bg.user_tids);
+        collect_type_rec(collect_type_rec, collect_iface_rec, tid, bg);
       }
     }
 
@@ -588,13 +678,27 @@ private:
       auto &bg = blocks[sf.export_block];
       if (!sf.export_abi.empty()) bg.abi = sf.export_abi;
       bg.fns.push_back(&sf);
-      collect_type_rec(collect_type_rec, sf.ret_type_id, bg.user_tids);
+      collect_type_rec(collect_type_rec, collect_iface_rec, sf.ret_type_id, bg);
       for (const auto &p : sf.params) {
-        collect_type_rec(collect_type_rec, p.type_id, bg.user_tids);
+        collect_type_rec(collect_type_rec, collect_iface_rec, p.type_id, bg);
       }
     }
 
     for (const auto &[blk_name, bg] : blocks) {
+      // Sort user interfaces canonically by export name -> wire iface_idx = 0..K-1
+      std::vector<std::pair<std::string, uint32_t>> named_ifaces;
+      for (uint32_t iidx : bg.user_ifaces) {
+        const auto &ifc = sema_.ifaces[iidx];
+        std::string ename = ifc.export_name.empty() ? ifc.name : ifc.export_name;
+        named_ifaces.push_back({ename, iidx});
+      }
+      std::sort(named_ifaces.begin(), named_ifaces.end(),
+                [](const auto &a, const auto &b) { return a.first < b.first; });
+      std::unordered_map<uint32_t, uint32_t> local_iface_to_wire;
+      for (size_t i = 0; i < named_ifaces.size(); ++i) {
+        local_iface_to_wire[named_ifaces[i].second] = static_cast<uint32_t>(i);
+      }
+
       // Sort user types canonically by export name -> TypeId = TA_TYPE_USER_BASE + i
       std::vector<std::pair<std::string, uint32_t>> named_types;
       for (uint32_t tid : bg.user_tids) {
@@ -638,6 +742,12 @@ private:
           ts.size = 8;
           ts.align = 8;
           ts.elem_type_id = map_tid(t.elem_type_id);
+        } else if (t.kind == sem_type_kind::runtime_iface_t) {
+          ts.kind = TA_TYPE_KIND_RUNTIME_IFACE;
+          ts.size = t.size;
+          ts.align = 8;
+          ts.iface_idx = local_iface_to_wire.at(t.runtime_iface_idx);
+          ts.ownership = t.runtime_own;
         } else if (t.kind == sem_type_kind::variant_t) {
           auto &as = alt_storage[i];
           as.reserve(t.variant_alts.size());
@@ -666,6 +776,48 @@ private:
           ts.field_count = static_cast<uint32_t>(fs.size());
         }
         type_specs[i] = ts;
+      }
+
+      std::vector<std::vector<ta_iface_field_spec_t>> if_field_storage(named_ifaces.size());
+      std::vector<std::vector<ta_iface_method_spec_t>> if_method_storage(named_ifaces.size());
+      std::vector<std::vector<std::vector<ta_fn_param_spec_t>>> if_mparam_storage(named_ifaces.size());
+      std::vector<ta_iface_spec_t> iface_specs(named_ifaces.size());
+      for (size_t i = 0; i < named_ifaces.size(); ++i) {
+        const auto &ifc = sema_.ifaces[named_ifaces[i].second];
+        auto &ifs = if_field_storage[i];
+        ifs.reserve(ifc.fields.size());
+        for (const auto &f : ifc.fields) {
+          ifs.push_back({f.name.c_str(), map_tid(f.type_id), static_cast<uint8_t>(f.is_mut ? 1 : 0)});
+        }
+        auto &ims = if_method_storage[i];
+        auto &imps = if_mparam_storage[i];
+        ims.reserve(ifc.methods.size());
+        imps.resize(ifc.methods.size());
+        for (size_t m = 0; m < ifc.methods.size(); ++m) {
+          const auto &meth = ifc.methods[m];
+          auto &ps = imps[m];
+          ps.reserve(meth.param_types.size());
+          for (size_t p = 0; p < meth.param_types.size(); ++p) {
+            bool pmut = (p < meth.param_is_mut.size()) && meth.param_is_mut[p];
+            bool pmov = (p < meth.param_is_move.size()) && meth.param_is_move[p];
+            uint8_t pm = pmut ? TA_PASS_MUT_BORROW : (pmov ? TA_PASS_MOVE : TA_PASS_BORROW);
+            ps.push_back({map_tid(meth.param_types[p]), pm});
+          }
+          ta_iface_method_spec_t ms{};
+          ms.name = meth.name.c_str();
+          ms.receiver_mode = meth.receiver_mut ? TA_PASS_MUT_BORROW : TA_PASS_BORROW;
+          ms.ret_type_id = map_tid(meth.ret_type);
+          ms.params = ps.empty() ? nullptr : ps.data();
+          ms.param_count = static_cast<uint32_t>(ps.size());
+          ims.push_back(ms);
+        }
+        ta_iface_spec_t is{};
+        is.name = named_ifaces[i].first.c_str();
+        is.fields = ifs.empty() ? nullptr : ifs.data();
+        is.field_count = static_cast<uint32_t>(ifs.size());
+        is.methods = ims.empty() ? nullptr : ims.data();
+        is.method_count = static_cast<uint32_t>(ims.size());
+        iface_specs[i] = is;
       }
 
       std::vector<std::vector<ta_fn_param_spec_t>> param_storage(bg.fns.size());
@@ -704,6 +856,8 @@ private:
       ein.fn_count = static_cast<uint32_t>(fn_specs.size());
       ein.pub_errors = pub_errs.empty() ? nullptr : pub_errs.data();
       ein.pub_error_count = static_cast<uint32_t>(pub_errs.size());
+      ein.ifaces = iface_specs.empty() ? nullptr : iface_specs.data();
+      ein.iface_count = static_cast<uint32_t>(iface_specs.size());
 
       ta_buf_t ebuf{};
       uint8_t api_hash[TA_HASH_SIZE]{};
@@ -1212,6 +1366,50 @@ private:
         break;
       }
 
+      case sem_type_kind::runtime_iface_t: {
+        if (t.runtime_own == TA_OWN_UNIQUE) {
+          LLVMValueRef uval = LLVMBuildLoad2(builder_, llvm_types_[tid], ptr, "dru.val");
+          LLVMValueRef dptr = LLVMBuildExtractValue(builder_, uval, 0, "dru.ptr");
+          LLVMValueRef del  = LLVMBuildExtractValue(builder_, uval, 1, "dru.del");
+          LLVMValueRef nn = LLVMBuildICmp(builder_, LLVMIntNE, dptr, LLVMConstNull(ptr_type()), "dru.nn");
+          LLVMBasicBlockRef run_bb  = LLVMAppendBasicBlockInContext(ctx_, cur_llvm_fn_, "dru.run");
+          LLVMBasicBlockRef done_bb = LLVMAppendBasicBlockInContext(ctx_, cur_llvm_fn_, "dru.done");
+          LLVMBuildCondBr(builder_, nn, run_bb, done_bb);
+          LLVMPositionBuilderAtEnd(builder_, run_bb);
+          LLVMTypeRef p_ty = ptr_type();
+          LLVMTypeRef dty = LLVMFunctionType(LLVMVoidTypeInContext(ctx_), &p_ty, 1, 0);
+          LLVMBuildCall2(builder_, dty, del, &dptr, 1, "");
+          LLVMBuildBr(builder_, done_bb);
+          LLVMPositionBuilderAtEnd(builder_, done_bb);
+        } else if (t.runtime_own == TA_OWN_SHARED) {
+          LLVMValueRef sval = LLVMBuildLoad2(builder_, llvm_types_[tid], ptr, "drs.val");
+          LLVMValueRef blk = LLVMBuildExtractValue(builder_, sval, 0, "drs.blk");
+          LLVMValueRef nn = LLVMBuildICmp(builder_, LLVMIntNE, blk, LLVMConstNull(ptr_type()), "drs.nn");
+          LLVMBasicBlockRef dec_bb  = LLVMAppendBasicBlockInContext(ctx_, cur_llvm_fn_, "drs.dec");
+          LLVMBasicBlockRef free_bb = LLVMAppendBasicBlockInContext(ctx_, cur_llvm_fn_, "drs.free");
+          LLVMBasicBlockRef done_bb = LLVMAppendBasicBlockInContext(ctx_, cur_llvm_fn_, "drs.done");
+          LLVMBuildCondBr(builder_, nn, dec_bb, done_bb);
+          LLVMPositionBuilderAtEnd(builder_, dec_bb);
+          LLVMTypeRef i64_ty = LLVMInt64TypeInContext(ctx_);
+          LLVMValueRef prev = LLVMBuildAtomicRMW(builder_, LLVMAtomicRMWBinOpSub, blk,
+                                                 LLVMConstInt(i64_ty, 1, 0),
+                                                 LLVMAtomicOrderingAcquireRelease, 0);
+          LLVMSetAlignment(prev, 8);
+          LLVMValueRef is_last = LLVMBuildICmp(builder_, LLVMIntEQ, prev, LLVMConstInt(i64_ty, 1, 0), "drs.last");
+          LLVMBuildCondBr(builder_, is_last, free_bb, done_bb);
+          LLVMPositionBuilderAtEnd(builder_, free_bb);
+          LLVMValueRef off8 = LLVMConstInt(i64_ty, 8, 0);
+          LLVMValueRef del_slot = LLVMBuildGEP2(builder_, LLVMInt8TypeInContext(ctx_), blk, &off8, 1, "drs.dslot");
+          LLVMValueRef del = LLVMBuildLoad2(builder_, ptr_type(), del_slot, "drs.del");
+          LLVMTypeRef p_ty = ptr_type();
+          LLVMTypeRef dty = LLVMFunctionType(LLVMVoidTypeInContext(ctx_), &p_ty, 1, 0);
+          LLVMBuildCall2(builder_, dty, del, &blk, 1, "");
+          LLVMBuildBr(builder_, done_bb);
+          LLVMPositionBuilderAtEnd(builder_, done_bb);
+        }
+        break;
+      }
+
       default:
         break;
     }
@@ -1325,6 +1523,149 @@ private:
     return nullptr;
   }
 
+  LLVMValueRef lookup_witness(uint32_t class_tid, uint32_t iface_idx) {
+    uint64_t key = (static_cast<uint64_t>(class_tid) << 32) | static_cast<uint64_t>(iface_idx);
+    return witness_globals_.at(key);
+  }
+
+  bool emit_runtime_data_and_wit(const expr *rt_e, LLVMValueRef &out_data, LLVMValueRef &out_wit) {
+    uint32_t rtid = cur_einfo_->at(rt_e).type_id;
+    const auto &rt = sema_.types[rtid];
+    LLVMValueRef rv = emit_expr(rt_e);
+    if (!rv) return false;
+    if (rt.runtime_own == TA_OWN_UNIQUE) {
+      out_data = LLVMBuildExtractValue(builder_, rv, 0, "rt.data");
+      out_wit  = LLVMBuildExtractValue(builder_, rv, 2, "rt.wit");
+      return true;
+    }
+    if (rt.runtime_own == TA_OWN_SHARED) {
+      LLVMValueRef blk = LLVMBuildExtractValue(builder_, rv, 0, "rt.blk");
+      out_wit          = LLVMBuildExtractValue(builder_, rv, 1, "rt.wit");
+      LLVMTypeRef i64_ty = LLVMInt64TypeInContext(ctx_);
+      LLVMTypeRef i32_ty = LLVMInt32TypeInContext(ctx_);
+      LLVMValueRef off8 = LLVMConstInt(i64_ty, 8, 0);
+      LLVMValueRef pslot = LLVMBuildGEP2(builder_, LLVMInt8TypeInContext(ctx_), out_wit, &off8, 1, "rt.poff.p");
+      LLVMValueRef poff32 = LLVMBuildLoad2(builder_, i32_ty, pslot, "rt.poff32");
+      LLVMValueRef poff64 = LLVMBuildZExt(builder_, poff32, i64_ty, "rt.poff64");
+      out_data = LLVMBuildGEP2(builder_, LLVMInt8TypeInContext(ctx_), blk, &poff64, 1, "rt.data");
+      return true;
+    }
+    // TA_OWN_BORROW / TA_OWN_MUT_BORROW
+    out_data = LLVMBuildExtractValue(builder_, rv, 0, "rt.data");
+    out_wit  = LLVMBuildExtractValue(builder_, rv, 1, "rt.wit");
+    return true;
+  }
+
+  LLVMValueRef emit_coerce_to_runtime(const expr *src_e, uint32_t actual_tid, uint32_t target_tid) {
+    if (actual_tid == target_tid) return emit_expr(src_e);
+    const auto &at = sema_.types[actual_tid];
+    const auto &et = sema_.types[target_tid];
+    uint32_t ti = et.runtime_iface_idx;
+    uint8_t town = et.runtime_own;
+
+    auto pack2 = [&](LLVMValueRef a, LLVMValueRef b) -> LLVMValueRef {
+      LLVMValueRef v = LLVMGetUndef(unique_struct_type());
+      v = LLVMBuildInsertValue(builder_, v, a, 0, "rt.f0");
+      v = LLVMBuildInsertValue(builder_, v, b, 1, "rt.f1");
+      return v;
+    };
+    auto pack3 = [&](LLVMValueRef a, LLVMValueRef b, LLVMValueRef c) -> LLVMValueRef {
+      LLVMValueRef v = LLVMGetUndef(unique_runtime_struct_type());
+      v = LLVMBuildInsertValue(builder_, v, a, 0, "rtu.f0");
+      v = LLVMBuildInsertValue(builder_, v, b, 1, "rtu.f1");
+      v = LLVMBuildInsertValue(builder_, v, c, 2, "rtu.f2");
+      return v;
+    };
+
+    if (town == TA_OWN_BORROW || town == TA_OWN_MUT_BORROW) {
+      if (at.kind == sem_type_kind::class_t) {
+        uint32_t ltid = 0;
+        LLVMValueRef dptr = emit_lvalue_ptr(src_e, ltid);
+        if (!dptr) {
+          LLVMValueRef oval = emit_expr(src_e);
+          if (!oval) return nullptr;
+          dptr = create_entry_alloca(actual_tid, "rt.tmp");
+          LLVMBuildStore(builder_, oval, dptr);
+        }
+        return pack2(dptr, lookup_witness(actual_tid, ti));
+      }
+      if (at.kind == sem_type_kind::unique_t) {
+        LLVMValueRef uval = emit_expr(src_e);
+        if (!uval) return nullptr;
+        return pack2(LLVMBuildExtractValue(builder_, uval, 0, "u.p"),
+                     lookup_witness(at.elem_type_id, ti));
+      }
+      if (at.kind == sem_type_kind::shared_t) {
+        LLVMValueRef blk = emit_expr(src_e);
+        if (!blk) return nullptr;
+        LLVMValueRef off_v = LLVMConstInt(LLVMInt64TypeInContext(ctx_), at.shared_payload_off, 0);
+        LLVMValueRef dptr = LLVMBuildGEP2(builder_, LLVMInt8TypeInContext(ctx_), blk, &off_v, 1, "s.p");
+        return pack2(dptr, lookup_witness(at.elem_type_id, ti));
+      }
+      if (at.kind == sem_type_kind::runtime_iface_t) {
+        LLVMValueRef dptr = nullptr, wptr = nullptr;
+        if (!emit_runtime_data_and_wit(src_e, dptr, wptr)) return nullptr;
+        return pack2(dptr, wptr);
+      }
+    }
+
+    if (town == TA_OWN_UNIQUE) {
+      if (at.kind == sem_type_kind::unique_t) {
+        LLVMValueRef uval = emit_expr(src_e);
+        if (!uval) return nullptr;
+        return pack3(LLVMBuildExtractValue(builder_, uval, 0, "u.p"),
+                     LLVMBuildExtractValue(builder_, uval, 1, "u.d"),
+                     lookup_witness(at.elem_type_id, ti));
+      }
+      if (at.kind == sem_type_kind::runtime_iface_t && at.runtime_own == TA_OWN_UNIQUE) {
+        return emit_expr(src_e); // prefix witness reuse
+      }
+    }
+
+    if (town == TA_OWN_SHARED) {
+      if (at.kind == sem_type_kind::shared_t) {
+        LLVMValueRef blk = emit_expr(src_e);
+        if (!blk) return nullptr;
+        return pack2(blk, lookup_witness(at.elem_type_id, ti));
+      }
+      if (at.kind == sem_type_kind::runtime_iface_t && at.runtime_own == TA_OWN_SHARED) {
+        return emit_expr(src_e); // prefix witness reuse
+      }
+    }
+
+    return emit_expr(src_e);
+  }
+
+  LLVMValueRef emit_expr_coerced(const expr *src_e, uint32_t expected_tid) {
+    uint32_t actual_tid = cur_einfo_->at(src_e).type_id;
+    if (actual_tid == expected_tid) return emit_expr(src_e);
+    const auto &et = sema_.types[expected_tid];
+    if (et.kind == sem_type_kind::runtime_iface_t) {
+      return emit_coerce_to_runtime(src_e, actual_tid, expected_tid);
+    }
+    if (et.kind == sem_type_kind::variant_t) {
+      // Exact match first
+      for (uint32_t atid : et.variant_alts) {
+        if (atid == actual_tid) {
+          LLVMValueRef v = emit_expr(src_e);
+          if (!v) return nullptr;
+          return maybe_wrap_variant(v, actual_tid, expected_tid);
+        }
+      }
+      // Coercible runtime_iface_t alternative
+      for (uint32_t atid : et.variant_alts) {
+        if (sema_.types[atid].kind == sem_type_kind::runtime_iface_t) {
+          LLVMValueRef cv = emit_coerce_to_runtime(src_e, actual_tid, atid);
+          if (!cv) return nullptr;
+          return maybe_wrap_variant(cv, atid, expected_tid);
+        }
+      }
+    }
+    LLVMValueRef v = emit_expr(src_e);
+    if (!v) return nullptr;
+    return maybe_wrap_variant(v, actual_tid, expected_tid);
+  }
+
   bool emit_function_body(const sem_fn &sf) {
     cur_fn_ = &sf;
     cur_llvm_fn_ = fn_vals_.at(sf.elf_symbol);
@@ -1412,6 +1753,16 @@ private:
     }
     if (e->kind == expr_kind::field) {
       auto ei = cur_einfo_->at(e);
+      if (ei.is_runtime_field) {
+        LLVMValueRef dptr = nullptr, wptr = nullptr;
+        if (!emit_runtime_data_and_wit(e->lhs.get(), dptr, wptr)) return nullptr;
+        LLVMTypeRef i64_ty = LLVMInt64TypeInContext(ctx_);
+        LLVMValueRef off_pos = LLVMConstInt(i64_ty, 32u + 8u * ei.field_index, 0);
+        LLVMValueRef off_slot = LLVMBuildGEP2(builder_, LLVMInt8TypeInContext(ctx_), wptr, &off_pos, 1, "rf.off.p");
+        LLVMValueRef byte_off = LLVMBuildLoad2(builder_, i64_ty, off_slot, "rf.off");
+        out_tid = ei.type_id;
+        return LLVMBuildGEP2(builder_, LLVMInt8TypeInContext(ctx_), dptr, &byte_off, 1, "rf.ptr");
+      }
       if (ei.is_smart_deref) {
         LLVMValueRef pptr = emit_smart_payload_ptr(e->lhs.get());
         if (!pptr) return nullptr;
@@ -1462,9 +1813,8 @@ private:
     switch (s->kind) {
       case stmt_kind::var_decl: {
         uint32_t tid = cur_sinfo_->at(s).var_type_id;
-        LLVMValueRef val = emit_expr(s->expr1.get());
+        LLVMValueRef val = emit_expr_coerced(s->expr1.get(), tid);
         if (!val) return false;
-        val = maybe_wrap_variant(val, cur_einfo_->at(s->expr1.get()).type_id, tid);
         LLVMValueRef slot = create_entry_alloca(tid, s->name);
         LLVMBuildStore(builder_, val, slot);
         register_owned_local(s->name, slot, tid);
@@ -1496,9 +1846,8 @@ private:
         if (s->assign_op == token_kind::eq && s->expr1->kind == expr_kind::ident) {
           auto ls = lookup_local(s->expr1->text);
           if (ls.ptr && ls.alive_flag) {
-            LLVMValueRef rval = emit_expr(s->expr2.get());
+            LLVMValueRef rval = emit_expr_coerced(s->expr2.get(), ls.tid);
             if (!rval) return false;
-            rval = maybe_wrap_variant(rval, cur_einfo_->at(s->expr2.get()).type_id, ls.tid);
             emit_drop_checked({ls.ptr, ls.tid, ls.alive_flag});
             LLVMBuildStore(builder_, rval, ls.ptr);
             LLVMBuildStore(builder_, LLVMConstInt(LLVMInt1TypeInContext(ctx_), 1, 0), ls.alive_flag);
@@ -1508,9 +1857,8 @@ private:
         uint32_t ltid = 0;
         LLVMValueRef lptr = emit_lvalue_ptr(s->expr1.get(), ltid);
         if (!lptr) { err_ = "failed to emit lvalue address"; return false; }
-        LLVMValueRef rval = emit_expr(s->expr2.get());
+        LLVMValueRef rval = emit_expr_coerced(s->expr2.get(), ltid);
         if (!rval) return false;
-        rval = maybe_wrap_variant(rval, cur_einfo_->at(s->expr2.get()).type_id, ltid);
         if (s->assign_op != token_kind::eq) {
           LLVMValueRef cur_v = LLVMBuildLoad2(builder_, llvm_types_[ltid], lptr, "lhs_cur");
           sem_type_kind k = sema_.types[ltid].kind;
@@ -1548,9 +1896,8 @@ private:
           emit_scope_drops(0);
           emit_ret_merging_drop_err(nullptr, cur_fn_->ret_type_id);
         } else {
-          LLVMValueRef v = emit_expr(s->expr1.get());
+          LLVMValueRef v = emit_expr_coerced(s->expr1.get(), cur_fn_->ret_type_id);
           if (!v) return false;
-          v = maybe_wrap_variant(v, cur_einfo_->at(s->expr1.get()).type_id, cur_fn_->ret_type_id);
           emit_scope_drops(0);
           emit_ret_merging_drop_err(v, cur_fn_->ret_type_id);
         }
@@ -2015,20 +2362,19 @@ private:
         const auto &dt = sema_.types[ei.type_id];
         LLVMValueRef agg = LLVMGetUndef(lty);
         for (size_t i = 0; i < e->elems.size(); ++i) {
-          LLVMValueRef ev = emit_expr(e->elems[i].get());
-          if (!ev) return nullptr;
           uint32_t exp_etid = (dt.kind == sem_type_kind::array_t)
                                   ? dt.elem_type_id
                                   : (i < dt.fields.size() ? dt.fields[i].type_id
                                                           : cur_einfo_->at(e->elems[i].get()).type_id);
-          ev = maybe_wrap_variant(ev, cur_einfo_->at(e->elems[i].get()).type_id, exp_etid);
+          LLVMValueRef ev = emit_expr_coerced(e->elems[i].get(), exp_etid);
+          if (!ev) return nullptr;
           agg = LLVMBuildInsertValue(builder_, agg, ev, static_cast<unsigned>(i), "ins");
         }
         return agg;
       }
 
       case expr_kind::field: {
-        if (ei.is_smart_deref) {
+        if (ei.is_smart_deref || ei.is_runtime_field) {
           uint32_t ftid = 0;
           LLVMValueRef fptr = emit_lvalue_ptr(e, ftid);
           if (!fptr) return nullptr;
@@ -2184,18 +2530,26 @@ private:
           return LLVMBuildLoad2(builder_, llvm_types_[ei.target_elem_tid], pptr, "sp.get");
         }
         if (ei.builtin == expr_builtin_op::shared_clone) {
-          LLVMValueRef blk = emit_expr(e->lhs->lhs.get());
-          if (!blk) return nullptr;
+          uint32_t stid = cur_einfo_->at(e->lhs->lhs.get()).type_id;
+          LLVMValueRef sval = emit_expr(e->lhs->lhs.get());
+          if (!sval) return nullptr;
+          LLVMValueRef blk = (sema_.types[stid].kind == sem_type_kind::runtime_iface_t)
+                                 ? LLVMBuildExtractValue(builder_, sval, 0, "rs.blk")
+                                 : sval;
           LLVMTypeRef i64_ty = LLVMInt64TypeInContext(ctx_);
           LLVMValueRef rmw = LLVMBuildAtomicRMW(builder_, LLVMAtomicRMWBinOpAdd, blk,
                                                 LLVMConstInt(i64_ty, 1, 0),
                                                 LLVMAtomicOrderingMonotonic, 0);
           LLVMSetAlignment(rmw, 8);
-          return blk;
+          return sval;
         }
         if (ei.builtin == expr_builtin_op::shared_strong_count) {
-          LLVMValueRef blk = emit_expr(e->lhs->lhs.get());
-          if (!blk) return nullptr;
+          uint32_t stid = cur_einfo_->at(e->lhs->lhs.get()).type_id;
+          LLVMValueRef sval = emit_expr(e->lhs->lhs.get());
+          if (!sval) return nullptr;
+          LLVMValueRef blk = (sema_.types[stid].kind == sem_type_kind::runtime_iface_t)
+                                 ? LLVMBuildExtractValue(builder_, sval, 0, "rs.blk")
+                                 : sval;
           LLVMValueRef ld = LLVMBuildLoad2(builder_, LLVMInt64TypeInContext(ctx_), blk, "s.cnt");
           LLVMSetAlignment(ld, 8);
           LLVMSetOrdering(ld, LLVMAtomicOrderingAcquire);
@@ -2209,11 +2563,10 @@ private:
           uint32_t owner_tid = ret_vt.variant_alts[0];
           uint32_t err_tid   = ret_vt.variant_alts[1];
 
-          LLVMValueRef init_val = emit_expr(e->elems[1].get());
+          LLVMValueRef init_val = (et.kind != sem_type_kind::unit)
+                                      ? emit_expr_coerced(e->elems[1].get(), elem_tid)
+                                      : nullptr;
           if (!init_val && et.kind != sem_type_kind::unit) return nullptr;
-          if (init_val) {
-            init_val = maybe_wrap_variant(init_val, cur_einfo_->at(e->elems[1].get()).type_id, elem_tid);
-          }
 
           uint64_t alloc_sz = 0, alloc_al = 0;
           uint32_t uw_hdr_off = 0, sw_ctx_off = 0;
@@ -2388,6 +2741,61 @@ private:
           return src;
         }
 
+        // Dynamic method dispatch on `runtime I` / `runtime mut I` / `unique runtime I` / `shared runtime I`
+        if (ei.is_runtime_method) {
+          LLVMValueRef dptr = nullptr, wptr = nullptr;
+          if (!emit_runtime_data_and_wit(e->lhs->lhs.get(), dptr, wptr)) return nullptr;
+          const auto &ifc = sema_.ifaces[ei.runtime_iface_idx];
+          const auto &meth = ifc.methods[ei.field_index];
+
+          std::vector<LLVMValueRef> args;
+          std::vector<LLVMTypeRef> ptypes;
+          std::vector<std::pair<LLVMValueRef, uint32_t>> temp_drops;
+          args.push_back(dptr);
+          ptypes.push_back(ptr_type());
+
+          for (size_t k = 0; k < ei.runtime_arg_indices.size(); ++k) {
+            uint32_t aidx = ei.runtime_arg_indices[k];
+            uint32_t pt = meth.param_types[k];
+            bool pass_mut = (k < ei.runtime_arg_is_mut.size()) && ei.runtime_arg_is_mut[k];
+            if (pass_mut) {
+              ptypes.push_back(ptr_type());
+              uint32_t ltid = 0;
+              LLVMValueRef aptr = emit_lvalue_ptr(e->elems[aidx].get(), ltid);
+              if (!aptr) {
+                LLVMValueRef av = emit_expr_coerced(e->elems[aidx].get(), pt);
+                if (!av) return nullptr;
+                aptr = create_entry_alloca(pt, "tmp_rt_arg");
+                LLVMBuildStore(builder_, av, aptr);
+                if (sema_.types[pt].needs_drop) temp_drops.push_back({aptr, pt});
+              }
+              args.push_back(aptr);
+            } else {
+              ptypes.push_back(llvm_types_[pt]);
+              LLVMValueRef av = emit_expr_coerced(e->elems[aidx].get(), pt);
+              if (!av) return nullptr;
+              args.push_back(av);
+            }
+          }
+
+          LLVMTypeRef i64_ty = LLVMInt64TypeInContext(ctx_);
+          LLVMValueRef off24 = LLVMConstInt(i64_ty, 24u, 0);
+          LLVMValueRef moff_p = LLVMBuildGEP2(builder_, LLVMInt8TypeInContext(ctx_), wptr, &off24, 1, "rm.moff.p");
+          LLVMValueRef m_base = LLVMBuildLoad2(builder_, i64_ty, moff_p, "rm.mbase");
+          LLVMValueRef m_pos = LLVMBuildAdd(builder_, m_base, LLVMConstInt(i64_ty, 8u * ei.field_index, 0), "rm.pos");
+          LLVMValueRef m_slot = LLVMBuildGEP2(builder_, LLVMInt8TypeInContext(ctx_), wptr, &m_pos, 1, "rm.slot");
+          LLVMValueRef fn_ptr = LLVMBuildLoad2(builder_, ptr_type(), m_slot, "rm.fn");
+          LLVMTypeRef fty = LLVMFunctionType(llvm_types_[meth.ret_type],
+                                             ptypes.data(), static_cast<unsigned>(ptypes.size()), 0);
+          const char *res_name = (sema_.types[ei.type_id].kind == sem_type_kind::unit) ? "" : "rcall";
+          LLVMValueRef call_ret = LLVMBuildCall2(builder_, fty, fn_ptr,
+                                                 args.data(), static_cast<unsigned>(args.size()), res_name);
+          for (size_t i = temp_drops.size(); i > 0; --i) {
+            emit_drop_in_place(temp_drops[i - 1].first, temp_drops[i - 1].second, fn_drop_err_slot_);
+          }
+          return call_ret;
+        }
+
         // Method or free function call (uses runtime_arg_indices to omit `type`/`const` args!)
         std::vector<LLVMValueRef> args;
         std::vector<std::pair<LLVMValueRef, uint32_t>> temp_drops;
@@ -2445,12 +2853,11 @@ private:
             }
             args.push_back(aptr);
           } else {
-            LLVMValueRef av = emit_expr(e->elems[aidx].get());
+            uint32_t exp_pt = (callee_sem && (p_offset + k) < callee_sem->params.size())
+                                  ? callee_sem->params[p_offset + k].type_id
+                                  : cur_einfo_->at(e->elems[aidx].get()).type_id;
+            LLVMValueRef av = emit_expr_coerced(e->elems[aidx].get(), exp_pt);
             if (!av) return nullptr;
-            if (callee_sem && (p_offset + k) < callee_sem->params.size()) {
-              av = maybe_wrap_variant(av, cur_einfo_->at(e->elems[aidx].get()).type_id,
-                                      callee_sem->params[p_offset + k].type_id);
-            }
             args.push_back(av);
           }
         }

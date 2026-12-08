@@ -131,9 +131,10 @@ typedef enum ta_type_kind_e {
 
 /* runtime I ownership kind */
 typedef enum ta_runtime_iface_ownership_e {
-    TA_OWN_BORROW = 0u,
-    TA_OWN_UNIQUE = 1u,
-    TA_OWN_SHARED = 2u
+    TA_OWN_BORROW     = 0u,
+    TA_OWN_UNIQUE     = 1u,
+    TA_OWN_SHARED     = 2u,
+    TA_OWN_MUT_BORROW = 3u
 } ta_runtime_iface_ownership_t;
 
 /* Parameter / receiver pass mode */

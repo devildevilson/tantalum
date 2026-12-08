@@ -1,0 +1,110 @@
+// SPDX-FileCopyrightText: 2026 Tantalum Project Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+// Provider library exporting `interface shape` and factories returning `unique/shared runtime shape`
+// backed by PRIVATE abi(native) classes with deliberately different field layouts!
+module rt_shapes
+
+import sys_alloc::v1 as alloc
+
+export v1 abi(std) {
+  interface shape {
+    tag : i32
+    fn area(this : self) : i32
+    fn scale(this : mut self, factor : i32)
+  }
+}
+
+// Private class 1: `tag` is at offset 4 (after `radius`)
+class circle : shape {
+  radius : i32
+  tag : i32
+  drops : view(mut i32)
+
+  fn area(this : self) : i32 {
+    return 3 * this.radius * this.radius
+  }
+
+  fn scale(this : mut self, factor : i32) {
+    this.radius = this.radius * factor
+  }
+
+  dtor(this : mut self) {
+    this.drops[0] = this.drops[0] + 1
+  }
+}
+
+// Private class 2: `tag` is at offset 16 (after `w`, `h`, `pad`)
+class rect : shape {
+  w : i32
+  h : i32
+  pad : i64
+  tag : i32
+  drops : view(mut i32)
+
+  fn area(this : self) : i32 {
+    return this.w * this.h
+  }
+
+  fn scale(this : mut self, factor : i32) {
+    this.w = this.w * factor
+    this.h = this.h * factor
+  }
+
+  dtor(this : mut self) {
+    this.drops[0] = this.drops[0] + 1
+  }
+}
+
+export v1 abi(std) {
+  fn make_unique_shape(kind : i32, a : i32, b : i32, drops : view(mut i32)) : variant(unique runtime shape, error) {
+    if kind == 0 {
+      r := unique(circle, {a, 1, drops})
+      if r is unique circle {
+        return move r
+      } else {
+        return r
+      }
+    }
+    r := unique(rect, {a, b, 0, 2, drops})
+    if r is unique rect {
+      return move r
+    } else {
+      return r
+    }
+  }
+
+  fn make_shared_shape(kind : i32, a : i32, b : i32, drops : view(mut i32)) : variant(shared runtime shape, error) {
+    if kind == 0 {
+      r := shared(circle, {a, 1, drops})
+      if r is shared circle {
+        return move r
+      } else {
+        return r
+      }
+    }
+    r := shared(rect, {a, b, 0, 2, drops})
+    if r is shared rect {
+      return move r
+    } else {
+      return r
+    }
+  }
+
+  fn eval_runtime(s : runtime shape) : i32 {
+    return s.tag * 1000 + s.area()
+  }
+
+  fn mutate_runtime(s : runtime mut shape, factor : i32, new_tag : i32) {
+    s.scale(factor)
+    s.tag = new_tag
+  }
+
+  fn sum_view(xs : view(runtime shape)) : i32 {
+    acc : mut = 0
+    for s in xs {
+      acc = acc + s.area()
+    }
+    return acc
+  }
+}

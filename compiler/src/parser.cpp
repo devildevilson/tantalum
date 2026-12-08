@@ -519,6 +519,12 @@ private:
       t->args.push_back(parse_type());
       return t;
     }
+    if (match(token_kind::kw_runtime)) {
+      t->kind = type_expr_kind::runtime_iface;
+      if (match(token_kind::kw_mut)) t->is_mut = true;
+      t->args.push_back(parse_type());
+      return t;
+    }
     if (match(token_kind::lbrace)) {
       t->kind = type_expr_kind::tuple;
       if (!check(token_kind::rbrace)) {
@@ -976,7 +982,8 @@ private:
       e->target_type = parse_type();
       return e;
     }
-    if (check(token_kind::kw_view) || check(token_kind::kw_array) || check(token_kind::kw_variant)) {
+    if (check(token_kind::kw_view) || check(token_kind::kw_array) ||
+        check(token_kind::kw_variant) || check(token_kind::kw_runtime)) {
       auto e = std::make_unique<expr>();
       e->kind = expr_kind::type_value;
       e->loc = loc;

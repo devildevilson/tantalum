@@ -176,7 +176,18 @@ class rect abi(std) : has_xy {
   - Конструирование в куче всегда явное и возвращает `variant`: `unique(T, init) : variant(unique T, error)` и `shared(T, init) : variant(shared T, error)`.
 - **Сервис аллокатора и локальная подмена (`with`):**
   - Базовый аллокатор модуля — обычный библиотечный сервис (`allocate(size : usize, align : usize) : variant(pointer, error)`, `free(ptr : pointer, size : usize, align : usize) : error`), подменяемый через `ta link --bind` и `ta_lib_open`. При `free != 0` (`double_free`/порча) RAII-обёртка немедленно переходит в диагностическую аварию (`trap`), не навешивая `drop_effect = error` на `unique T`.
-  - Для локальной подмены на участок кода (Шаг 4Б) фиксируется универсальный синтаксис `with <service> = <impl> { ... }` (например `with allocator = my_arena { ... }`, а в дальнейшем и другие сервисы: `clock`, `logger`, `fs`).
+  - Для локальной подмены на участок кода используется универсальный синтаксис `with <service> = <impl> { ... }` (в v0: `with allocator = my_arena { ... }`; в дальнейшем также `clock`, `logger`, `fs`).
+
+### 6.6. Явный полиморфизм `runtime I` (без `virtual` внутри классов)
+- Классы не содержат скрытых указателей vtable. Динамическая диспетчеризация включается **явно** через тип `runtime I` (и владеющие формы `unique runtime I`, `shared runtime I`):
+  - **`runtime I` / `runtime mut I`** (16 байт в `abi(std)`): `{ data_ptr : pointer, witness : pointer }`. Заимствованный толстый указатель; `runtime I` допускает чтение полей и вызов `this : self` методов, `runtime mut I` также разрешает запись полей и `this : mut self` методы (безопасно сужается до `runtime I`).
+  - **`unique runtime I`** (24 байта в `abi(std)`): `{ data_ptr : pointer, deleter : pointer, witness : pointer }`. Единственный владелец с сохранением исходного `deleter` (работает и с базовым аллокатором, и с `with allocator = arena`, и через границы библиотек).
+  - **`shared runtime I`** (16 байт в `abi(std)`): `{ blk_ptr : pointer, witness : pointer }`. Разделяемое владение на том же едином блоке `[strong_count | deleter | T]`; поддерживает `.clone()` и `.strong_count()`, доступ к `T` строго неизменяемый.
+- **Каноническая таблица свидетельства `WitnessTable(T, I)` (стабильна между библиотеками):**
+  - Заголовок (32 байта): `{ size : u32, align : u32, shared_payload_off : u32, flags : u32, type_meta : pointer, methods_off : u64 }`.
+  - Далее (со смещения `32`) `field_offsets : [u64; F]` — байтовые смещения полей развёрнутого контракта `I` внутри конкретного класса `T` (прямой доступ к адресу поля за `ptr + offset` без косвенного вызова, поддерживает и чтение, и запись).
+  - Далее (со смещения `methods_off`) `method_ptrs : [pointer; M]` — прямые указатели на нативные входы методов `T` (так как `this` передаётся как `pointer`, обёртки-thunks не требуются; отдельное поле `methods_off` сохраняет префиксную совместимость при upcast `runtime J -> runtime I` даже если `J` добавляет новые поля).
+- **Межбиблиотечная совместимость:** интерфейсы, объявленные внутри `export v1 { interface I { ... } }`, записываются в `IfaceDef[]` канонического `.taexp` (и входят в `exec_api_hash`). Библиотека-поставщик может возвращать `unique runtime I` / `shared runtime I` от своих приватных (`abi(native)`) классов, а библиотека-клиент — передавать в функции поставщика `runtime I` / `runtime mut I` от своих собственных приватных классов.
 
 ## 7. Управление потоком и встроенные тесты (`ta test`)
 
@@ -202,6 +213,7 @@ test "addition works" {
 2. **Шаблоны и `view(T)` / `view(mut T)` (готово):** `any`, `type`, `const`, интерфейсы, `if const ... is ...`, шаблонные классы/интерфейсы/`impl`, однородные кортежи `.view()`, `array(T, N)`, `unsafe_view`.
 3. **Вариативные шаблоны и `variant(T, error)` (готово):** `vatypes`, `vaargs`, `args`, `for const`, типизированный `variant(...)`, `match` / `if res is T`, декларации `error` с эмиссией `.ta.errors`/`.ta.error_slots`.
 4. **Владение, деструкторы и аллокатор (готово):** `dtor()` / `dtor() : error` с транзитивным `drop_effect`, `move`, `unique T`, `shared T`, сервисный аллокатор (`ta link --bind`) и локальная подмена `with allocator = impl { ... }`.
+5. **Явный полиморфизм `runtime I` (готово):** `runtime I` / `runtime mut I`, `unique runtime I`, `shared runtime I`, `WitnessTable` и экспорт/импорт `IfaceDef[]` в `.taexp`.
 
 ### 8.2. Запланированные возможности языка
 - **Единый `import путь as alias`:** поиск по корневым папкам от сборщика (начиная с системных) с авторазрешением `export`-блока или `namespace`.

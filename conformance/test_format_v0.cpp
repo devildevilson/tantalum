@@ -237,11 +237,11 @@ void test_taex_canonical_roundtrip() {
 
     ta_export_build_input_t in_a{
         TA_TRIPLET_LINUX_X86_64_V1, TA_ABI_PROFILE_STD, TA_CC_SYSV_AMD64,
-        nullptr, 0, fns_a, 2, errs_a, 2
+        nullptr, 0, fns_a, 2, errs_a, 2, nullptr, 0
     };
     ta_export_build_input_t in_b{
         TA_TRIPLET_LINUX_X86_64_V1, TA_ABI_PROFILE_STD, TA_CC_SYSV_AMD64,
-        nullptr, 0, fns_b, 2, errs_b, 2
+        nullptr, 0, fns_b, 2, errs_b, 2, nullptr, 0
     };
 
     ta_buf_t buf_a{}, buf_b{};
@@ -276,7 +276,7 @@ void test_taex_negative_cases() {
     {
         ta_export_build_input_t custom_in{
             "abracadabra777", "gpu.std140", "my_fastcc",
-            nullptr, 0, nullptr, 0, nullptr, 0
+            nullptr, 0, nullptr, 0, nullptr, 0, nullptr, 0
         };
         ta_buf_t cbuf{};
         CHECK_EQ(ta_build_export_block(&custom_in, &cbuf, nullptr), TA_OK);
@@ -291,7 +291,7 @@ void test_taex_negative_cases() {
 
     ta_export_build_input_t in{
         TA_TRIPLET_LINUX_X86_64_V1, TA_ABI_PROFILE_STD, TA_CC_SYSV_AMD64,
-        nullptr, 0, nullptr, 0, nullptr, 0
+        nullptr, 0, nullptr, 0, nullptr, 0, nullptr, 0
     };
     ta_buf_t buf{};
     CHECK_EQ(ta_build_export_block(&in, &buf, nullptr), TA_OK);
@@ -325,7 +325,7 @@ void test_tadyn_verify_payload_hash_and_ed25519() {
     ta_fn_spec_t fn{"hello", nullptr, TA_FN_FLAG_PURE, TA_TYPE_U32, nullptr, 0};
     ta_export_build_input_t ein{
         TA_TRIPLET_LINUX_X86_64_V1, TA_ABI_PROFILE_STD, TA_CC_SYSV_AMD64,
-        nullptr, 0, &fn, 1, nullptr, 0
+        nullptr, 0, &fn, 1, nullptr, 0, nullptr, 0
     };
     ta_buf_t taex{};
     uint8_t api_hash[TA_HASH_SIZE]{};

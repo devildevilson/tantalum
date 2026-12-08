@@ -67,6 +67,7 @@ const std::unordered_map<std::string, token_kind> &keyword_map() {
     {"view", token_kind::kw_view},
     {"unique", token_kind::kw_unique},
     {"shared", token_kind::kw_shared},
+    {"runtime", token_kind::kw_runtime},
     {"if", token_kind::kw_if},
     {"else", token_kind::kw_else},
     {"while", token_kind::kw_while},
@@ -133,6 +134,7 @@ const char *token_kind_name(token_kind k) {
     case token_kind::kw_view: return "'view'";
     case token_kind::kw_unique: return "'unique'";
     case token_kind::kw_shared: return "'shared'";
+    case token_kind::kw_runtime: return "'runtime'";
     case token_kind::kw_if: return "'if'";
     case token_kind::kw_else: return "'else'";
     case token_kind::kw_while: return "'while'";

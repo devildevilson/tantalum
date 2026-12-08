@@ -30,7 +30,8 @@ enum class sem_type_kind {
   array_t,
   variant_t,
   unique_t,
-  shared_t
+  shared_t,
+  runtime_iface_t
 };
 
 struct ct_const_val {
@@ -66,6 +67,8 @@ struct sem_type {
   uint32_t shared_payload_off = 0;    // shared_t: offset of T inside [strong_count|deleter|T]
   uint32_t shared_block_size = 0;     // shared_t: total heap block size
   uint32_t shared_block_align = 8;    // shared_t: total heap block alignment
+  uint32_t runtime_iface_idx = 0;     // runtime_iface_t: index into sema_result::ifaces
+  uint8_t runtime_own = 0;            // runtime_iface_t: ta_runtime_iface_ownership_t
   std::string dtor_symbol;            // class_t custom dtor ELF symbol
   bool dtor_returns_error = false;    // class_t custom dtor returns `error`
   bool needs_drop = false;            // transitive RAII drop needed
@@ -123,6 +126,31 @@ struct sem_import_req {
   std::string local_sym;
 };
 
+struct sem_iface_method {
+  std::string name;
+  bool receiver_mut = false;
+  std::vector<uint32_t> param_types;
+  std::vector<bool> param_is_mut;
+  std::vector<bool> param_is_move;
+  uint32_t ret_type = 0;
+};
+
+struct sem_iface {
+  std::string name;
+  std::string export_block;
+  std::string export_name;
+  std::vector<sem_field> fields;
+  std::vector<sem_iface_method> methods;
+};
+
+struct sem_witness {
+  uint32_t class_tid = 0;
+  uint32_t iface_idx = 0;
+  std::string global_sym;
+  std::vector<uint64_t> field_offsets;
+  std::vector<std::string> method_symbols;
+};
+
 enum class expr_builtin_op {
   none,
   view_from_agg,      // arr.view() / arr.view_mut() / tup.view() / tup.view_mut()
@@ -157,6 +185,9 @@ struct expr_info {
   bool is_fn_args_tuple = false; // built-in `args` tuple
   bool is_runtime_variant_is = false; // `v is T` on variant
   bool is_smart_deref = false; // auto-deref through unique T / shared T
+  bool is_runtime_field = false; // dynamic field access through runtime I
+  bool is_runtime_method = false; // dynamic method call through runtime I
+  uint32_t runtime_iface_idx = 0; // iface index for runtime field/method
   bool uses_with_alloc = false; // make_unique / make_shared bound to `with allocator = impl`
   uint32_t with_alloc_tid = 0;
   uint32_t with_alloc_ret_tid = 0;
@@ -216,6 +247,8 @@ struct stmt_info {
 struct sema_result {
   std::string module_name;
   std::vector<sem_type> types;
+  std::vector<sem_iface> ifaces;
+  std::vector<sem_witness> witnesses;
   std::vector<sem_fn> functions;
   std::vector<sem_error_def> errors;
   std::vector<sem_import_req> import_reqs;

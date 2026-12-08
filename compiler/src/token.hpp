@@ -53,6 +53,7 @@ enum class token_kind {
   kw_view,
   kw_unique,
   kw_shared,
+  kw_runtime,
   kw_if,
   kw_else,
   kw_while,

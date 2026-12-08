@@ -32,8 +32,9 @@ enum class type_expr_kind {
   array,    // array(T, N)
   applied,  // my_box(i32), ring(T, N), container(i32)
   variant,    // variant(T, error)
-  unique,     // unique T
-  shared      // shared T
+  unique,       // unique T
+  shared,       // shared T
+  runtime_iface // runtime I | runtime mut I
 };
 
 struct type_arg {
