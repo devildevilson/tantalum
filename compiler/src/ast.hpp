@@ -23,9 +23,10 @@ using stmt_ptr = std::unique_ptr<stmt>;
 
 enum class type_expr_kind {
   named,    // i32, point, self, number, ...
-  any_t,    // any
-  type_kw,  // type
-  as_param, // as a
+  any_t,      // any
+  type_kw,    // type
+  vatypes_kw, // vatypes
+  as_param,   // as a
   tuple,    // {i32, f64}
   view,     // view(T) or view(mut T)
   array,    // array(T, N)
@@ -88,12 +89,20 @@ enum class stmt_kind {
   expr_stmt,
   return_stmt,
   if_stmt,
+  match_stmt,
   while_stmt,
   for_range,     // for i in start..end { ... } or ..=
-  for_each,      // for x in view_expr { ... }
+  for_each,      // for x in view_expr { ... } or for const x in tup { ... }
   do_block,      // do { ... }
   break_stmt,
   continue_stmt
+};
+
+struct match_arm {
+  source_loc loc;
+  bool is_else = false;
+  type_ptr type; // nullptr when is_else == true
+  std::vector<stmt_ptr> body;
 };
 
 struct stmt {
@@ -103,13 +112,15 @@ struct stmt {
   std::vector<std::string> names; // tuple_destr names
   bool is_mut = false;
   bool is_const_if = false;     // `if const ...`
+  bool is_const_for = false;    // `for const ...`
   type_ptr type;                // optional explicit type in var_decl
-  expr_ptr expr1;               // init / cond / lhs / return val / range start / iterable
+  expr_ptr expr1;               // init / cond / lhs / return val / range start / iterable / match subject
   expr_ptr expr2;               // rhs / range end
   token_kind assign_op = token_kind::eq;
   bool range_inclusive = false;
   std::vector<stmt_ptr> body;
   std::vector<stmt_ptr> else_body;
+  std::vector<match_arm> match_arms;
 };
 
 struct param_decl {
@@ -118,6 +129,8 @@ struct param_decl {
   bool is_mut = false;
   bool is_const = false;
   bool is_type_param = false;
+  bool is_vaargs = false;
+  bool is_vatypes = false;
   bool is_this = false;
   type_ptr type;
 };
@@ -194,6 +207,8 @@ struct import_decl {
 struct error_decl {
   source_loc loc;
   std::string path; // e.g. "oom" or "parse::eof"
+  std::string ns_prefix;
+  std::string export_block;
 };
 
 struct test_decl {

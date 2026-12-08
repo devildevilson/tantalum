@@ -1244,11 +1244,15 @@ int cmd_test(int argc, char **argv) {
         return 1;
     }
 
-    // Load tests.tadyn via trusted loader ta_lib_open (NO dlopen!)
+    // Load tests.tadyn via trusted loader ta_lib_open (NO dlopen!) with live error registry
+    ta_error_registry_t *ereg = ta_error_registry_create();
+    ta_lib_read_opts_t lopts{};
+    lopts.error_registry = ereg;
     ta_lib_handle_t *h = nullptr;
     uint32_t init_err = 0;
-    ta_status_t st = ta_lib_open(dyn_path.c_str(), nullptr, &h, &init_err);
+    ta_status_t st = ta_lib_open(dyn_path.c_str(), &lopts, &h, &init_err);
     if (st != TA_OK) {
+        ta_error_registry_destroy(ereg);
         fs::remove_all(tmp);
         std::cerr << "error: failed to load test .tadyn: " << ta_status_str(st) << "\n";
         return 1;
@@ -1275,6 +1279,7 @@ int cmd_test(int argc, char **argv) {
 
     uint32_t fini_err = 0;
     ta_lib_close(h, &fini_err);
+    ta_error_registry_destroy(ereg);
     fs::remove_all(tmp);
 
     std::cout << "test result: " << passed << " passed, " << failed << " failed\n";

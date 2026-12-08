@@ -1,0 +1,177 @@
+// SPDX-FileCopyrightText: 2026 Tantalum Project Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+module variadics_variant_demo
+
+error internal_fail
+
+// 1. Type tuples `{f32, i32, bool}` passed directly to `T : type`
+fn count_tuple_types(T : type) : usize {
+  return T.len
+}
+
+fn pair_type_counts(A : type, B : type) : usize {
+  return A.len + B.len
+}
+
+// 2. Variadic types `Ts : vatypes` + `for const T in Ts`
+fn sum_sizeof(Ts : vatypes) : usize {
+  total : mut usize = 0
+  for const T in Ts {
+    total += sizeof(T)
+  }
+  return total
+}
+
+// 3. Template classes with type-tuple or `vatypes` + `variant(Ts)`
+class tuple_box(T : type) {
+  data : T
+}
+
+class dyn_slot(Ts : vatypes) {
+  val : variant(Ts)
+}
+
+// 4. Typed `vaargs i32` (forms homogeneous tuple -> supports `for const` and `.view()`)
+fn sum_i32s(xs : vaargs i32) : i32 {
+  acc : mut = 0
+  for const x in xs {
+    acc += x
+  }
+  return acc
+}
+
+// 5. Heterogeneous `vaargs any` + `for const` + `if const ... is ...`
+fn sum_only_ints(xs : vaargs any) : i64 {
+  acc : mut i64 = 0
+  for const x in xs {
+    if const x is i32 {
+      acc += i64(x)
+    } else if const x is i64 {
+      acc += x
+    }
+  }
+  return acc
+}
+
+// 6. Built-in `args` tuple inside any function
+fn sum_via_args(a : i32, b : f64, c : i64) : i64 {
+  assert(args.len == usize(3))
+  assert(args.0 == a)
+  acc : mut i64 = 0
+  for const x in args {
+    if const x is i32 {
+      acc += i64(x)
+    } else if const x is i64 {
+      acc += x
+    }
+  }
+  return acc
+}
+
+// 7. 3-way variant + exhaustive `match` + `else`
+fn parse_kind(mode : i32) : variant(i32, f64, error) {
+  if mode == 0 {
+    return 42
+  }
+  if mode == 1 {
+    return 3.5
+  }
+  return internal_fail
+}
+
+fn eval_three(v : variant(i32, f64, error)) : i32 {
+  match v {
+    i32 {
+      return v + 1
+    }
+    f64 {
+      return i32(v * 2.0)
+    }
+    error {
+      if v == internal_fail {
+        return -10
+      }
+      return -1
+    }
+  }
+  return 0
+}
+
+// 8. Exported errors (PubErrorDef + .ta.errors/.ta.error_slots) & exported variant(i32, error)
+export v1 {
+  error div_zero
+  error overflow
+
+  fn safe_div(a : i32, b : i32) : variant(i32, error) {
+    if b == 0 {
+      return div_zero
+    }
+    if a == -2147483648 && b == -1 {
+      return overflow
+    }
+    return a / b
+  }
+}
+
+test "type tuples, vatypes, and variadic classes" {
+  assert(count_tuple_types({f32, i32, bool}) == usize(3))
+  assert(pair_type_counts({f32, f32}, {i32, i32, i32}) == usize(5))
+  assert(sum_sizeof(u8, i32, i64) == usize(13))
+  assert(sum_sizeof() == usize(0))
+
+  tb : tuple_box({i32, i32, i32}) = {{10, 20, 30}}
+  assert(tb.data.0 + tb.data.1 + tb.data.2 == 60)
+
+  ds : dyn_slot(i32, f64, error) = {99}
+  v := ds.val
+  assert(eval_three(v) == 100)
+}
+
+test "vaargs typed, vaargs any, for const, and built-in args" {
+  assert(sum_i32s() == 0)
+  assert(sum_i32s(1, 2, 3, 4) == 10)
+  assert(sum_only_ints(1, 2.5, i64(10), true, 3) == i64(14))
+  assert(sum_via_args(7, 1.5, i64(33)) == i64(40))
+}
+
+test "variant, error slots, if is narrowing, and match" {
+  // Interned errors are guaranteed non-zero and pairwise distinct!
+  assert(div_zero != error(0))
+  assert(overflow != error(0))
+  assert(internal_fail != error(0))
+  assert(div_zero != overflow)
+  assert(div_zero != internal_fail)
+
+  r_ok := safe_div(20, 4)
+  if r_ok is i32 {
+    assert(r_ok == 5)
+  } else {
+    assert(false)
+  }
+
+  r_err := safe_div(20, 0)
+  if r_err is i32 {
+    assert(false)
+  } else {
+    // Auto-narrowed to `error` in else-branch of 2-way variant!
+    assert(r_err == div_zero)
+  }
+
+  assert(eval_three(parse_kind(0)) == 43)
+  assert(eval_three(parse_kind(1)) == 7)
+  assert(eval_three(parse_kind(2)) == -10)
+
+  // Match with `else` catch-all arm
+  k := parse_kind(1)
+  matched : mut = 0
+  match k {
+    i32 {
+      matched = 1
+    }
+    else {
+      matched = 2
+    }
+  }
+  assert(matched == 2)
+}

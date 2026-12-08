@@ -67,6 +67,10 @@ typedef struct ta_export_type_info_s {
     uint32_t                align;
     uint32_t                elem_type_id; /* VIEW / REF / UNIQUE / SHARED */
     uint8_t                 is_mut;       /* VIEW / REF */
+    uint8_t                 tag_bytes;    /* VARIANT */
+    uint32_t                payload_off;  /* VARIANT */
+    uint32_t                alt_count;    /* VARIANT */
+    uint32_t               *alt_type_ids; /* VARIANT */
     uint32_t                field_count;
     ta_export_field_info_t *fields;
 } ta_export_type_info_t;
@@ -171,13 +175,17 @@ typedef struct ta_type_field_spec_s {
 } ta_type_field_spec_t;
 
 typedef struct ta_type_spec_s {
-    uint8_t                     kind;         /* TA_TYPE_KIND_CLASS, TUPLE, or VIEW */
+    uint8_t                     kind;         /* TA_TYPE_KIND_CLASS, TUPLE, VIEW, or VARIANT */
     const char                 *name;
     const char                 *abi_profile;  /* CLASS only: NULL -> inherit header abi */
     uint32_t                    size;
     uint32_t                    align;
     uint32_t                    elem_type_id; /* VIEW only */
     uint8_t                     is_mut;       /* VIEW only */
+    uint8_t                     tag_bytes;    /* VARIANT only (0, 1, 2, 4) */
+    uint32_t                    payload_off;  /* VARIANT only */
+    const uint32_t             *alt_type_ids; /* VARIANT only */
+    uint32_t                    alt_count;    /* VARIANT only */
     const ta_type_field_spec_t *fields;
     uint32_t                    field_count;
 } ta_type_spec_t;

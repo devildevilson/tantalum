@@ -137,5 +137,20 @@ if(TA_BUILD_TOOLS)
           $<TARGET_FILE:ta>
           "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/templates_views_demo.ta"
       )
+
+      add_executable(test_stage3_variadics_variant
+        test_stage3_variadics_variant.cpp
+      )
+      target_link_libraries(test_stage3_variadics_variant PRIVATE ta_compiler ta_runtime)
+      target_compile_features(test_stage3_variadics_variant PRIVATE cxx_std_20)
+      target_compile_options(test_stage3_variadics_variant PRIVATE -Wall -Wextra -Wpedantic -Werror)
+      add_dependencies(test_stage3_variadics_variant ta)
+
+      add_test(
+        NAME conformance_stage3_variadics_variant
+        COMMAND test_stage3_variadics_variant
+          $<TARGET_FILE:ta>
+          "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/variadics_variant_demo.ta"
+      )
     endif()
 endif()

@@ -13,6 +13,8 @@
 #include "ta_runtime/obj.h"
 #include "ta_runtime/trust.h"
 
+#include <elf.h>
+
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
@@ -81,6 +83,35 @@ fs::path make_scratch_dir(const char *tag) {
 
 int run_cmd(const std::string &cmd) {
     return std::system(cmd.c_str());
+}
+
+bool find_elf_section_addr_size(const std::vector<uint8_t> &elf_bytes,
+                                const char *sec_name,
+                                uint64_t &out_addr,
+                                uint64_t &out_size) {
+    if (elf_bytes.size() < sizeof(Elf64_Ehdr)) return false;
+    Elf64_Ehdr ehdr{};
+    std::memcpy(&ehdr, elf_bytes.data(), sizeof(ehdr));
+    if (ehdr.e_shnum == 0 || ehdr.e_shentsize != sizeof(Elf64_Shdr) ||
+        ehdr.e_shstrndx >= ehdr.e_shnum ||
+        ehdr.e_shoff + static_cast<size_t>(ehdr.e_shnum) * sizeof(Elf64_Shdr) > elf_bytes.size()) {
+        return false;
+    }
+    Elf64_Shdr shstr{};
+    std::memcpy(&shstr, elf_bytes.data() + ehdr.e_shoff + static_cast<size_t>(ehdr.e_shstrndx) * sizeof(Elf64_Shdr),
+                sizeof(shstr));
+    if (shstr.sh_offset + shstr.sh_size > elf_bytes.size()) return false;
+    const char *strtab = reinterpret_cast<const char *>(elf_bytes.data() + shstr.sh_offset);
+    for (uint16_t i = 0; i < ehdr.e_shnum; ++i) {
+        Elf64_Shdr sh{};
+        std::memcpy(&sh, elf_bytes.data() + ehdr.e_shoff + static_cast<size_t>(i) * sizeof(Elf64_Shdr), sizeof(sh));
+        if (sh.sh_name < shstr.sh_size && std::strcmp(strtab + sh.sh_name, sec_name) == 0) {
+            out_addr = sh.sh_addr;
+            out_size = sh.sh_size;
+            return true;
+        }
+    }
+    return false;
 }
 
 struct OwnedExportFrag {
@@ -397,7 +428,7 @@ int cmd_lib_pack(int argc, char **argv) {
             return 1;
         }
         std::string clean_o = (scratch / ("clean_" + std::to_string(i) + ".o")).string();
-        if (run_cmd("objcopy --remove-section=.ta.* \"" + raw_o + "\" \"" + clean_o + "\"") != 0) {
+        if (run_cmd("objcopy --remove-section=.ta.obj --remove-section=.ta.sig \"" + raw_o + "\" \"" + clean_o + "\"") != 0) {
             fs::remove_all(scratch);
             std::cerr << "error: objcopy strip failed\n";
             return 1;
@@ -811,7 +842,13 @@ int cmd_link(int argc, char **argv) {
         uint64_t    offset = 0;
         uint8_t     is_count = 0;
     };
+    struct PendingErrorSlot {
+        bool is_own_export = false;
+        std::string path;
+        std::string unique_sym;
+    };
     std::vector<PendingPatch> patches;
+    std::vector<PendingErrorSlot> pending_errors;
     std::map<std::string, std::set<std::string>> domain_entities;
     std::map<std::string, std::string> export_fn_to_sym; /* export_fn_name -> elf_sym */
 
@@ -824,7 +861,7 @@ int cmd_link(int argc, char **argv) {
             return 1;
         }
 
-        std::string oc_cmd = "objcopy --remove-section=.ta.*";
+        std::string oc_cmd = "objcopy --remove-section=.ta.obj --remove-section=.ta.sig";
 
         /* Validate & rebind every service import of this object */
         for (const auto &imp : o.imports) {
@@ -867,6 +904,10 @@ int cmd_link(int argc, char **argv) {
                 oc_cmd += " --redefine-sym \"" + l.target_sym + "=" + usym + "\"";
             } else {
                 usym = rit->second;
+            }
+            if (l.domain_key == "__ta_err_own" || l.domain_key == "__ta_err_int") {
+                pending_errors.push_back({l.domain_key == "__ta_err_own", l.entity_key, usym});
+                continue;
             }
             if (!l.is_domain_count) {
                 domain_entities[l.domain_key].insert(l.entity_key);
@@ -1052,6 +1093,42 @@ int cmd_link(int argc, char **argv) {
     mexp.is_embedded = embed_export ? 1 : 0;
     std::memcpy(mexp.exec_api_hash, api_hash, TA_HASH_SIZE);
 
+    /* Build .ta.errors ("TAER") for any declared error slots in .ta.error_slots */
+    ta_buf_t err_buf{};
+    uint32_t error_slot_count = 0;
+    if (!pending_errors.empty()) {
+        uint64_t es_addr = 0, es_size = 0;
+        if (!find_elf_section_addr_size(elf_bytes, TA_SEC_ERROR_SLOTS, es_addr, es_size)) {
+            ta_buf_free(&taex_buf);
+            std::cerr << "error: missing " << TA_SEC_ERROR_SLOTS << " section for declared errors\n";
+            return 1;
+        }
+        error_slot_count = static_cast<uint32_t>(es_size / 4u);
+        std::vector<ta_error_key_spec_t> especs;
+        for (const auto &pe : pending_errors) {
+            uint64_t sym_rva = 0;
+            if (!elf_find_symbol_rva(elf_bytes, pe.unique_sym, sym_rva) ||
+                sym_rva < es_addr || (sym_rva - es_addr) + 4u > es_size ||
+                ((sym_rva - es_addr) % 4u) != 0) {
+                ta_buf_free(&taex_buf);
+                std::cerr << "error: error slot symbol out of " << TA_SEC_ERROR_SLOTS << ": " << pe.unique_sym << "\n";
+                return 1;
+            }
+            ta_error_key_spec_t es{};
+            es.kind = pe.is_own_export ? TA_ERR_OWN_EXPORT : TA_ERR_INTERNAL_FILE;
+            es.owner_idx = 0;
+            es.path = pe.path.c_str();
+            es.slot_idx = static_cast<uint32_t>((sym_rva - es_addr) / 4u);
+            especs.push_back(es);
+        }
+        st = ta_build_errors(especs.data(), static_cast<uint32_t>(especs.size()), &err_buf);
+        if (st != TA_OK) {
+            ta_buf_free(&taex_buf);
+            std::cerr << "error: build .ta.errors failed: " << ta_status_str(st) << "\n";
+            return 1;
+        }
+    }
+
     ta_manifest_build_input_t min{};
     min.flags = mflags;
     min.target_triplet = objs[0].target_triplet.c_str();
@@ -1061,6 +1138,7 @@ int cmd_link(int argc, char **argv) {
     min.fini_rva = fini_rva;
     min.exports = &mexp;
     min.export_count = 1;
+    min.error_slot_count = error_slot_count;
 
     st = ta_build_manifest(&min, &man_buf);
     if (st == TA_OK) {
@@ -1068,7 +1146,7 @@ int cmd_link(int argc, char **argv) {
                                static_cast<uint32_t>(fn_binds.size()), nullptr, 0, &bind_buf);
     }
     if (st != TA_OK) {
-        ta_buf_free(&taex_buf); ta_buf_free(&man_buf); ta_buf_free(&bind_buf);
+        ta_buf_free(&taex_buf); ta_buf_free(&man_buf); ta_buf_free(&bind_buf); ta_buf_free(&err_buf);
         std::cerr << "error: build manifest/bindings failed: " << ta_status_str(st) << "\n";
         return 1;
     }
@@ -1079,7 +1157,10 @@ int cmd_link(int argc, char **argv) {
     if (embed_export) {
         added.push_back({exp_sec, 1, 0, {taex_buf.data, taex_buf.data + taex_buf.len}});
     }
-    ta_buf_free(&taex_buf); ta_buf_free(&man_buf); ta_buf_free(&bind_buf);
+    if (err_buf.len > 0) {
+        added.push_back({TA_SEC_ERRORS, 1, 0, {err_buf.data, err_buf.data + err_buf.len}});
+    }
+    ta_buf_free(&taex_buf); ta_buf_free(&man_buf); ta_buf_free(&bind_buf); ta_buf_free(&err_buf);
 
     std::vector<uint8_t> final_tadyn;
     std::string uerr;

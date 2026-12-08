@@ -122,7 +122,7 @@ private:
     } else if (check(token_kind::kw_using)) {
       parse_using(mod, ns_pfx, exp_blk);
     } else if (check(token_kind::kw_error)) {
-      parse_error_decl(mod);
+      parse_error_decl(mod, ns_pfx, exp_blk);
     } else if (check(token_kind::kw_namespace)) {
       parse_namespace(mod, ns_pfx, exp_blk, exp_abi);
     } else if (check(token_kind::kw_export)) {
@@ -186,9 +186,11 @@ private:
     if (ok()) mod.usings.push_back(std::move(d));
   }
 
-  void parse_error_decl(module_ast &mod) {
+  void parse_error_decl(module_ast &mod, const std::string &ns_pfx, const std::string &exp_blk) {
     error_decl d;
     d.loc = cur().loc;
+    d.ns_prefix = ns_pfx;
+    d.export_block = exp_blk;
     advance(); // 'error'
     d.path = parse_qualified_name();
     if (ok()) mod.errors.push_back(std::move(d));
@@ -228,6 +230,7 @@ private:
 
   std::vector<param_decl> parse_param_list(bool allow_this) {
     std::vector<param_decl> params;
+    int variadic_count = 0;
     if (!expect(token_kind::lparen, "expected '('")) return params;
     if (!check(token_kind::rparen)) {
       do {
@@ -242,9 +245,20 @@ private:
         if (!expect(token_kind::colon, "expected ':' after parameter name")) return params;
         if (match(token_kind::kw_const)) p.is_const = true;
         if (match(token_kind::kw_mut)) p.is_mut = true;
+        if (match(token_kind::kw_vaargs)) p.is_vaargs = true;
         p.type = parse_type();
         if (p.type && p.type->kind == type_expr_kind::type_kw) {
           p.is_type_param = true;
+        }
+        if (p.type && p.type->kind == type_expr_kind::vatypes_kw) {
+          p.is_vatypes = true;
+        }
+        if (p.is_vaargs || p.is_vatypes) {
+          variadic_count++;
+          if (variadic_count > 1) {
+            set_error(p.loc, "at most one variadic parameter (vaargs/vatypes) is allowed per signature; use tuples for multiple lists");
+            return params;
+          }
         }
         if (ok()) params.push_back(std::move(p));
       } while (ok() && match(token_kind::comma));
@@ -422,6 +436,11 @@ private:
       t->name = "type";
       return t;
     }
+    if (match(token_kind::kw_vatypes)) {
+      t->kind = type_expr_kind::vatypes_kw;
+      t->name = "vatypes";
+      return t;
+    }
     if (match(token_kind::kw_as)) {
       t->kind = type_expr_kind::as_param;
       t->name = expect_ident("expected parameter name after 'as'");
@@ -537,6 +556,7 @@ private:
     source_loc loc = cur().loc;
 
     if (check(token_kind::kw_if)) return parse_if();
+    if (check(token_kind::kw_match)) return parse_match();
     if (check(token_kind::kw_while)) return parse_while();
     if (check(token_kind::kw_for)) return parse_for();
 
@@ -667,6 +687,30 @@ private:
     return s;
   }
 
+  stmt_ptr parse_match() {
+    auto s = std::make_unique<stmt>();
+    s->kind = stmt_kind::match_stmt;
+    s->loc = cur().loc;
+    advance(); // 'match'
+    s->expr1 = parse_expr();
+    if (!expect(token_kind::lbrace, "expected '{' opening match")) return s;
+    skip_semis();
+    while (ok() && !check(token_kind::rbrace) && !check(token_kind::eof)) {
+      match_arm arm;
+      arm.loc = cur().loc;
+      if (match(token_kind::kw_else)) {
+        arm.is_else = true;
+      } else {
+        arm.type = parse_type();
+      }
+      arm.body = parse_block();
+      if (ok()) s->match_arms.push_back(std::move(arm));
+      skip_semis();
+    }
+    expect(token_kind::rbrace, "expected '}' closing match");
+    return s;
+  }
+
   stmt_ptr parse_while() {
     auto s = std::make_unique<stmt>();
     s->kind = stmt_kind::while_stmt;
@@ -681,6 +725,9 @@ private:
     auto s = std::make_unique<stmt>();
     s->loc = cur().loc;
     advance(); // 'for'
+    if (match(token_kind::kw_const)) {
+      s->is_const_for = true;
+    }
     s->name = expect_ident("expected loop variable name after 'for'");
     if (!expect(token_kind::kw_in, "expected 'in' in for loop")) return s;
     s->expr1 = parse_expr();
@@ -864,7 +911,7 @@ private:
       e->loc = loc;
       return e;
     }
-    if (check(token_kind::kw_view) || check(token_kind::kw_array)) {
+    if (check(token_kind::kw_view) || check(token_kind::kw_array) || check(token_kind::kw_variant)) {
       auto e = std::make_unique<expr>();
       e->kind = expr_kind::type_value;
       e->loc = loc;

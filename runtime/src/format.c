@@ -323,6 +323,7 @@ void ta_export_view_free(ta_export_view_t *view) {
     if (view->types) {
         for (uint32_t i = 0; i < view->header.type_count; ++i) {
             free(view->types[i].fields);
+            free(view->types[i].alt_type_ids);
         }
     }
     if (view->fns) {
@@ -550,10 +551,19 @@ ta_status_t ta_parse_export_block(const uint8_t *data, size_t len,
                     }
                     out_view->types[i].size = sz;
                     out_view->types[i].align = al;
+                    out_view->types[i].tag_bytes = tbytes;
+                    out_view->types[i].payload_off = poff;
+                    if (cnt > 0) {
+                        if ((uint64_t)cnt * 4u > (len - c.pos)) { st = TA_ERR_TRUNCATED; goto fail; }
+                        out_view->types[i].alt_type_ids = calloc(cnt, sizeof(uint32_t));
+                        if (!out_view->types[i].alt_type_ids) { st = TA_ERR_OUT_OF_MEMORY; goto fail; }
+                        out_view->types[i].alt_count = cnt;
+                    }
                     for (uint32_t k = 0; k < cnt; ++k) {
                         uint32_t tid = 0;
                         if (!cur_read_u32(&c, &tid)) { st = TA_ERR_TRUNCATED; goto fail; }
                         if (!valid_type_id(tid, h->type_count)) { st = TA_ERR_INVALID_INDEX; goto fail; }
+                        out_view->types[i].alt_type_ids[k] = tid;
                     }
                     break;
                 }
@@ -1561,13 +1571,23 @@ ta_status_t ta_build_export_block(const ta_export_build_input_t *in,
                 st = TA_ERR_UNSORTED_TABLE; goto fail;
             }
             if (t->kind != TA_TYPE_KIND_CLASS && t->kind != TA_TYPE_KIND_TUPLE &&
-                t->kind != TA_TYPE_KIND_VIEW) {
+                t->kind != TA_TYPE_KIND_VIEW && t->kind != TA_TYPE_KIND_VARIANT) {
                 st = TA_ERR_INVALID_KIND; goto fail;
             }
             if (!strset_add(&strs, t->name)) { st = TA_ERR_BAD_UTF8; goto fail; }
             if (t->kind == TA_TYPE_KIND_VIEW) {
                 if (t->is_mut > 1 || !valid_type_id(t->elem_type_id, in->type_count)) {
                     st = TA_ERR_INVALID_INDEX; goto fail;
+                }
+            }
+            if (t->kind == TA_TYPE_KIND_VARIANT) {
+                if (t->tag_bytes != 0 && t->tag_bytes != 1 && t->tag_bytes != 2 && t->tag_bytes != 4) {
+                    st = TA_ERR_INVALID_KIND; goto fail;
+                }
+                for (uint32_t k = 0; k < t->alt_count; ++k) {
+                    if (!valid_type_id(t->alt_type_ids[k], in->type_count)) {
+                        st = TA_ERR_INVALID_INDEX; goto fail;
+                    }
                 }
             }
             if (t->kind == TA_TYPE_KIND_CLASS && t->abi_profile && t->abi_profile[0] != '\0') {
@@ -1707,6 +1727,23 @@ ta_status_t ta_build_export_block(const ta_export_build_input_t *in,
                 !buf_push_bytes(out_buf, z3, 3)) {
                 st = TA_ERR_OUT_OF_MEMORY;
                 goto fail;
+            }
+        } else if (t->kind == TA_TYPE_KIND_VARIANT) {
+            uint32_t al = t->align ? t->align : 1u;
+            if (!buf_push_u32(out_buf, t->size) ||
+                !buf_push_u32(out_buf, al) ||
+                !buf_push_u8(out_buf, t->tag_bytes) ||
+                !buf_push_bytes(out_buf, z3, 3) ||
+                !buf_push_u32(out_buf, t->payload_off) ||
+                !buf_push_u32(out_buf, t->alt_count)) {
+                st = TA_ERR_OUT_OF_MEMORY;
+                goto fail;
+            }
+            for (uint32_t k = 0; k < t->alt_count; ++k) {
+                if (!buf_push_u32(out_buf, t->alt_type_ids[k])) {
+                    st = TA_ERR_OUT_OF_MEMORY;
+                    goto fail;
+                }
             }
         }
     }

@@ -26,6 +26,7 @@ bool triggers_asi(token_kind k) {
     case token_kind::kw_this:
     case token_kind::kw_any:
     case token_kind::kw_type:
+    case token_kind::kw_vatypes:
     case token_kind::rparen:
     case token_kind::rbrace:
     case token_kind::rbracket:
@@ -54,6 +55,9 @@ const std::unordered_map<std::string, token_kind> &keyword_map() {
     {"const", token_kind::kw_const},
     {"any", token_kind::kw_any},
     {"type", token_kind::kw_type},
+    {"vaargs", token_kind::kw_vaargs},
+    {"vatypes", token_kind::kw_vatypes},
+    {"match", token_kind::kw_match},
     {"is", token_kind::kw_is},
     {"array", token_kind::kw_array},
     {"error", token_kind::kw_error},
@@ -113,6 +117,9 @@ const char *token_kind_name(token_kind k) {
     case token_kind::kw_const: return "'const'";
     case token_kind::kw_any: return "'any'";
     case token_kind::kw_type: return "'type'";
+    case token_kind::kw_vaargs: return "'vaargs'";
+    case token_kind::kw_vatypes: return "'vatypes'";
+    case token_kind::kw_match: return "'match'";
     case token_kind::kw_is: return "'is'";
     case token_kind::kw_array: return "'array'";
     case token_kind::kw_error: return "'error'";

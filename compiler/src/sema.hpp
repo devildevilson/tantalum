@@ -27,7 +27,8 @@ enum class sem_type_kind {
   class_t,
   tuple_t,
   view_t,
-  array_t
+  array_t,
+  variant_t
 };
 
 struct ct_const_val {
@@ -56,6 +57,10 @@ struct sem_type {
   uint32_t elem_type_id = 0;   // view_t & array_t
   bool is_mut_view = false;    // view(mut T) vs view(T)
   uint64_t array_len = 0;      // array(T, N)
+  std::vector<uint32_t> variant_alts; // variant(T0, T1, ...)
+  uint8_t variant_tag_bytes = 0;      // 0, 1, 2, or 4
+  uint32_t variant_payload_off = 0;
+  uint32_t variant_payload_size = 0;
   std::vector<sem_field> fields; // for class_t, tuple_t, view_t
   std::set<std::string> implemented_ifaces; // verified interfaces for class_t
 };
@@ -91,6 +96,13 @@ struct sem_fn {
   std::unordered_map<std::string, ct_const_val> ct_consts;
 };
 
+struct sem_error_def {
+  std::string source_name;
+  std::string path;
+  std::string export_block;
+  std::string slot_symbol;
+};
+
 struct sem_import_req {
   std::string alias;
   std::string block;
@@ -124,27 +136,66 @@ struct expr_info {
   bool is_method_call = false;
   bool is_tuple_ctor = false;
   bool is_array_lit = false;
-  bool is_const_field = false; // e.g. arr.len / tup.len
+  bool is_const_field = false; // e.g. arr.len / tup.len / Ts.len
+  bool is_error_slot = false;  // global u32 error slot in .ta.error_slots
+  bool is_fn_args_tuple = false; // built-in `args` tuple
+  bool is_runtime_variant_is = false; // `v is T` on variant
+  uint32_t variant_alt_index = 0;
   expr_builtin_op builtin = expr_builtin_op::none;
   uint32_t field_index = 0;
   uint32_t target_elem_tid = 0; // for unsafe_view / index
   std::string resolved_symbol;
   std::vector<uint32_t> runtime_arg_indices; // call arg indices passed at runtime
   std::vector<bool> runtime_arg_is_mut;      // pass arg by pointer (mut borrow)
+  // For `vaargs` calls: if va_param_slot != UINT32_MAX, arguments [va_arg_start .. va_arg_start+va_arg_count)
+  // are packed into a tuple of type `va_tuple_tid` at runtime parameter position `va_param_slot`.
+  uint32_t va_param_slot = UINT32_MAX;
+  uint32_t va_arg_start = 0;
+  uint32_t va_arg_count = 0;
+  uint32_t va_tuple_tid = 0;
+};
+
+struct const_for_iter {
+  std::string sub_key;
+  bool is_type_iter = false;
+  uint32_t elem_tid = 0;
+  uint32_t field_idx = 0;
+};
+
+struct match_arm_info {
+  bool is_else = false;
+  uint32_t alt_index = 0;
+  uint32_t arm_tid = 0;
 };
 
 struct stmt_info {
   uint32_t var_type_id = 0;
   std::vector<uint32_t> destr_type_ids;
   int const_if_taken = 0; // 0=runtime, 1=then, 2=else
+  // Variant narrowing on `if v is T { ... } else { ... }`
+  std::string narrow_var;
+  uint32_t narrow_src_tid = 0;
+  uint32_t narrow_then_tid = 0;
+  uint32_t narrow_then_alt = 0;
+  bool has_else_narrow = false;
+  uint32_t narrow_else_tid = 0;
+  uint32_t narrow_else_alt = 0;
+  // `match v { T0 { ... } T1 { ... } }`
+  uint32_t match_src_tid = 0;
+  std::string match_var;
+  std::vector<match_arm_info> match_arms;
+  // `for x in ...` and `for const x in ...`
   uint32_t iter_src_tid = 0;
   uint32_t iter_elem_tid = 0;
+  bool is_const_for_type_tuple = false;
+  std::vector<const_for_iter> const_for_iters;
 };
 
 struct sema_result {
   std::string module_name;
   std::vector<sem_type> types;
   std::vector<sem_fn> functions;
+  std::vector<sem_error_def> errors;
   std::vector<sem_import_req> import_reqs;
   // Per-function expression & statement annotations (keyed by elf_symbol so
   // monomorphized specializations of the same AST body get distinct types!)
