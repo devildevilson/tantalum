@@ -36,6 +36,31 @@ struct ta_lib_handle_s {
     uint8_t                payload_hash[TA_HASH_SIZE];
 };
 
+typedef struct ta_rt_view_u8_s {
+    const uint8_t *ptr;
+    uint64_t       len;
+} ta_rt_view_u8_t;
+
+static ta_rt_view_u8_t ta_rt_error_str_cb(void *reg_ptr, uint32_t err_id) {
+    ta_rt_view_u8_t v = { NULL, 0 };
+    if (!reg_ptr || err_id == 0) return v;
+    const char *s = ta_error_lookup_path((ta_error_registry_t *)reg_ptr, err_id);
+    if (!s) return v;
+    v.ptr = (const uint8_t *)s;
+    v.len = (uint64_t)strlen(s);
+    return v;
+}
+
+static ta_rt_view_u8_t ta_rt_error_owner_cb(void *reg_ptr, uint32_t err_id) {
+    ta_rt_view_u8_t v = { NULL, 0 };
+    if (!reg_ptr || err_id == 0) return v;
+    const char *s = ta_error_lookup_owner((ta_error_registry_t *)reg_ptr, err_id);
+    if (!s) return v;
+    v.ptr = (const uint8_t *)s;
+    v.len = (uint64_t)strlen(s);
+    return v;
+}
+
 static size_t page_align_down(size_t v, size_t pg) {
     return v & ~(pg - 1u);
 }
@@ -449,8 +474,13 @@ ta_status_t ta_lib_read(const uint8_t *bytes, size_t len,
                 if (st != TA_OK) goto fail;
             }
 
+            ta_str_slice_t owner_s = { "", 0 };
+            ta_strpool_get(&h->manifest.strings, h->manifest.header.library_id_str, &owner_s);
+
             uint32_t err_id = 0;
-            st = ta_error_intern(opts->error_registry, key_buf, &err_id);
+            st = ta_error_intern_with_meta(opts->error_registry, key_buf,
+                                           owner_s.ptr, owner_s.len,
+                                           path_s.ptr, path_s.len, &err_id);
             if (st != TA_OK) goto fail;
             eslots[e->slot_idx] = err_id;
         }
@@ -460,6 +490,22 @@ ta_status_t ta_lib_read(const uint8_t *bytes, size_t len,
             if (mprotect((void *)(h->load_bias + (uintptr_t)eslot_shdr.sh_addr),
                          (size_t)eslot_shdr.sh_size, PROT_READ) != 0) {
                 st = TA_ERR_MAP_FAILED; goto fail;
+            }
+        }
+    }
+
+    /* Step 7b: Patch optional .ta.rt_hooks ({ error_registry, error_str_cb, error_owner_cb } per TU) */
+    {
+        Elf64_Shdr rth_shdr;
+        if (find_section(bytes, &ehdr, shstrtab, TA_SEC_RT_HOOKS, &rth_shdr) &&
+            rth_shdr.sh_size >= 24u &&
+            vaddr_in_segment(rth_shdr.sh_addr, rth_shdr.sh_size, loads, load_cnt, PF_W)) {
+            uint8_t *base_p = (uint8_t *)(h->load_bias + (uintptr_t)rth_shdr.sh_addr);
+            for (size_t off = 0; off + 24u <= (size_t)rth_shdr.sh_size; off += 24u) {
+                uint64_t *hooks = (uint64_t *)(base_p + off);
+                hooks[0] = (opts && opts->error_registry) ? (uint64_t)(uintptr_t)opts->error_registry : 0u;
+                hooks[1] = (uint64_t)(uintptr_t)&ta_rt_error_str_cb;
+                hooks[2] = (uint64_t)(uintptr_t)&ta_rt_error_owner_cb;
             }
         }
     }

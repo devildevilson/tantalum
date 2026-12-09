@@ -153,6 +153,9 @@ private:
       if (ok()) mod.functions.push_back(std::move(f));
     } else if (check(token_kind::kw_test)) {
       parse_test(mod);
+    } else if (check(token_kind::ident) && peek(1).kind == token_kind::colon &&
+               peek(2).kind == token_kind::kw_const) {
+      parse_const_decl(mod, ns_pfx, exp_blk);
     } else if (!exp_blk.empty() && check(token_kind::ident)) {
       // Re-export symbol inside `export v1 abi(std) { detail::helper }`
       source_loc loc = cur().loc;
@@ -272,13 +275,46 @@ private:
     if (ok()) mod.enums.push_back(std::move(d));
   }
 
-  void parse_error_decl(module_ast &mod, const std::string &ns_pfx, const std::string &exp_blk) {
-    error_decl d;
+  void parse_const_decl(module_ast &mod, const std::string &ns_pfx, const std::string &exp_blk) {
+    const_decl d;
     d.loc = cur().loc;
     d.ns_prefix = ns_pfx;
     d.export_block = exp_blk;
+    d.name = expect_ident("expected constant name");
+    if (!expect(token_kind::colon, "expected ':' in constant declaration")) return;
+    if (!expect(token_kind::kw_const, "expected 'const' in constant declaration")) return;
+    if (!check(token_kind::eq)) {
+      d.type = parse_type();
+    }
+    if (!expect(token_kind::eq, "expected '=' in constant declaration")) return;
+    d.init = parse_expr();
+    if (ok()) mod.consts.push_back(std::move(d));
+  }
+
+  void parse_error_decl(module_ast &mod, const std::string &ns_pfx, const std::string &exp_blk) {
+    source_loc loc = cur().loc;
     advance(); // 'error'
-    d.path = parse_qualified_name();
+    std::string base = parse_qualified_name();
+    if (ok() && match(token_kind::lbrace)) {
+      skip_semis();
+      while (ok() && !check(token_kind::rbrace) && !check(token_kind::eof)) {
+        error_decl d;
+        d.loc = cur().loc;
+        d.ns_prefix = ns_pfx;
+        d.export_block = exp_blk;
+        std::string ename = expect_ident("expected error name inside group");
+        d.path = base + "::" + ename;
+        if (ok()) mod.errors.push_back(std::move(d));
+        if (!match(token_kind::comma)) skip_semis();
+      }
+      expect(token_kind::rbrace, "expected '}' closing error group");
+      return;
+    }
+    error_decl d;
+    d.loc = loc;
+    d.ns_prefix = ns_pfx;
+    d.export_block = exp_blk;
+    d.path = std::move(base);
     if (ok()) mod.errors.push_back(std::move(d));
   }
 
@@ -330,7 +366,12 @@ private:
         }
         if (!expect(token_kind::colon, "expected ':' after parameter name")) return params;
         if (match(token_kind::kw_const)) p.is_const = true;
-        if (match(token_kind::kw_mut)) p.is_mut = true;
+        if (match(token_kind::kw_copy)) p.is_copy = true;
+        if (check(token_kind::kw_mut) && peek(1).kind != token_kind::kw_ref) {
+          advance();
+          p.is_mut = true;
+        }
+        if (match(token_kind::kw_copy)) p.is_copy = true;
         if (match(token_kind::kw_move)) p.is_move = true;
         if (match(token_kind::kw_vaargs)) p.is_vaargs = true;
         p.type = parse_type();
@@ -506,7 +547,10 @@ private:
     f.loc = cur().loc;
     f.name = expect_ident("expected field name");
     if (!expect(token_kind::colon, "expected ':' in field declaration")) return f;
-    if (match(token_kind::kw_mut)) f.is_mut = true;
+    if (check(token_kind::kw_mut) && peek(1).kind != token_kind::kw_ref) {
+      advance();
+      f.is_mut = true;
+    }
     f.type = parse_type();
     if (match(token_kind::eq)) {
       f.default_expr = parse_expr();
@@ -571,12 +615,47 @@ private:
     f.export_block = exp_blk;
     f.export_abi = exp_abi;
     advance(); // 'fn'
-    if (check(token_kind::ident) && cur().text == "operator" &&
-        peek(1).kind == token_kind::lparen && peek(2).kind == token_kind::rparen) {
+    if (check(token_kind::ident) && cur().text == "operator") {
       advance(); // 'operator'
-      advance(); // '('
-      advance(); // ')'
-      f.name = "operator()";
+      if (check(token_kind::lparen) && peek(1).kind == token_kind::rparen) {
+        advance(); advance();
+        f.name = "operator()";
+      } else if (check(token_kind::lbracket) && peek(1).kind == token_kind::rbracket) {
+        advance(); advance();
+        f.name = "operator[]";
+      } else if (check(token_kind::plus)) { advance(); f.name = "operator+"; }
+      else if (check(token_kind::minus)) { advance(); f.name = "operator-"; }
+      else if (check(token_kind::star)) { advance(); f.name = "operator*"; }
+      else if (check(token_kind::slash)) { advance(); f.name = "operator/"; }
+      else if (check(token_kind::percent)) { advance(); f.name = "operator%"; }
+      else if (check(token_kind::eq_eq)) { advance(); f.name = "operator=="; }
+      else if (check(token_kind::bang_eq)) { advance(); f.name = "operator!="; }
+      else if (check(token_kind::lt)) { advance(); f.name = "operator<"; }
+      else if (check(token_kind::lt_eq)) { advance(); f.name = "operator<="; }
+      else if (check(token_kind::gt)) { advance(); f.name = "operator>"; }
+      else if (check(token_kind::gt_eq)) { advance(); f.name = "operator>="; }
+      else if (check(token_kind::plus_eq)) { advance(); f.name = "operator+="; }
+      else if (check(token_kind::minus_eq)) { advance(); f.name = "operator-="; }
+      else if (check(token_kind::star_eq)) { advance(); f.name = "operator*="; }
+      else if (check(token_kind::slash_eq)) { advance(); f.name = "operator/="; }
+      else if (check(token_kind::pipe_eq)) { advance(); f.name = "operator|="; }
+      else if (check(token_kind::amp_eq)) { advance(); f.name = "operator&="; }
+      else if (check(token_kind::caret_eq)) { advance(); f.name = "operator^="; }
+      else if (check(token_kind::pipe)) { advance(); f.name = "operator|"; }
+      else if (check(token_kind::amp)) { advance(); f.name = "operator&"; }
+      else if (check(token_kind::caret)) { advance(); f.name = "operator^"; }
+      else if (check(token_kind::shl)) { advance(); f.name = "operator<<"; }
+      else if (check(token_kind::shr)) { advance(); f.name = "operator>>"; }
+      else if (check(token_kind::tilde)) { advance(); f.name = "operator~"; }
+      else if (check(token_kind::ident)) {
+        std::string pfx = advance().text;
+        f.is_literal_op = true;
+        f.literal_prefix = pfx;
+        f.name = "__lit_op_" + pfx;
+      } else {
+        set_error(cur().loc, "expected operator symbol or literal prefix after 'operator'");
+        return f;
+      }
     } else {
       f.name = expect_ident("expected function name");
     }
@@ -586,6 +665,12 @@ private:
     }
     f.params = parse_param_list(true);
     if (!ok()) return f;
+    // Disambiguate unary `operator-` vs binary `operator-` and const vs mut `operator[]`.
+    if (f.name == "operator-" && f.params.size() == 1 && f.params[0].is_this) {
+      f.name = "operator_neg";
+    } else if (f.name == "operator[]" && !f.params.empty() && f.params[0].is_this && f.params[0].is_mut) {
+      f.name = "operator[]_mut";
+    }
 
     if (match(token_kind::colon)) {
       f.ret_type = parse_type();
@@ -941,6 +1026,20 @@ private:
       expect(token_kind::rparen, "expected ')' after variant types");
       return t;
     }
+    if (match(token_kind::kw_ref)) {
+      t->kind = type_expr_kind::ref_t;
+      if (match(token_kind::kw_mut)) t->is_mut = true;
+      t->args.push_back(parse_type());
+      return t;
+    }
+    if (check(token_kind::kw_mut) && peek(1).kind == token_kind::kw_ref) {
+      advance(); // 'mut'
+      advance(); // 'ref'
+      t->kind = type_expr_kind::ref_t;
+      t->is_mut = true;
+      t->args.push_back(parse_type());
+      return t;
+    }
     if (match(token_kind::kw_unique)) {
       t->kind = type_expr_kind::unique;
       t->args.push_back(parse_type());
@@ -1194,11 +1293,30 @@ private:
       }
 
       advance(); // ':'
-      if (match(token_kind::kw_mut)) {
-        s->is_mut = true;
-      }
-      if (!check(token_kind::eq)) {
-        s->type = parse_type();
+      if (check(token_kind::kw_mut) && peek(1).kind == token_kind::kw_ref) {
+        source_loc rloc = cur().loc;
+        advance(); // 'mut'
+        advance(); // 'ref'
+        auto rt = std::make_unique<type_expr>();
+        rt->kind = type_expr_kind::ref_t;
+        rt->loc = rloc;
+        rt->is_mut = true;
+        if (!check(token_kind::eq)) rt->args.push_back(parse_type());
+        s->type = std::move(rt);
+      } else if (match(token_kind::kw_ref)) {
+        auto rt = std::make_unique<type_expr>();
+        rt->kind = type_expr_kind::ref_t;
+        rt->loc = loc;
+        if (match(token_kind::kw_mut)) rt->is_mut = true;
+        if (!check(token_kind::eq)) rt->args.push_back(parse_type());
+        s->type = std::move(rt);
+      } else {
+        if (match(token_kind::kw_mut)) {
+          s->is_mut = true;
+        }
+        if (!check(token_kind::eq)) {
+          s->type = parse_type();
+        }
       }
       if (!expect(token_kind::eq, "expected '=' in variable declaration")) return s;
       s->expr1 = parse_expr();
@@ -1211,6 +1329,7 @@ private:
 
     if (check(token_kind::eq) || check(token_kind::plus_eq) ||
         check(token_kind::minus_eq) || check(token_kind::star_eq) ||
+        check(token_kind::slash_eq) ||
         check(token_kind::pipe_eq) || check(token_kind::amp_eq) ||
         check(token_kind::caret_eq)) {
       auto s = std::make_unique<stmt>();
@@ -1372,7 +1491,27 @@ private:
       t->rhs = parse_expr();
       if (!expect(token_kind::colon, "expected ':' in ternary expression")) return t;
       t->else_expr = parse_expr();
-      return t;
+      cond = std::move(t);
+    }
+    while (ok() && match(token_kind::kw_or)) {
+      auto o = std::make_unique<expr>();
+      o->kind = expr_kind::or_else;
+      o->loc = cond->loc;
+      o->lhs = std::move(cond);
+      if (match(token_kind::kw_return)) {
+        o->or_is_return = true;
+        if (!check(token_kind::semi) && !check(token_kind::rbrace) &&
+            !check(token_kind::rparen) && !check(token_kind::comma) &&
+            !check(token_kind::eof)) {
+          o->rhs = parse_expr();
+        }
+      } else if (check(token_kind::lbrace)) {
+        o->or_is_block = true;
+        o->or_body = parse_block();
+      } else {
+        o->rhs = parse_expr();
+      }
+      cond = std::move(o);
     }
     return cond;
   }
@@ -1549,6 +1688,17 @@ private:
       e->kind = expr_kind::string_lit;
       e->loc = loc;
       e->text = cur().text;
+      e->lit_prefix = cur().lit_prefix;
+      advance();
+      return e;
+    }
+    if (check(token_kind::char_lit)) {
+      auto e = std::make_unique<expr>();
+      e->kind = expr_kind::char_lit;
+      e->loc = loc;
+      e->int_val = cur().int_val;
+      e->text = cur().text;
+      e->lit_prefix = cur().lit_prefix;
       advance();
       return e;
     }
@@ -1653,7 +1803,9 @@ private:
       return e;
     }
     if (check(token_kind::kw_view) || check(token_kind::kw_array) ||
-        check(token_kind::kw_variant) || check(token_kind::kw_runtime)) {
+        check(token_kind::kw_variant) || check(token_kind::kw_runtime) ||
+        check(token_kind::kw_ref) ||
+        (check(token_kind::kw_mut) && peek(1).kind == token_kind::kw_ref)) {
       auto e = std::make_unique<expr>();
       e->kind = expr_kind::type_value;
       e->loc = loc;

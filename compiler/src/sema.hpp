@@ -20,7 +20,8 @@ namespace ta_comp {
 enum class sem_type_kind {
   unit,
   bool_t,
-  i8, u8, i16, u16, i32, u32, i64, u64,
+  i8, u8, i16, u16, i32, u32, i64, u64, i128, u128,
+  c8, c16, c32,
   f32, f64,
   usize, isize,
   pointer,
@@ -30,6 +31,7 @@ enum class sem_type_kind {
   view_t,
   array_t,
   variant_t,
+  ref_t,
   unique_t,
   shared_t,
   runtime_iface_t,
@@ -63,6 +65,7 @@ struct sem_ctor_info {
   std::string elf_symbol;
   std::vector<uint32_t> param_types;
   std::vector<bool> param_is_mut;
+  std::vector<bool> param_is_copy;
   std::vector<bool> param_is_move;
   bool returns_error = false;
   bool is_deleted = false;
@@ -77,8 +80,10 @@ struct sem_type {
   std::string export_name;
   uint32_t size = 0;
   uint32_t align = 1;
-  uint32_t elem_type_id = 0;   // view_t & array_t
+  uint32_t elem_type_id = 0;   // view_t, array_t, ref_t, unique_t, shared_t
   bool is_mut_view = false;    // view(mut T) vs view(T)
+  bool is_mut_ref = false;     // ref mut T vs ref T
+  bool contains_ref = false;   // transitive: holds ref/view/non-owning runtime I/ref-capture
   uint64_t array_len = 0;      // array(T, N)
   std::vector<uint32_t> variant_alts; // variant(T0, T1, ...)
   uint8_t variant_tag_bytes = 0;      // 0, 1, 2, or 4
@@ -128,6 +133,7 @@ struct sem_param {
   std::string name;
   uint32_t type_id = 0;
   bool is_mut = false;
+  bool is_copy = false;
   bool is_move = false;
   bool is_this = false;
 };
@@ -194,6 +200,7 @@ struct sem_iface_method {
   bool is_pure = false;
   std::vector<uint32_t> param_types;
   std::vector<bool> param_is_mut;
+  std::vector<bool> param_is_copy;
   std::vector<bool> param_is_move;
   uint32_t ret_type = 0;
 };
@@ -240,7 +247,9 @@ enum class expr_builtin_op {
   construct_op,
   destroy_op,
   view_as_op,
-  view_as_mut_op
+  view_as_mut_op,
+  error_str_op,
+  error_owner_op
 };
 
 struct lambda_cap_init {
@@ -260,6 +269,26 @@ struct sem_global_functor {
   bool is_mut = false;
 };
 
+struct sem_const_elem {
+  bool is_int = false;
+  bool is_float = false;
+  bool is_bool = false;
+  bool is_str = false;
+  int64_t ival = 0;
+  double fval = 0.0;
+  bool bval = false;
+  std::string sval;
+};
+
+struct sem_module_const {
+  std::string source_name;
+  std::string global_sym;
+  uint32_t type_id = 0;
+  bool is_array = false;
+  sem_const_elem scalar;
+  std::vector<sem_const_elem> array_elems;
+};
+
 struct expr_info {
   uint32_t type_id = 0;
   bool is_const_int = false;
@@ -270,6 +299,16 @@ struct expr_info {
   bool const_bool = false;
   bool is_const_str = false;
   std::string const_str;
+  uint32_t str_elem_tid = 0; // element type for string_lit (u8, c8, c16, c32)
+  std::vector<uint16_t> utf16_units;
+  std::vector<uint32_t> utf32_units;
+  bool is_module_const = false; // module-level const array/aggregate global
+  uint32_t or_src_tid = 0;
+  uint32_t or_err_alt = 0;
+  uint32_t or_ok_alt = 0;
+  bool or_src_is_bare_err = false;
+  bool or_block_exits = false;
+  const expr *or_block_yield_expr = nullptr;
   const tavl_value *tavl_val = nullptr;
   int ternary_const_taken = 0; // 0=runtime, 1=const then, 2=const else
   uint32_t enum_tid = 0;       // enum type for enum_name / enum_from_name / flags
@@ -293,6 +332,8 @@ struct expr_info {
   bool is_runtime_method = false; // dynamic method call through runtime I
   bool is_functor_call = false;  // receiver is e->lhs directly (not e->lhs->lhs)
   bool is_direct_fn_call = false; // static call on zero-sized fn functor (no `this` passed)
+  bool is_op_overload = false;    // binary / unary / index resolved to `operator...` method
+  bool is_literal_op_call = false; // string/char literal resolved to `fn operator <prefix>`
   bool is_global_functor = false; // identifier referring to top-level stateful functor global
   bool is_ref_capture_field = false; // implicit this.field holding ptr to outer local
   bool is_lambda_ctor = false;    // lambda construction
@@ -354,9 +395,20 @@ struct stmt_info {
   std::string match_var;
   bool is_enum_match = false;
   std::vector<match_arm_info> match_arms;
+  // Compound operator overload assignment (`a += b` -> `a.operator+=(b)`)
+  bool is_op_assign = false;
+  std::string op_assign_sym;
+  bool op_assign_rhs_by_ptr = false;
   // `for x in ...` and `for const x in ...`
   uint32_t iter_src_tid = 0;
   uint32_t iter_elem_tid = 0;
+  bool is_iter_for = false;
+  std::string iter_init_sym;
+  std::string iter_next_sym;
+  uint32_t iter_state_tid = 0;
+  uint32_t iter_res_tid = 0;
+  uint32_t iter_elem_alt = 0;
+  bool iter_init_needs_mut = false;
   bool is_const_for_type_tuple = false;
   std::vector<const_for_iter> const_for_iters;
   // `stmt_kind::local_fn`
@@ -370,6 +422,8 @@ struct sema_result {
   std::vector<sem_witness> witnesses;
   std::vector<sem_fn> functions;
   std::vector<sem_global_functor> global_functors;
+  std::vector<sem_module_const> module_consts;
+  bool uses_rt_hooks = false;
   std::vector<sem_error_def> errors;
   std::vector<sem_link_id_req> link_id_reqs;
   std::vector<sem_import_req> import_reqs;
@@ -401,8 +455,26 @@ struct sema_context {
 bool is_signed_int(sem_type_kind k);
 bool is_unsigned_int(sem_type_kind k);
 bool is_int_type(sem_type_kind k);
+bool is_char_type(sem_type_kind k);
 bool is_float_type(sem_type_kind k);
 bool is_numeric_type(sem_type_kind k);
+
+inline bool param_passed_by_ptr(const sem_param &p, const sem_type &pt, bool fn_is_copy) {
+  if (p.is_this) return true;
+  if (p.is_copy || p.is_move) return false;
+  if (p.is_mut || fn_is_copy) return true;
+  if (pt.is_move_only) return true;
+  if (pt.kind == sem_type_kind::class_t && !pt.is_fn_functor) return true;
+  return false;
+}
+
+inline bool iface_param_passed_by_ptr(bool is_mut, bool is_copy, bool is_move, const sem_type &pt) {
+  if (is_copy || is_move) return false;
+  if (is_mut) return true;
+  if (pt.is_move_only) return true;
+  if (pt.kind == sem_type_kind::class_t && !pt.is_fn_functor) return true;
+  return false;
+}
 
 sema_result analyze_module(const module_ast &ast, bool include_tests, const sema_context &ctx = {});
 

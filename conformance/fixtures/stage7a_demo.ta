@@ -1,0 +1,269 @@
+// SPDX-FileCopyrightText: 2026 Tantalum Project Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+module stage7a_demo
+
+// --- 1. Group error declarations inside namespace ---
+namespace abc {
+  error def {
+    err1,
+    err2
+  }
+}
+
+error io_fail
+
+// --- 2. Module constants & compile-time lookup tables in namespaces ---
+const fn make_squares() : array(u32, 8) {
+  arr : mut array(u32, 8) = {}
+  for i := 0..8 {
+    arr[i] = u32(i * i)
+  }
+  return arr
+}
+
+namespace math {
+  pi : const f64 = 3.141592653589793
+  two_pi : const f64 = 6.283185307179586
+  answer : const i32 = 42
+}
+
+namespace tbl {
+  squares : const array(u32, 8) = make_squares()
+  hex_lo  : const array(u8, 4)  = {'0', '1', 'a', 'f'}
+}
+
+// --- 3. Numeric interface hierarchy overload resolution ---
+fn classify(x : signed) : i32 { return 1 }
+fn classify(x : unsigned) : i32 { return 2 }
+fn classify(x : float) : i32 { return 3 }
+
+fn classify_int_vs_num(x : integral) : i32 { return 10 }
+fn classify_int_vs_num(x : number) : i32 { return 20 }
+
+fn double_signed(x : signed) : as x { return x + x }
+fn double_unsigned(x : unsigned) : as x { return x + x }
+
+// --- 4. RAII + `or` error handling helpers ---
+class handle_guard {
+  id : i32 = 0
+  log : view(mut i32)
+
+  dtor() {
+    log[0] = log[0] + id
+  }
+}
+
+fn open_handle(should_fail : bool, id : i32, log : view(mut i32)) : variant(handle_guard, error) {
+  if should_fail {
+    return abc::def::err1
+  }
+  h : handle_guard = {id, log}
+  return move h
+}
+
+fn maybe_div(a : i32, b : i32) : variant(i32, error) {
+  if b == 0 {
+    return io_fail
+  }
+  return a / b
+}
+
+fn step_err(fail : bool) : error {
+  if fail {
+    return abc::def::err2
+  }
+  return error(0)
+}
+
+fn pipeline_or_return(fail_second : bool, log : view(mut i32)) : variant(i32, error) {
+  // First handle succeeds (id=10 -> dtor adds 10)
+  h1 := open_handle(false, 10, log) or return err
+  // Second handle may fail: if it fails, h2 is NEVER constructed and NEVER dropped,
+  // while h1 IS dropped before returning err!
+  h2 := open_handle(fail_second, 100, log) or return
+  return h1.id + h2.id
+}
+
+fn pipeline_bare_err(fail : bool) : error {
+  step_err(fail) or return err
+  return error(0)
+}
+
+fn pipeline_or_block_exit(fail : bool, hits : view(mut i32)) : variant(i32, error) {
+  v := maybe_div(20, fail ? 0 : 4) or {
+    hits[0] = hits[0] + 1
+    return err
+  }
+  return v + 1
+}
+
+test "module constants in namespaces & compile-time lookup tables" {
+  ta::static_assert(math::answer == 42)
+  ta::static_assert(tbl::squares[0] == u32(0))
+  ta::static_assert(tbl::squares[5] == u32(25))
+  ta::static_assert(tbl::squares[7] == u32(49))
+  ta::static_assert(tbl::hex_lo[2] == 'a')
+
+  assert(math::pi > 3.14 && math::pi < 3.15)
+  assert(math::two_pi > 6.28)
+
+  // Runtime lookup & `.view()` over `.rodata` const array
+  idx : mut usize = usize(6)
+  assert(tbl::squares[idx] == u32(36))
+  sv := tbl::squares.view()
+  assert(sv.len == usize(8))
+  assert(sv[usize(4)] == u32(16))
+}
+
+test "i128/u128 and numeric interface hierarchy (signed/unsigned/integral/float/number)" {
+  ta::static_assert(ta::sizeof(i128) == usize(16))
+  ta::static_assert(ta::sizeof(u128) == usize(16))
+
+  big : i128 = i128(1) << i128(70)
+  big2 := big + big
+  assert((big2 >> i128(71)) == i128(1))
+
+  ubig : u128 = (u128(1) << u128(100)) + u128(7)
+  assert(u64(ubig & u128(0xff)) == u64(7))
+
+  // Overload specificity: signed/unsigned/float > integral > number
+  assert(classify(i32(-5)) == 1)
+  assert(classify(i128(-5)) == 1)
+  assert(classify(u32(5)) == 2)
+  assert(classify(u128(5)) == 2)
+  assert(classify(f64(1.5)) == 3)
+
+  assert(classify_int_vs_num(i64(7)) == 10)
+  assert(classify_int_vs_num(u16(7)) == 10)
+  assert(classify_int_vs_num(f32(1.5)) == 20)
+
+  assert(double_signed(i128(-21)) == i128(-42))
+  assert(double_unsigned(u128(21)) == u128(42))
+}
+
+test "c8/c16/c32 strings, raw strings, multiline, unicode escapes, and char literals" {
+  ta::static_assert(ta::sizeof(c8) == usize(1))
+  ta::static_assert(ta::sizeof(c16) == usize(2))
+  ta::static_assert(ta::sizeof(c32) == usize(4))
+
+  // Byte string vs UTF-8 / UTF-16 / UTF-32 code-unit lengths
+  b_zh := "ж"
+  u8_zh := c8"ж"
+  u16_zh := c16"ж"
+  u16_em := c16"😀"
+  u32_em := c32"😀"
+
+  assert(b_zh.len == usize(2))
+  assert(u8_zh.len == usize(2))
+  assert(u16_zh.len == usize(1))
+  assert(u16_zh[usize(0)] == c16'ж')
+  assert(u16_em.len == usize(2)) // UTF-16 surrogate pair
+  assert(u32_em.len == usize(1))
+  assert(u32_em[usize(0)] == c32'😀')
+
+  // Unicode & hex escapes
+  esc := c32"\u2764\U0001F600"
+  assert(esc.len == usize(2))
+  assert(u32(esc[usize(0)]) == u32(0x2764))
+  assert(u32(esc[usize(1)]) == u32(0x1F600))
+  assert("\x41\x42" == "AB")
+
+  // Raw strings: only \" and \\ are escaped; everything else stays literal!
+  path := r"C:\path\to\file"
+  assert(path == "C:\\path\\to\\file")
+  quoted := r"say \"hi\"\\"
+  assert(quoted == "say \"hi\"\\")
+  raw_u16 := rc16"a\nb"
+  assert(raw_u16.len == usize(4)) // 'a', '\', 'n', 'b'
+
+  // Multiline string literals (direct newline inside "")
+  ml := "
+ab
+c"
+  assert(ml == "\nab\nc")
+
+  // Char literals: 'a' -> u8, 'ж' -> u16, '😀' -> u32, plus explicit c8/c16/c32 prefixes
+  ch_ascii := 'a'
+  ch_bmp := 'ж'
+  ch_astral := '😀'
+  ta::static_assert(ch_ascii is u8)
+  ta::static_assert(ch_bmp is u16)
+  ta::static_assert(ch_astral is u32)
+  assert(ch_ascii == u8(97))
+  assert(ch_bmp == u16(0x0436))
+  assert(ch_astral == u32(0x1F600))
+  assert(c8'a' == c8(97))
+  assert(c16'a' == c16(97))
+  assert(c32'a' == c32(97))
+
+  // Runtime equality on view(c8), view(c16), view(c32)
+  s8_a : mut view(c8) = c8"привет"
+  s8_b := c8"привет"
+  assert(s8_a == s8_b)
+  assert(s8_a != c8"пока")
+  s16_a : mut view(c16) = c16"мир"
+  assert(s16_a == c16"мир")
+  s32_a : mut view(c32) = c32"😀!"
+  assert(s32_a == c32"😀!")
+}
+
+test "operator 'or': fallback, block yield, return err, bare error, and RAII safety" {
+  // 1. Lazy value fallback
+  v1 := maybe_div(20, 4) or 99
+  v2 := maybe_div(20, 0) or 99
+  assert(v1 == 5)
+  assert(v2 == 99)
+
+  // 2. Fallback block yielding value + access to bound `err`
+  seen : mut i32 = 0
+  v3 := maybe_div(10, 0) or {
+    if err == io_fail {
+      seen = 1
+    }
+    777
+  }
+  assert(seen == 1)
+  assert(v3 == 777)
+
+  // 3. `or return err` & `or return` with RAII guarantee (unconstructed h2 NOT dropped, h1 IS dropped!)
+  log1 : mut array(i32, 1) = {0}
+  r_fail := pipeline_or_return(true, log1.view_mut())
+  assert(r_fail is error)
+  match r_fail {
+    error { assert(r_fail == abc::def::err1) }
+    else  { assert(false) }
+  }
+  assert(log1[0] == 10) // ONLY h1 (id=10) was dropped, NOT h2 (id=100)!
+
+  log2 : mut array(i32, 1) = {0}
+  r_ok := pipeline_or_return(false, log2.view_mut())
+  assert((r_ok or -1) == 110)
+  assert(log2[0] == 110) // Both h2 and h1 dropped on normal exit
+
+  // 4. Bare error `or return err` and `or { ... }`
+  assert(pipeline_bare_err(false) == error(0))
+  assert(pipeline_bare_err(true) == abc::def::err2)
+
+  hits : mut array(i32, 1) = {0}
+  r_blk := pipeline_or_block_exit(true, hits.view_mut())
+  assert(r_blk is error)
+  assert(hits[0] == 1)
+
+  bare_hit : mut i32 = 0
+  step_err(true) or {
+    if err == abc::def::err2 { bare_hit = 1 }
+  }
+  assert(bare_hit == 1)
+}
+
+test "ta::error_str and ta::error_owner from runtime error registry" {
+  e1 := abc::def::err1
+  e2 := abc::def::err2
+  assert(ta::error_str(e1) == "abc::def::err1")
+  assert(ta::error_str(e2) == "abc::def::err2")
+  assert(ta::error_str(io_fail) == "io_fail")
+  assert(ta::error_str(error(0)) == "")
+  assert(ta::error_owner(e1) == "ta.test.stage7a_demo")
+  assert(ta::error_owner(error(0)) == "")
+}

@@ -33,6 +33,7 @@ enum class type_expr_kind {
   array,    // array(T, N)
   applied,  // my_box(i32), ring(T, N), container(i32)
   variant,    // variant(T, error)
+  ref_t,      // ref T | ref mut T | mut ref T
   unique,       // unique T
   shared,       // shared T
   runtime_iface,// runtime I | runtime mut I
@@ -69,6 +70,7 @@ enum class expr_kind {
   float_lit,
   bool_lit,
   string_lit,
+  char_lit,
   ident,
   this_expr,
   tuple_lit,  // {e1, e2}
@@ -77,6 +79,7 @@ enum class expr_kind {
   binary,     // a + b, a == b, ...
   in_op,      // flag in mask
   ternary,    // cond ? then_e : else_e
+  or_else,    // expr or fallback | expr or return [err] | expr or { ... }
   is_type,    // a is f64, a is number, T is my_iface
   type_value, // view(mut i32), array(i32, 4), etc. passed as `type` argument
   type_ctor,  // explicit MyClass{...} construction
@@ -93,11 +96,15 @@ struct expr {
   uint64_t int_val = 0;
   double float_val = 0.0;
   bool bool_val = false;
-  std::string text;          // ident / string_lit / field name
+  std::string text;          // ident / string_lit / char_lit / field name
+  std::string lit_prefix;    // optional prefix on string_lit / char_lit (e.g. "c8", "r", "rc16")
   token_kind op = token_kind::eof;
   expr_ptr lhs;
   expr_ptr rhs;
   expr_ptr else_expr;        // for ternary
+  bool or_is_return = false; // for or_else: `expr or return [rhs]`
+  bool or_is_block = false;  // for or_else: `expr or { or_body }`
+  std::vector<stmt_ptr> or_body;
   type_ptr target_type;      // for is_type / type_value / type_ctor
   std::vector<expr_ptr> elems; // tuple_lit / call args / type_ctor args
   std::vector<std::string> elem_names; // optional named tuple elements `{b := 10}`
@@ -170,6 +177,7 @@ struct param_decl {
   source_loc loc;
   std::string name;
   bool is_mut = false;
+  bool is_copy = false;
   bool is_move = false;
   bool is_const = false;
   bool is_type_param = false;
@@ -206,6 +214,8 @@ struct fn_decl {
   bool is_swap = false;
   bool is_const_fn = false;
   bool is_pure = false;
+  bool is_literal_op = false;
+  std::string literal_prefix; // for `fn operator <prefix>(s : view(u8)) : R`
   bool is_deleted = false;
   bool is_defaulted = false;
 };
@@ -282,6 +292,15 @@ struct error_decl {
   std::string export_block;
 };
 
+struct const_decl {
+  source_loc loc;
+  std::string name;
+  std::string ns_prefix;
+  std::string export_block;
+  type_ptr type; // optional explicit type (`pi : const f64 = ...` or `pi : const = ...`)
+  expr_ptr init;
+};
+
 struct test_decl {
   source_loc loc;
   std::string name;
@@ -293,6 +312,7 @@ struct module_ast {
   std::vector<import_decl> imports;
   std::vector<using_decl> usings;
   std::vector<error_decl> errors;
+  std::vector<const_decl> consts;
   std::vector<enum_decl> enums;
   std::vector<interface_decl> interfaces;
   std::vector<class_decl> classes;

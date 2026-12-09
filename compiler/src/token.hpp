@@ -22,6 +22,7 @@ enum class token_kind {
   int_lit,
   float_lit,
   string_lit,
+  char_lit,
 
   // Keywords
   kw_module,
@@ -44,6 +45,7 @@ enum class token_kind {
   kw_from,
   kw_impl,
   kw_mut,
+  kw_ref,
   kw_move,
   kw_const,
   kw_any,
@@ -64,6 +66,7 @@ enum class token_kind {
   kw_runtime,
   kw_if,
   kw_else,
+  kw_or,
   kw_while,
   kw_for,
   kw_do,
@@ -108,6 +111,7 @@ enum class token_kind {
   star,       // *
   star_eq,    // *=
   slash,      // /
+  slash_eq,   // /=
   percent,    // %
   amp,        // &
   amp_eq,     // &=
@@ -128,6 +132,7 @@ struct token {
   double float_val = 0.0;
   source_loc loc;
   bool is_virtual_semi = false;
+  std::string lit_prefix; // optional prefix on string_lit / char_lit (e.g. "c8", "r", "rc16", "u8")
 };
 
 const char *token_kind_name(token_kind k);

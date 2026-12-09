@@ -271,5 +271,35 @@ if(TA_BUILD_TOOLS)
           $<TARGET_OBJECTS:budget_alloc_obj>
           "${CMAKE_CURRENT_SOURCE_DIR}/fixtures"
       )
+
+      add_executable(test_stage7a
+        test_stage7a.cpp
+      )
+      target_link_libraries(test_stage7a PRIVATE ta_compiler ta_runtime)
+      target_compile_features(test_stage7a PRIVATE cxx_std_20)
+      target_compile_options(test_stage7a PRIVATE -Wall -Wextra -Wpedantic -Werror)
+      add_dependencies(test_stage7a ta)
+
+      add_test(
+        NAME conformance_stage7a
+        COMMAND test_stage7a
+          $<TARGET_FILE:ta>
+          "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/stage7a_demo.ta"
+      )
+
+      add_executable(test_stage7b
+        test_stage7b.cpp
+      )
+      target_link_libraries(test_stage7b PRIVATE ta_compiler ta_runtime)
+      target_compile_features(test_stage7b PRIVATE cxx_std_20)
+      target_compile_options(test_stage7b PRIVATE -Wall -Wextra -Wpedantic -Werror)
+      add_dependencies(test_stage7b ta)
+
+      add_test(
+        NAME conformance_stage7b
+        COMMAND test_stage7b
+          $<TARGET_FILE:ta>
+          "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/stage7b_demo.ta"
+      )
     endif()
 endif()

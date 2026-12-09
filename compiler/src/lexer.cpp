@@ -17,6 +17,7 @@ bool triggers_asi(token_kind k) {
     case token_kind::int_lit:
     case token_kind::float_lit:
     case token_kind::string_lit:
+    case token_kind::char_lit:
     case token_kind::kw_true:
     case token_kind::kw_false:
     case token_kind::kw_return:
@@ -60,6 +61,7 @@ const std::unordered_map<std::string, token_kind> &keyword_map() {
     {"from", token_kind::kw_from},
     {"impl", token_kind::kw_impl},
     {"mut", token_kind::kw_mut},
+    {"ref", token_kind::kw_ref},
     {"move", token_kind::kw_move},
     {"const", token_kind::kw_const},
     {"any", token_kind::kw_any},
@@ -80,6 +82,7 @@ const std::unordered_map<std::string, token_kind> &keyword_map() {
     {"runtime", token_kind::kw_runtime},
     {"if", token_kind::kw_if},
     {"else", token_kind::kw_else},
+    {"or", token_kind::kw_or},
     {"while", token_kind::kw_while},
     {"for", token_kind::kw_for},
     {"do", token_kind::kw_do},
@@ -114,6 +117,7 @@ const char *token_kind_name(token_kind k) {
     case token_kind::int_lit: return "integer";
     case token_kind::float_lit: return "float";
     case token_kind::string_lit: return "string";
+    case token_kind::char_lit: return "char";
     case token_kind::kw_module: return "'module'";
     case token_kind::kw_import: return "'import'";
     case token_kind::kw_mod: return "'mod'";
@@ -134,6 +138,7 @@ const char *token_kind_name(token_kind k) {
     case token_kind::kw_from: return "'from'";
     case token_kind::kw_impl: return "'impl'";
     case token_kind::kw_mut: return "'mut'";
+    case token_kind::kw_ref: return "'ref'";
     case token_kind::kw_move: return "'move'";
     case token_kind::kw_const: return "'const'";
     case token_kind::kw_any: return "'any'";
@@ -154,6 +159,7 @@ const char *token_kind_name(token_kind k) {
     case token_kind::kw_runtime: return "'runtime'";
     case token_kind::kw_if: return "'if'";
     case token_kind::kw_else: return "'else'";
+    case token_kind::kw_or: return "'or'";
     case token_kind::kw_while: return "'while'";
     case token_kind::kw_for: return "'for'";
     case token_kind::kw_do: return "'do'";
@@ -196,6 +202,7 @@ const char *token_kind_name(token_kind k) {
     case token_kind::star: return "'*'";
     case token_kind::star_eq: return "'*='";
     case token_kind::slash: return "'/'";
+    case token_kind::slash_eq: return "'/='";
     case token_kind::percent: return "'%'";
     case token_kind::amp: return "'&'";
     case token_kind::amp_eq: return "'&='";
@@ -211,8 +218,75 @@ const char *token_kind_name(token_kind k) {
   return "token";
 }
 
+static bool validate_utf8_source(const std::string &src, std::string &err_out) {
+  size_t i = 0;
+  uint32_t line = 1, col = 1;
+  while (i < src.size()) {
+    uint8_t b0 = static_cast<uint8_t>(src[i]);
+    if (b0 < 0x80u) {
+      if (b0 == '\n') { line++; col = 1; } else { col++; }
+      i++;
+      continue;
+    }
+    uint32_t cp = 0;
+    size_t need = 0;
+    uint32_t min_cp = 0;
+    if ((b0 & 0xE0u) == 0xC0u) { cp = b0 & 0x1Fu; need = 2; min_cp = 0x80u; }
+    else if ((b0 & 0xF0u) == 0xE0u) { cp = b0 & 0x0Fu; need = 3; min_cp = 0x800u; }
+    else if ((b0 & 0xF8u) == 0xF0u) { cp = b0 & 0x07u; need = 4; min_cp = 0x10000u; }
+    else {
+      err_out = std::to_string(line) + ":" + std::to_string(col) + ": invalid UTF-8 lead byte in source file";
+      return false;
+    }
+    if (i + need > src.size()) {
+      err_out = std::to_string(line) + ":" + std::to_string(col) + ": truncated UTF-8 sequence in source file";
+      return false;
+    }
+    for (size_t k = 1; k < need; ++k) {
+      uint8_t bk = static_cast<uint8_t>(src[i + k]);
+      if ((bk & 0xC0u) != 0x80u) {
+        err_out = std::to_string(line) + ":" + std::to_string(col) + ": invalid UTF-8 continuation byte";
+        return false;
+      }
+      cp = (cp << 6) | (bk & 0x3Fu);
+    }
+    if (cp < min_cp || cp > 0x10FFFFu || (cp >= 0xD800u && cp <= 0xDFFFu)) {
+      err_out = std::to_string(line) + ":" + std::to_string(col) + ": invalid Unicode scalar value in UTF-8 source";
+      return false;
+    }
+    i += need;
+    col++;
+  }
+  return true;
+}
+
+static void append_utf8_cp(std::string &out, uint32_t cp) {
+  if (cp <= 0x7Fu) {
+    out.push_back(static_cast<char>(cp));
+  } else if (cp <= 0x7FFu) {
+    out.push_back(static_cast<char>(0xC0u | (cp >> 6)));
+    out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+  } else if (cp <= 0xFFFFu) {
+    out.push_back(static_cast<char>(0xE0u | (cp >> 12)));
+    out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+    out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+  } else {
+    out.push_back(static_cast<char>(0xF0u | (cp >> 18)));
+    out.push_back(static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu)));
+    out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+    out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+  }
+}
+
+static bool is_raw_str_prefix(const std::string &pfx) {
+  return pfx == "r" || pfx == "rc" || pfx == "rc8" || pfx == "rc16" || pfx == "rc32";
+}
+
 lex_result lex_source(const std::string &src) {
   lex_result res;
+  if (!validate_utf8_source(src, res.error)) {
+    return res;
+  }
   size_t i = 0;
   uint32_t line = 1;
   uint32_t col = 1;
@@ -284,42 +358,142 @@ lex_result lex_source(const std::string &src) {
       continue;
     }
 
-    // String literal
-    if (c == '"') {
-      advance();
+    auto lex_quoted_lit = [&](char quote, const std::string &prefix, source_loc lloc) -> bool {
+      bool is_char = (quote == '\'');
+      bool is_raw = !is_char && is_raw_str_prefix(prefix);
+      advance(); // opening quote
       std::string val;
       bool closed = false;
+      auto read_hex_digits = [&](int n, uint32_t &out_v) -> bool {
+        out_v = 0;
+        for (int k = 0; k < n; ++k) {
+          if (i >= src.size() || !std::isxdigit(static_cast<unsigned char>(peek()))) return false;
+          char h = advance();
+          uint32_t d = (h >= '0' && h <= '9') ? static_cast<uint32_t>(h - '0')
+                       : (h >= 'a' && h <= 'f') ? static_cast<uint32_t>(h - 'a' + 10)
+                                                : static_cast<uint32_t>(h - 'A' + 10);
+          out_v = (out_v << 4) | d;
+        }
+        return true;
+      };
       while (i < src.size()) {
         char sc = advance();
-        if (sc == '"') {
+        if (sc == quote) {
           closed = true;
           break;
         }
         if (sc == '\\') {
           if (i >= src.size()) break;
+          if (is_raw) {
+            char nxt = peek();
+            if (nxt == quote || nxt == '\\') {
+              val.push_back(advance());
+            } else {
+              val.push_back('\\');
+            }
+            continue;
+          }
           char esc = advance();
           switch (esc) {
             case 'n': val.push_back('\n'); break;
             case 'r': val.push_back('\r'); break;
             case 't': val.push_back('\t'); break;
+            case 'a': val.push_back('\a'); break;
+            case 'b': val.push_back('\b'); break;
+            case 'f': val.push_back('\f'); break;
+            case 'v': val.push_back('\v'); break;
             case '"': val.push_back('"'); break;
+            case '\'': val.push_back('\''); break;
             case '\\': val.push_back('\\'); break;
             case '0': val.push_back('\0'); break;
+            case 'x': {
+              uint32_t hv = 0;
+              if (!read_hex_digits(2, hv)) {
+                res.error = std::to_string(lloc.line) + ":" + std::to_string(lloc.col) +
+                            ": invalid \\xHH hex escape";
+                return false;
+              }
+              val.push_back(static_cast<char>(hv));
+              break;
+            }
+            case 'u':
+            case 'U': {
+              uint32_t cp = 0;
+              int nd = (esc == 'u') ? 4 : 8;
+              if (!read_hex_digits(nd, cp) || cp > 0x10FFFFu || (cp >= 0xD800u && cp <= 0xDFFFu)) {
+                res.error = std::to_string(lloc.line) + ":" + std::to_string(lloc.col) +
+                            ": invalid Unicode escape";
+                return false;
+              }
+              append_utf8_cp(val, cp);
+              break;
+            }
             default:
-              res.error = std::to_string(loc.line) + ":" + std::to_string(loc.col) +
-                          ": unknown string escape";
-              return res;
+              res.error = std::to_string(lloc.line) + ":" + std::to_string(lloc.col) +
+                          ": unknown string/char escape '\\" + std::string(1, esc) + "'";
+              return false;
           }
         } else {
           val.push_back(sc);
         }
       }
       if (!closed) {
-        res.error = std::to_string(loc.line) + ":" + std::to_string(loc.col) +
-                    ": unterminated string literal";
-        return res;
+        res.error = std::to_string(lloc.line) + ":" + std::to_string(lloc.col) +
+                    (is_char ? ": unterminated char literal" : ": unterminated string literal");
+        return false;
       }
-      res.tokens.push_back({token_kind::string_lit, std::move(val), 0, 0.0, loc, false});
+      token t;
+      t.kind = is_char ? token_kind::char_lit : token_kind::string_lit;
+      t.text = std::move(val);
+      t.loc = lloc;
+      t.lit_prefix = prefix;
+      if (is_char) {
+        // Decode strictly 1 Unicode scalar value (or 1 raw byte for \xHH)
+        if (t.text.empty()) {
+          res.error = std::to_string(lloc.line) + ":" + std::to_string(lloc.col) +
+                      ": empty char literal";
+          return false;
+        }
+        uint8_t b0 = static_cast<uint8_t>(t.text[0]);
+        uint32_t cp = 0;
+        size_t clen = 1;
+        if (b0 < 0x80u) {
+          cp = b0;
+          clen = 1;
+        } else if ((b0 & 0xE0u) == 0xC0u && t.text.size() >= 2) {
+          cp = ((b0 & 0x1Fu) << 6) | (static_cast<uint8_t>(t.text[1]) & 0x3Fu);
+          clen = 2;
+        } else if ((b0 & 0xF0u) == 0xE0u && t.text.size() >= 3) {
+          cp = ((b0 & 0x0Fu) << 12) | ((static_cast<uint8_t>(t.text[1]) & 0x3Fu) << 6) |
+               (static_cast<uint8_t>(t.text[2]) & 0x3Fu);
+          clen = 3;
+        } else if ((b0 & 0xF8u) == 0xF0u && t.text.size() >= 4) {
+          cp = ((b0 & 0x07u) << 18) | ((static_cast<uint8_t>(t.text[1]) & 0x3Fu) << 12) |
+               ((static_cast<uint8_t>(t.text[2]) & 0x3Fu) << 6) |
+               (static_cast<uint8_t>(t.text[3]) & 0x3Fu);
+          clen = 4;
+        } else if (t.text.size() == 1) {
+          cp = b0; // raw \x80..\xFF byte
+          clen = 1;
+        } else {
+          res.error = std::to_string(lloc.line) + ":" + std::to_string(lloc.col) +
+                      ": invalid UTF-8 in char literal";
+          return false;
+        }
+        if (clen != t.text.size()) {
+          res.error = std::to_string(lloc.line) + ":" + std::to_string(lloc.col) +
+                      ": char literal must contain exactly one character";
+          return false;
+        }
+        t.int_val = cp;
+      }
+      res.tokens.push_back(std::move(t));
+      return true;
+    };
+
+    // String or char literal
+    if (c == '"' || c == '\'') {
+      if (!lex_quoted_lit(c, "", loc)) return res;
       continue;
     }
 
@@ -363,23 +537,27 @@ lex_result lex_source(const std::string &src) {
       continue;
     }
 
-    // Identifier / keyword
+    // Identifier / keyword (or prefixed string/char literal like `c8"..."`, `r"..."`, `c32'😀'`)
     if (is_ident_start(c)) {
       std::string id;
       while (i < src.size() && is_ident_cont(peek())) {
         id.push_back(advance());
       }
+      if (peek() == '"' || peek() == '\'') {
+        if (!lex_quoted_lit(peek(), id, loc)) return res;
+        continue;
+      }
       const auto &km = keyword_map();
       auto it = km.find(id);
       token_kind kind = (it != km.end()) ? it->second : token_kind::ident;
-      res.tokens.push_back({kind, std::move(id), 0, 0.0, loc, false});
+      res.tokens.push_back({kind, std::move(id), 0, 0.0, loc, false, ""});
       continue;
     }
 
     // Multi-char and single-char punctuation
     auto push_tok = [&](token_kind k, const char *txt, int n) {
       for (int k_i = 0; k_i < n; ++k_i) advance();
-      res.tokens.push_back({k, txt, 0, 0.0, loc, false});
+      res.tokens.push_back({k, txt, 0, 0.0, loc, false, ""});
     };
 
     char n1 = peek(1);
@@ -398,6 +576,7 @@ lex_result lex_source(const std::string &src) {
     if (c == '+' && n1 == '=') { push_tok(token_kind::plus_eq, "+=", 2); continue; }
     if (c == '-' && n1 == '=') { push_tok(token_kind::minus_eq, "-=", 2); continue; }
     if (c == '*' && n1 == '=') { push_tok(token_kind::star_eq, "*=", 2); continue; }
+    if (c == '/' && n1 == '=') { push_tok(token_kind::slash_eq, "/=", 2); continue; }
     if (c == '&' && n1 == '=') { push_tok(token_kind::amp_eq, "&=", 2); continue; }
     if (c == '|' && n1 == '=') { push_tok(token_kind::pipe_eq, "|=", 2); continue; }
     if (c == '^' && n1 == '=') { push_tok(token_kind::caret_eq, "^=", 2); continue; }
@@ -437,7 +616,7 @@ lex_result lex_source(const std::string &src) {
   }
 
   emit_virtual_semi({line, col});
-  res.tokens.push_back({token_kind::eof, "", 0, 0.0, {line, col}, false});
+  res.tokens.push_back({token_kind::eof, "", 0, 0.0, {line, col}, false, ""});
   return res;
 }
 

@@ -1,0 +1,400 @@
+// SPDX-FileCopyrightText: 2026 Tantalum Project Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+module stage7b_demo
+
+error lookup {
+  not_found
+}
+
+// ---- 1. ref T, ref mut T, mut ref T, variant(ref T, unit) ----
+
+fn bump_ref(r : ref mut i32, delta : i32) {
+  r += delta
+}
+
+fn read_ref(r : ref i32) : i32 {
+  return r + 1
+}
+
+fn pick_larger(a : ref i32, b : ref i32) : ref i32 {
+  if a >= b {
+    return a
+  }
+  return b
+}
+
+class pair {
+  x : i32 = 0
+  y : i32 = 0
+}
+
+// ---- 2. Borrow-by-default (`a : T`) vs explicit `a : copy T` ----
+
+class heavy_box {
+  val : i32 = 0
+  copies : view(mut i32)
+
+  copy(o) {
+    this.val = o.val
+    this.copies = o.copies
+    this.copies[0] = this.copies[0] + 1
+  }
+}
+
+fn inspect_borrow(b : heavy_box) : i32 {
+  return b.val * 2
+}
+
+fn take_explicit_copy(b : copy heavy_box) : i32 {
+  return b.val + 1
+}
+
+fn take_mut_copy(b : mut copy heavy_box) : i32 {
+  b.val += 100
+  return b.val
+}
+
+// ---- 3. Operator overloading (`+`, `-`, unary `-`, `*`, `==`, `!=`, `<`, `+=`, `operator[]` const & mut) ----
+
+class vec2 {
+  x : i32 = 0
+  y : i32 = 0
+
+  pure fn operator+(this : self, o : self) : vec2 {
+    return vec2{this.x + o.x, this.y + o.y}
+  }
+
+  pure fn operator-(this : self, o : self) : vec2 {
+    return vec2{this.x - o.x, this.y - o.y}
+  }
+
+  pure fn operator-(this : self) : vec2 {
+    return vec2{-this.x, -this.y}
+  }
+
+  pure fn operator*(this : self, s : i32) : vec2 {
+    return vec2{this.x * s, this.y * s}
+  }
+
+  pure fn operator==(this : self, o : self) : bool {
+    return this.x == o.x && this.y == o.y
+  }
+
+  pure fn operator!=(this : self, o : self) : bool {
+    return this.x != o.x || this.y != o.y
+  }
+
+  pure fn operator<(this : self, o : self) : bool {
+    return (this.x * this.x + this.y * this.y) < (o.x * o.x + o.y * o.y)
+  }
+
+  fn operator+=(this : mut self, o : self) {
+    this.x += o.x
+    this.y += o.y
+  }
+
+  fn operator-=(this : mut self, o : self) {
+    this.x -= o.x
+    this.y -= o.y
+  }
+}
+
+pure fn pure_vec_math(a : vec2, b : vec2) : vec2 {
+  return -(a + b) * 2
+}
+
+// ---- 4. Non-contiguous / custom container with `operator[]`, `variant(ref T, unit)`, & stack iterator ----
+
+class int_bag_iter {
+  bag : ref int_bag
+  idx : usize = 0
+
+  fn next(this : mut self) : variant(ref i32, unit) {
+    if this.idx >= this.bag.len {
+      return {}
+    }
+    i := this.idx
+    this.idx += usize(1)
+    return this.bag.data[i]
+  }
+}
+
+class int_bag_iter_mut {
+  bag : ref mut int_bag
+  idx : usize = 0
+
+  fn next(this : mut self) : variant(ref mut i32, unit) {
+    if this.idx >= this.bag.len {
+      return {}
+    }
+    i := this.idx
+    this.idx += usize(1)
+    return this.bag.data[i]
+  }
+}
+
+class int_bag {
+  data : array(i32, 8) = {}
+  len : usize = 0
+
+  fn push(this : mut self, v : i32) {
+    if this.len < usize(8) {
+      this.data[this.len] = v
+      this.len += usize(1)
+    }
+  }
+
+  fn operator[](this : self, i : usize) : ref i32 {
+    return this.data[i]
+  }
+
+  fn operator[](this : mut self, i : usize) : ref mut i32 {
+    return this.data[i]
+  }
+
+  fn find(this : self, target : i32) : variant(ref i32, unit) {
+    for i := usize(0)..this.len {
+      if this.data[i] == target {
+        return this.data[i]
+      }
+    }
+    return {}
+  }
+
+  fn find_mut(this : mut self, target : i32) : variant(ref mut i32, unit) {
+    for i := usize(0)..this.len {
+      if this.data[i] == target {
+        return this.data[i]
+      }
+    }
+    return {}
+  }
+
+  fn find_or_err(this : self, target : i32) : variant(ref i32, error) {
+    for i := usize(0)..this.len {
+      if this.data[i] == target {
+        return this.data[i]
+      }
+    }
+    return lookup::not_found
+  }
+
+  fn iter(this : self) : int_bag_iter {
+    return int_bag_iter{this, usize(0)}
+  }
+
+  fn iter_mut(this : mut self) : int_bag_iter_mut {
+    return int_bag_iter_mut{this, usize(0)}
+  }
+}
+
+// Non-usize key `operator[]` (tiny string-keyed map)
+class kv_map {
+  k0 : view(u8) = "alpha"
+  v0 : i32 = 10
+  k1 : view(u8) = "beta"
+  v1 : i32 = 20
+
+  fn operator[](this : self, key : view(u8)) : ref i32 {
+    if key == this.k0 {
+      return this.v0
+    }
+    return this.v1
+  }
+
+  fn operator[](this : mut self, key : view(u8)) : ref mut i32 {
+    if key == this.k0 {
+      return this.v0
+    }
+    return this.v1
+  }
+}
+
+// ---- 5. User-defined prefix literal operators ----
+
+pure fn operator fnv(s : view(u8)) : u64 {
+  h : mut u64 = u64(2166136261)
+  for b := s {
+    h = (h ^ u64(b)) * u64(16777619)
+  }
+  return h
+}
+
+pure fn operator len_i32(s : view(u8)) : i32 {
+  return i32(s.len)
+}
+
+pure fn pure_lit_check() : i32 {
+  return len_i32"hello" + len_i32"world!"
+}
+
+// ---- Tests ----
+
+test "ref T, ref mut T, mut ref T, auto-deref and NLL" {
+  x : mut i32 = 10
+  r : ref mut i32 = x
+  r = 25
+  r += 5
+  assert(r == 30)
+  // NLL: r is not used after the previous line -> x is free again!
+  assert(x == 30)
+
+  // `mut ref T` synonym and inferred `r : ref = x` / `r : ref mut = x`
+  rm : mut ref i32 = x
+  bump_ref(rm, 7)
+  assert(rm == 37)
+
+  ri : ref = x
+  assert(read_ref(ri) == 38)
+  // Safe narrowing: ref mut T -> ref T
+  rm2 : ref mut = x
+  assert(read_ref(rm2) == 38)
+  assert(x == 37)
+
+  // Returning ref derived from parameters
+  a := 12
+  b := 44
+  big := pick_larger(a, b)
+  assert(big == 44)
+
+  // Compound /= on scalar
+  q : mut i32 = 100
+  q /= 4
+  assert(q == 25)
+}
+
+test "variant(ref T, unit) nullable non-owning ref replacement and or" {
+  bag : mut int_bag = {}
+  bag.push(10)
+  bag.push(20)
+  bag.push(30)
+
+  found := bag.find(20)
+  hit : mut i32 = 0
+  if found is ref i32 {
+    hit = found
+  }
+  assert(hit == 20)
+
+  missing := bag.find(999)
+  assert(missing is unit)
+
+  // Mutable ref through variant(ref mut T, unit) mutates element in place!
+  fm := bag.find_mut(20)
+  match fm {
+    ref mut i32 {
+      fm = 200
+    }
+    unit {
+      assert(false)
+    }
+  }
+  assert(bag[usize(1)] == 200)
+
+  // `variant(ref T, error)` with `or`
+  v_ok : i32 = bag.find_or_err(30) or -1
+  assert(v_ok == 30)
+  v_miss : i32 = bag.find_or_err(777) or -1
+  assert(v_miss == -1)
+}
+
+test "borrow-by-default vs explicit copy parameter" {
+  cnt : mut array(i32, 1) = {}
+  b : heavy_box = {42, cnt.view_mut()}
+
+  // Borrow-by-default: ZERO copies!
+  assert(inspect_borrow(b) == 84)
+  assert(cnt[0] == 0)
+
+  // Explicit `copy`: invokes copy(o) once!
+  assert(take_explicit_copy(b) == 43)
+  assert(cnt[0] == 1)
+
+  // `mut copy`: invokes copy(o), mutates local copy, caller `b.val` unchanged!
+  assert(take_mut_copy(b) == 142)
+  assert(cnt[0] == 2)
+  assert(b.val == 42)
+}
+
+test "disjoint struct field borrows and swap" {
+  p : mut pair = {3, 9}
+  rx : ref mut = p.x
+  ry : ref mut = p.y
+  rx += 10
+  ry += 20
+  assert(rx == 13 && ry == 29)
+  // After NLL release of rx/ry, swap disjoint fields directly!
+  swap(p.x, p.y)
+  assert(p.x == 29 && p.y == 13)
+}
+
+test "operator overloading and const/mut operator[]" {
+  a := vec2{3, 4}
+  b := vec2{1, 2}
+  c := a + b
+  assert(c == vec2{4, 6})
+  assert(c != a)
+  assert(a - b == vec2{2, 2})
+  assert(-b == vec2{-1, -2})
+  assert(b * 3 == vec2{3, 6})
+  assert(b < a)
+  assert(pure_vec_math(a, b) == vec2{-8, -12})
+
+  acc : mut vec2 = {10, 20}
+  acc += b
+  assert(acc == vec2{11, 22})
+  acc -= vec2{1, 2}
+  assert(acc == vec2{10, 20})
+
+  // Const and mut operator[]
+  bag : mut int_bag = {}
+  bag.push(5)
+  bag.push(15)
+  bag.push(25)
+  assert(bag[usize(0)] == 5)
+  bag[usize(1)] = 50
+  bag[usize(1)] += 5
+  assert(bag[usize(1)] == 55)
+
+  // Non-usize key operator[] (`view(u8)` key)
+  m : mut kv_map = {}
+  assert(m["alpha"] == 10)
+  assert(m["beta"] == 20)
+  m["beta"] = 99
+  assert(m["beta"] == 99)
+}
+
+test "user-defined prefix literal operators" {
+  assert(pure_lit_check() == 11)
+  h1 := fnv"tantalum"
+  h2 := fnv"tantalum"
+  h3 := fnv"other"
+  assert(h1 == h2)
+  assert(h1 != h3)
+}
+
+test "zero-cost stack iterator protocol in for loops" {
+  bag : mut int_bag = {}
+  bag.push(2)
+  bag.push(4)
+  bag.push(6)
+  bag.push(8)
+
+  sum : mut i32 = 0
+  for x := bag {
+    sum += x
+  }
+  assert(sum == 20)
+
+  // Mutable iteration via `iter_mut` yielding `ref mut i32`
+  for x : mut = bag {
+    x *= 10
+  }
+
+  sum2 : mut i32 = 0
+  for x := bag {
+    sum2 += x
+  }
+  assert(sum2 == 200)
+}

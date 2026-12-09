@@ -48,6 +48,7 @@ extern "C" {
 #define TA_SEC_META         ".ta.meta"
 #define TA_SEC_ERRORS       ".ta.errors"
 #define TA_SEC_ERROR_SLOTS  ".ta.error_slots"
+#define TA_SEC_RT_HOOKS     ".ta.rt_hooks"
 #define TA_SEC_SIG          ".ta.sig"
 #define TA_SEC_DOC          ".ta.doc"
 #define TA_SEC_HINTS        ".ta.hints"
@@ -110,7 +111,12 @@ typedef enum ta_builtin_type_id_e {
     TA_TYPE_ISIZE   = 13u,
     TA_TYPE_POINTER = 14u,
     TA_TYPE_ERROR   = 15u,
-    TA_TYPE_BUILTIN_MAX_DEFINED = 15u,
+    TA_TYPE_I128    = 16u,
+    TA_TYPE_U128    = 17u,
+    TA_TYPE_C8      = 18u,
+    TA_TYPE_C16     = 19u,
+    TA_TYPE_C32     = 20u,
+    TA_TYPE_BUILTIN_MAX_DEFINED = 20u,
     TA_TYPE_USER_BASE = 64u
 } ta_builtin_type_id_t;
 
