@@ -20,9 +20,12 @@ extern "C" {
 typedef struct ta_import_provider_s {
     const char        *alias;
     const char        *block;
-    const uint8_t     *api_hash; /* 32-byte expected SHA-256 of provider API */
-    const void *const *fn_ptrs;  /* native entry pointers indexed by fn_idx */
+    const uint8_t     *api_hash;          /* 32-byte expected SHA-256 of provider API */
+    const void *const *fn_ptrs;           /* native entry pointers indexed by fn_idx */
     uint32_t           fn_count;
+    const char        *library_id;        /* optional provider library_id (required for PUBLISHER_ONLY) */
+    const uint8_t     *payload_hash;      /* optional 32-byte provider payload_hash (required for EXACT_PAYLOAD_HASH) */
+    int                publisher_verified;/* non-zero if provider's publisher signature passed trust check */
 } ta_import_provider_t;
 
 typedef struct ta_lib_read_opts_s {

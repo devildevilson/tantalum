@@ -320,6 +320,8 @@ typedef struct ta_import_lib_spec_s {
     const char                 *required_lib_id; /* NULL if any */
     const ta_import_sym_spec_t *syms;
     uint32_t                    sym_count;
+    const uint8_t              *exact_hashes;     /* exact_hash_count * TA_HASH_SIZE */
+    uint32_t                    exact_hash_count;
 } ta_import_lib_spec_t;
 
 ta_status_t ta_build_imports(const ta_import_lib_spec_t *libs,

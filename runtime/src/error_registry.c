@@ -7,12 +7,14 @@
 #include "ta_runtime/crypto.h"
 
 #include <pthread.h>
+#include <sodium.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 struct ta_error_registry_s {
     pthread_mutex_t mu;
+    uint64_t        hash_seed;  /* per-registry random seed against collision DoS */
     char          **keys;       /* index (id - 1) -> heap-owned NUL-terminated canonical key */
     char          **paths;      /* index (id - 1) -> technical path (e.g. "abc::def::err1") */
     char          **owners;     /* index (id - 1) -> technical owner library/module ID */
@@ -22,8 +24,8 @@ struct ta_error_registry_s {
     uint32_t        cap;
 };
 
-static uint64_t fnv1a_str(const char *s) {
-    uint64_t h = 14695981039346656037ULL;
+static uint64_t fnv1a_str(uint64_t seed, const char *s) {
+    uint64_t h = 14695981039346656037ULL ^ seed;
     for (const unsigned char *p = (const unsigned char *)s; *p; ++p) {
         h ^= (uint64_t)(*p);
         h *= 1099511628211ULL;
@@ -36,7 +38,7 @@ static int registry_rehash(ta_error_registry_t *reg, uint32_t new_bcap) {
     if (!nb) return 0;
     uint32_t mask = new_bcap - 1u;
     for (uint32_t i = 0; i < reg->count; ++i) {
-        uint32_t slot = (uint32_t)(fnv1a_str(reg->keys[i]) & (uint64_t)mask);
+        uint32_t slot = (uint32_t)(fnv1a_str(reg->hash_seed, reg->keys[i]) & (uint64_t)mask);
         while (nb[slot] != 0u) {
             slot = (slot + 1u) & mask;
         }
@@ -51,6 +53,9 @@ static int registry_rehash(ta_error_registry_t *reg, uint32_t new_bcap) {
 ta_error_registry_t *ta_error_registry_create(void) {
     ta_error_registry_t *reg = calloc(1, sizeof(*reg));
     if (!reg) return NULL;
+    if (ta_crypto_init() == TA_OK) {
+        randombytes_buf(&reg->hash_seed, sizeof(reg->hash_seed));
+    }
     if (pthread_mutex_init(&reg->mu, NULL) != 0) {
         free(reg);
         return NULL;
@@ -100,7 +105,7 @@ ta_status_t ta_error_intern_with_meta(ta_error_registry_t *reg,
     }
 
     pthread_mutex_lock(&reg->mu);
-    uint64_t h = fnv1a_str(canonical_key);
+    uint64_t h = fnv1a_str(reg->hash_seed, canonical_key);
     if (reg->bucket_cap > 0u) {
         uint32_t mask = reg->bucket_cap - 1u;
         uint32_t slot = (uint32_t)(h & (uint64_t)mask);

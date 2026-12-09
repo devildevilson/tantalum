@@ -166,7 +166,9 @@ static bool is_valid_utf8(const uint8_t *s, size_t len) {
     size_t i = 0;
     while (i < len) {
         uint8_t b0 = s[i];
-        if (b0 < 0x80u) {
+        if (b0 == 0x00u) {
+            return false; /* forbid embedded NUL in string pool */
+        } else if (b0 < 0x80u) {
             i += 1;
         } else if ((b0 & 0xE0u) == 0xC0u) {
             if (i + 1 >= len) return false;
@@ -2169,6 +2171,7 @@ ta_status_t ta_build_imports(const ta_import_lib_spec_t *libs,
     const ta_import_lib_spec_t **sorted = NULL;
     ta_status_t st = TA_OK;
     uint32_t total_syms = 0;
+    uint32_t total_exact_hashes = 0;
 
     if (!strset_add(&strs, "")) { st = TA_ERR_OUT_OF_MEMORY; goto fail; }
 
@@ -2194,6 +2197,10 @@ ta_status_t ta_build_imports(const ta_import_lib_spec_t *libs,
                 }
             }
             total_syms += libs[i].sym_count;
+            if (libs[i].exact_hash_count > 0 && !libs[i].exact_hashes) {
+                st = TA_ERR_INVALID_ARG; goto fail;
+            }
+            total_exact_hashes += libs[i].exact_hash_count;
         }
         qsort(sorted, lib_count, sizeof(const ta_import_lib_spec_t *), cmp_import_lib_spec_ptr);
         for (uint32_t i = 1; i < lib_count; ++i) {
@@ -2210,12 +2217,13 @@ ta_status_t ta_build_imports(const ta_import_lib_spec_t *libs,
         !buf_push_u16(out_buf, 0) ||
         !buf_push_u32(out_buf, lib_count) ||
         !buf_push_u32(out_buf, total_syms) ||
-        !buf_push_u32(out_buf, 0) || /* exact_hash_count */
+        !buf_push_u32(out_buf, total_exact_hashes) ||
         !buf_push_u32(out_buf, strs.count)) {
         st = TA_ERR_OUT_OF_MEMORY; goto fail;
     }
 
     uint32_t sym_off = 0;
+    uint32_t eh_off = 0;
     uint8_t z3[3] = {0, 0, 0};
     for (uint32_t i = 0; i < lib_count; ++i) {
         const ta_import_lib_spec_t *lb = sorted[i];
@@ -2228,13 +2236,14 @@ ta_status_t ta_build_imports(const ta_import_lib_spec_t *libs,
             !buf_push_u8(out_buf, lb->policy_kind) ||
             !buf_push_bytes(out_buf, z3, 3) ||
             !buf_push_u32(out_buf, req_id_idx) ||
-            !buf_push_u32(out_buf, 0) ||
-            !buf_push_u32(out_buf, 0) ||
+            !buf_push_u32(out_buf, eh_off) ||
+            !buf_push_u32(out_buf, lb->exact_hash_count) ||
             !buf_push_u32(out_buf, sym_off) ||
             !buf_push_u32(out_buf, lb->sym_count)) {
             st = TA_ERR_OUT_OF_MEMORY; goto fail;
         }
         sym_off += lb->sym_count;
+        eh_off += lb->exact_hash_count;
     }
 
     for (uint32_t i = 0; i < lib_count; ++i) {
@@ -2244,6 +2253,16 @@ ta_status_t ta_build_imports(const ta_import_lib_spec_t *libs,
             if (!buf_push_u32(out_buf, lb->syms[s].fn_idx) ||
                 !buf_push_u32(out_buf, fn_idx_str) ||
                 !buf_push_u32(out_buf, lb->syms[s].slot_idx)) {
+                st = TA_ERR_OUT_OF_MEMORY; goto fail;
+            }
+        }
+    }
+
+    for (uint32_t i = 0; i < lib_count; ++i) {
+        const ta_import_lib_spec_t *lb = sorted[i];
+        if (lb->exact_hash_count > 0) {
+            if (!buf_push_bytes(out_buf, lb->exact_hashes,
+                                (size_t)lb->exact_hash_count * TA_HASH_SIZE)) {
                 st = TA_ERR_OUT_OF_MEMORY; goto fail;
             }
         }

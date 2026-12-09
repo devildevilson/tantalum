@@ -120,6 +120,9 @@ ta_status_t ta_ed25519_sign_artifact(const uint8_t payload_hash[TA_HASH_SIZE],
     if (!payload_hash || !pk || !sk || !out_sig) {
         return TA_ERR_INVALID_ARG;
     }
+    if (ta_crypto_init() != TA_OK) {
+        return TA_ERR_CRYPTO_INIT;
+    }
     if (role != TA_SIG_ROLE_PUBLISHER && role != TA_SIG_ROLE_BUILDER_ATTESTATION) {
         return TA_ERR_INVALID_KIND;
     }
@@ -142,6 +145,9 @@ ta_status_t ta_ed25519_verify_artifact(const uint8_t payload_hash[TA_HASH_SIZE],
     if (!payload_hash || !pk || !sig) {
         return TA_ERR_INVALID_ARG;
     }
+    if (ta_crypto_init() != TA_OK) {
+        return TA_ERR_CRYPTO_INIT;
+    }
     if (role != TA_SIG_ROLE_PUBLISHER && role != TA_SIG_ROLE_BUILDER_ATTESTATION) {
         return TA_ERR_INVALID_KIND;
     }
@@ -161,6 +167,7 @@ ta_status_t ta_ed25519_sign_trust(const uint8_t body_hash[TA_HASH_SIZE],
                                   const uint8_t sk[TA_SECKEY_SIZE],
                                   uint8_t out_sig[TA_SIG_SIZE]) {
     if (!body_hash || !sk || !out_sig) return TA_ERR_INVALID_ARG;
+    if (ta_crypto_init() != TA_OK) return TA_ERR_CRYPTO_INIT;
     uint8_t msg[TA_DOMAIN_TRUST_V1_LEN + TA_HASH_SIZE];
     memcpy(msg, TA_DOMAIN_TRUST_V1, TA_DOMAIN_TRUST_V1_LEN);
     memcpy(msg + TA_DOMAIN_TRUST_V1_LEN, body_hash, TA_HASH_SIZE);
@@ -174,6 +181,7 @@ ta_status_t ta_ed25519_verify_trust(const uint8_t body_hash[TA_HASH_SIZE],
                                     const uint8_t pk[TA_PUBKEY_SIZE],
                                     const uint8_t sig[TA_SIG_SIZE]) {
     if (!body_hash || !pk || !sig) return TA_ERR_INVALID_ARG;
+    if (ta_crypto_init() != TA_OK) return TA_ERR_CRYPTO_INIT;
     uint8_t msg[TA_DOMAIN_TRUST_V1_LEN + TA_HASH_SIZE];
     memcpy(msg, TA_DOMAIN_TRUST_V1, TA_DOMAIN_TRUST_V1_LEN);
     memcpy(msg + TA_DOMAIN_TRUST_V1_LEN, body_hash, TA_HASH_SIZE);

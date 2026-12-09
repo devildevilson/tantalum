@@ -81,10 +81,10 @@ void test_trust_delegation_narrowing_and_revocation() {
     CHECK_EQ(ta_ed25519_keypair(org_pk, org_sk), TA_OK);
     CHECK_EQ(ta_ed25519_keypair(pub_pk, pub_sk), TA_OK);
 
-    /* 1. Root delegates PREFIX "tantalum/" with DELEGATOR to org */
+    /* 1. Root delegates PREFIX "tantalum/" with DELEGATOR | PUBLISHER to org */
     ta_trust_grant_spec_t g_org{};
     std::memcpy(g_org.subject_pubkey, org_pk, TA_PUBKEY_SIZE);
-    g_org.allowed_roles = TA_TRUST_ROLE_DELEGATOR;
+    g_org.allowed_roles = TA_TRUST_ROLE_DELEGATOR | TA_TRUST_ROLE_PUBLISHER;
     g_org.scope_kind = TA_TRUST_SCOPE_PREFIX;
     g_org.scope = "tantalum/";
     g_org.not_after_unix = 2000;

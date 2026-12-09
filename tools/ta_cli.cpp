@@ -18,9 +18,12 @@
 #endif
 
 #include <elf.h>
+#include <fcntl.h>
+#include <sodium.h>
 #include <unistd.h>
 
 #include <algorithm>
+#include <charconv>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
@@ -76,6 +79,44 @@ bool write_file_bytes(const std::string &path, const uint8_t *data, size_t len) 
         ofs.write(reinterpret_cast<const char *>(data), static_cast<std::streamsize>(len));
     }
     return static_cast<bool>(ofs);
+}
+
+bool write_secret_file_0600(const std::string &path, const uint8_t *data, size_t len) {
+    int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
+    if (fd < 0) return false;
+    if (::fchmod(fd, 0600) != 0) {
+        ::close(fd);
+        return false;
+    }
+    size_t written = 0;
+    while (written < len) {
+        ssize_t n = ::write(fd, data + written, len - written);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            ::close(fd);
+            return false;
+        }
+        written += static_cast<size_t>(n);
+    }
+    return ::close(fd) == 0;
+}
+
+bool parse_u32_strict(const std::string &s, uint32_t &out) {
+    if (s.empty()) return false;
+    uint32_t v = 0;
+    auto [ptr, ec] = std::from_chars(s.data(), s.data() + s.size(), v);
+    if (ec != std::errc{} || ptr != s.data() + s.size()) return false;
+    out = v;
+    return true;
+}
+
+bool parse_u64_strict(const std::string &s, uint64_t &out) {
+    if (s.empty()) return false;
+    uint64_t v = 0;
+    auto [ptr, ec] = std::from_chars(s.data(), s.data() + s.size(), v);
+    if (ec != std::errc{} || ptr != s.data() + s.size()) return false;
+    out = v;
+    return true;
 }
 
 bool is_elf_magic(const std::vector<uint8_t> &bytes) {
@@ -192,12 +233,14 @@ int cmd_keygen(int argc, char **argv) {
     ta_encode_pubkey_file(pk, pub_wire);
     ta_encode_seckey_file(pk, sk, sec_wire);
 
-    if (!write_file_bytes(pub_path, pub_wire, sizeof(pub_wire)) ||
-        !write_file_bytes(sec_path, sec_wire, sizeof(sec_wire))) {
+    bool pub_ok = write_file_bytes(pub_path, pub_wire, sizeof(pub_wire));
+    bool sec_ok = pub_ok && write_secret_file_0600(sec_path, sec_wire, sizeof(sec_wire));
+    sodium_memzero(sk, sizeof(sk));
+    sodium_memzero(sec_wire, sizeof(sec_wire));
+    if (!sec_ok) {
         std::cerr << "error: failed to write key files\n";
         return 1;
     }
-    chmod(sec_path.c_str(), 0600);
 
     uint8_t key_id[TA_HASH_SIZE]{};
     ta_ed25519_key_id(pk, key_id);
@@ -293,14 +336,18 @@ int cmd_sign(int argc, char **argv) {
 
     uint8_t pk[TA_PUBKEY_SIZE]{}, sk[TA_SECKEY_SIZE]{};
     ta_status_t st = ta_decode_seckey_file(sec_bytes.data(), sec_bytes.size(), pk, sk);
+    if (!sec_bytes.empty()) sodium_memzero(sec_bytes.data(), sec_bytes.size());
     if (st != TA_OK) {
+        sodium_memzero(sk, sizeof(sk));
         std::cerr << "error: invalid .tasec file: " << ta_status_str(st) << "\n";
         return 1;
     }
 
     std::vector<uint8_t> out_bytes;
     uint8_t phash[TA_HASH_SIZE]{};
-    if (sign_tadyn_bytes(in_bytes, pk, sk, role, out_bytes, phash) != 0) {
+    int sres = sign_tadyn_bytes(in_bytes, pk, sk, role, out_bytes, phash);
+    sodium_memzero(sk, sizeof(sk));
+    if (sres != 0) {
         return 1;
     }
     if (!write_file_bytes(out_path, out_bytes.data(), out_bytes.size())) {
@@ -381,9 +428,11 @@ int cmd_pack(int argc, char **argv) {
                 std::cerr << "error: invalid 64-hex api_hash in --import\n";
                 return 1;
             }
-            ia.fn_idx = static_cast<uint32_t>(std::stoul(parts[3]));
+            if (!parse_u32_strict(parts[3], ia.fn_idx) || !parse_u32_strict(parts[5], ia.slot_idx)) {
+                std::cerr << "error: invalid fn_idx or slot_idx in --import\n";
+                return 1;
+            }
             ia.fn_name = parts[4];
-            ia.slot_idx = static_cast<uint32_t>(std::stoul(parts[5]));
             import_args.push_back(ia);
         }
         else if (arg == "--error-slot" && i + 1 < argc) {
@@ -402,9 +451,12 @@ int cmd_pack(int argc, char **argv) {
             else if (kstr == "imp") ea.kind = TA_ERR_IMPORTED_API;
             else if (kstr == "int") ea.kind = TA_ERR_INTERNAL_FILE;
             else { std::cerr << "error: invalid error-slot kind\n"; return 1; }
-            ea.owner_idx = static_cast<uint32_t>(std::stoul(spec.substr(p1 + 1, p2 - p1 - 1)));
+            if (!parse_u32_strict(spec.substr(p1 + 1, p2 - p1 - 1), ea.owner_idx) ||
+                !parse_u32_strict(spec.substr(p3 + 1), ea.slot_idx)) {
+                std::cerr << "error: invalid owner_idx or slot_idx in --error-slot\n";
+                return 1;
+            }
             ea.path = spec.substr(p2 + 1, p3 - p2 - 1);
-            ea.slot_idx = static_cast<uint32_t>(std::stoul(spec.substr(p3 + 1)));
             err_slot_args.push_back(ea);
         }
         else {
@@ -628,12 +680,16 @@ int cmd_pack(int argc, char **argv) {
         }
         uint8_t pk[TA_PUBKEY_SIZE]{}, sk[TA_SECKEY_SIZE]{};
         st = ta_decode_seckey_file(sec_bytes.data(), sec_bytes.size(), pk, sk);
+        if (!sec_bytes.empty()) sodium_memzero(sec_bytes.data(), sec_bytes.size());
         if (st != TA_OK) {
+            sodium_memzero(sk, sizeof(sk));
             std::cerr << "error: invalid .tasec file: " << ta_status_str(st) << "\n";
             return 1;
         }
         std::vector<uint8_t> signed_bytes;
-        if (sign_tadyn_bytes(packed, pk, sk, role, signed_bytes, payload_hash) != 0) {
+        int sres = sign_tadyn_bytes(packed, pk, sk, role, signed_bytes, payload_hash);
+        sodium_memzero(sk, sizeof(sk));
+        if (sres != 0) {
             return 1;
         }
         packed = std::move(signed_bytes);
@@ -848,8 +904,18 @@ int cmd_trust_grant(int argc, char **argv) {
         std::string_view arg = argv[i];
         if (arg == "--issuer-sec" && i + 1 < argc) issuer_sec_path = argv[++i];
         else if (arg == "--out" && i + 1 < argc) out_path = argv[++i];
-        else if (arg == "--seq" && i + 1 < argc) seq_no = std::stoull(argv[++i]);
-        else if (arg == "--expires" && i + 1 < argc) expires_unix = std::stoull(argv[++i]);
+        else if (arg == "--seq" && i + 1 < argc) {
+            if (!parse_u64_strict(argv[++i], seq_no)) {
+                std::cerr << "error: invalid --seq number\n";
+                return 1;
+            }
+        }
+        else if (arg == "--expires" && i + 1 < argc) {
+            if (!parse_u64_strict(argv[++i], expires_unix)) {
+                std::cerr << "error: invalid --expires timestamp\n";
+                return 1;
+            }
+        }
         else if (arg == "--grant" && i + 1 < argc) {
             /* Format: pub.takey:exact|prefix:scope:roles_csv */
             std::string spec = argv[++i];
@@ -914,9 +980,12 @@ int cmd_trust_grant(int argc, char **argv) {
     }
     ta_trust_build_input_t in{};
     if (ta_decode_seckey_file(sec_bytes.data(), sec_bytes.size(), in.issuer_pk, in.issuer_sk) != TA_OK) {
+        if (!sec_bytes.empty()) sodium_memzero(sec_bytes.data(), sec_bytes.size());
+        sodium_memzero(in.issuer_sk, sizeof(in.issuer_sk));
         std::cerr << "error: invalid issuer .tasec\n";
         return 1;
     }
+    if (!sec_bytes.empty()) sodium_memzero(sec_bytes.data(), sec_bytes.size());
     in.seq_no = seq_no;
     in.issued_unix = static_cast<uint64_t>(std::time(nullptr));
     in.expires_unix = expires_unix;
@@ -944,6 +1013,7 @@ int cmd_trust_grant(int argc, char **argv) {
 
     ta_buf_t doc_buf{};
     ta_status_t st = ta_build_trust_doc(&in, &doc_buf);
+    sodium_memzero(in.issuer_sk, sizeof(in.issuer_sk));
     if (st != TA_OK) {
         std::cerr << "error: failed to build .tatrust: " << ta_status_str(st) << "\n";
         return 1;
@@ -996,9 +1066,14 @@ int cmd_pkg_pack(int argc, char **argv) {
         std::cerr << "error: staging directory does not exist: " << dir_path << "\n";
         return 1;
     }
-    for (const auto &ent : fs::recursive_directory_iterator(root)) {
-        if (ent.is_directory()) continue;
-        if (!ent.is_regular_file()) {
+    for (const auto &ent : fs::recursive_directory_iterator(root, fs::directory_options::none)) {
+        auto sstat = ent.symlink_status();
+        if (fs::is_symlink(sstat)) {
+            std::cerr << "error: symlink forbidden in .tapkg: " << ent.path() << "\n";
+            return 1;
+        }
+        if (fs::is_directory(sstat)) continue;
+        if (!fs::is_regular_file(sstat)) {
             std::cerr << "error: non-regular file forbidden in .tapkg: " << ent.path() << "\n";
             return 1;
         }
@@ -1027,9 +1102,12 @@ int cmd_pkg_pack(int argc, char **argv) {
         std::vector<uint8_t> sec_bytes;
         if (!read_file_bytes(sec_path, sec_bytes) ||
             ta_decode_seckey_file(sec_bytes.data(), sec_bytes.size(), in.signer_pk, in.signer_sk) != TA_OK) {
+            if (!sec_bytes.empty()) sodium_memzero(sec_bytes.data(), sec_bytes.size());
+            sodium_memzero(in.signer_sk, sizeof(in.signer_sk));
             std::cerr << "error: invalid .tasec file\n";
             return 1;
         }
+        if (!sec_bytes.empty()) sodium_memzero(sec_bytes.data(), sec_bytes.size());
         in.sign = true;
         in.signer_role = role;
         in.timestamp_unix = static_cast<uint64_t>(std::time(nullptr));
@@ -1038,6 +1116,7 @@ int cmd_pkg_pack(int argc, char **argv) {
     ta_buf_t pkg_buf{};
     uint8_t rev_hash[TA_HASH_SIZE]{};
     ta_status_t st = ta_pkg_build(&in, &pkg_buf, rev_hash);
+    sodium_memzero(in.signer_sk, sizeof(in.signer_sk));
     if (st != TA_OK) {
         std::cerr << "error: pkg-pack failed: " << ta_status_str(st) << "\n";
         return 1;
@@ -1268,8 +1347,16 @@ int cmd_test(int argc, char **argv) {
         return 0;
     }
 
-    fs::path tmp = fs::temp_directory_path() / ("ta_test_" + std::to_string(getpid()));
-    fs::create_directories(tmp);
+    fs::path tmpl_path = fs::temp_directory_path() / "ta_test_XXXXXX";
+    std::string tmpl_s = tmpl_path.string();
+    std::vector<char> tmpl_buf(tmpl_s.begin(), tmpl_s.end());
+    tmpl_buf.push_back('\0');
+    char *mkres = ::mkdtemp(tmpl_buf.data());
+    if (!mkres) {
+        std::cerr << "error: mkdtemp failed for ta test\n";
+        return 1;
+    }
+    fs::path tmp(mkres);
     std::string obj_path = (tmp / "tests.taobj").string();
     std::string dyn_path = (tmp / "tests.tadyn").string();
     if (!write_file_bytes(obj_path, res.taobj_bytes.data(), res.taobj_bytes.size())) {
@@ -1430,7 +1517,10 @@ int main(int argc, char **argv) {
             } else if (arg == "--trust" && i + 1 < argc) {
                 trust_paths.emplace_back(argv[++i]);
             } else if (arg == "--now" && i + 1 < argc) {
-                now_unix = std::stoull(argv[++i]);
+                if (!parse_u64_strict(argv[++i], now_unix)) {
+                    std::cerr << "error: invalid --now timestamp\n";
+                    return 1;
+                }
             } else if (arg == "--role" && i + 1 < argc) {
                 std::string_view r = argv[++i];
                 if (r == "publisher") req_role = TA_SIG_ROLE_PUBLISHER;
@@ -1445,6 +1535,10 @@ int main(int argc, char **argv) {
             }
         }
 
+        if (!trust_paths.empty() && root_paths.empty()) {
+            std::cerr << "error: --trust requires at least one --root .takey\n";
+            return 1;
+        }
         ta_trust_store_t *store = nullptr;
         if (!root_paths.empty()) {
             store = ta_trust_store_create();

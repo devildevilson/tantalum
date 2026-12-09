@@ -65,9 +65,13 @@ static size_t page_align_down(size_t v, size_t pg) {
     return v & ~(pg - 1u);
 }
 
-static size_t page_align_up(size_t v, size_t pg) {
-    return (v + pg - 1u) & ~(pg - 1u);
+static bool page_align_up_checked(uint64_t v, size_t pg, uint64_t *out) {
+    if (v > UINT64_MAX - (uint64_t)(pg - 1u)) return false;
+    *out = (v + (uint64_t)(pg - 1u)) & ~((uint64_t)(pg - 1u));
+    return true;
 }
+
+#define TA_LOADER_MAX_MMAP_SPAN (512ULL * 1024ULL * 1024ULL)
 
 static bool vaddr_in_segment(uint64_t va, uint64_t sz,
                              const Elf64_Phdr *loads, uint32_t load_cnt,
@@ -237,13 +241,31 @@ ta_status_t ta_lib_read(const uint8_t *bytes, size_t len,
         Elf64_Phdr ph;
         memcpy(&ph, bytes + ehdr.e_phoff + (size_t)i * sizeof(Elf64_Phdr), sizeof(ph));
         if (ph.p_type != PT_LOAD || ph.p_memsz == 0) continue;
-        loads[load_cnt++] = ph;
+        if (ph.p_memsz > UINT64_MAX - ph.p_vaddr) {
+            st = TA_ERR_ELF_OVERLAP_OR_OOB; goto fail;
+        }
         uint64_t s_lo = page_align_down((size_t)ph.p_vaddr, pg);
-        uint64_t s_hi = page_align_up((size_t)(ph.p_vaddr + ph.p_memsz), pg);
+        uint64_t s_hi = 0;
+        if (!page_align_up_checked(ph.p_vaddr + ph.p_memsz, pg, &s_hi)) {
+            st = TA_ERR_ELF_OVERLAP_OR_OOB; goto fail;
+        }
+        /* Reject page-sharing between segments with conflicting W/X protections */
+        for (uint32_t j = 0; j < load_cnt; ++j) {
+            if (((loads[j].p_flags ^ ph.p_flags) & (PF_W | PF_X)) == 0) continue;
+            uint64_t j_lo = page_align_down((size_t)loads[j].p_vaddr, pg);
+            uint64_t j_hi = 0;
+            if (!page_align_up_checked(loads[j].p_vaddr + loads[j].p_memsz, pg, &j_hi)) {
+                st = TA_ERR_ELF_OVERLAP_OR_OOB; goto fail;
+            }
+            if (j_lo < s_hi && s_lo < j_hi) {
+                st = TA_ERR_ELF_WX_SEGMENT; goto fail;
+            }
+        }
+        loads[load_cnt++] = ph;
         if (s_lo < min_va) min_va = s_lo;
         if (s_hi > max_va) max_va = s_hi;
     }
-    if (load_cnt == 0 || max_va <= min_va) {
+    if (load_cnt == 0 || max_va <= min_va || (max_va - min_va) > TA_LOADER_MAX_MMAP_SPAN) {
         st = TA_ERR_ELF_FORMAT;
         goto fail;
     }
@@ -279,7 +301,11 @@ ta_status_t ta_lib_read(const uint8_t *bytes, size_t len,
     for (uint32_t i = 0; i < load_cnt; ++i) {
         const Elf64_Phdr *ph = &loads[i];
         size_t seg_lo = page_align_down((size_t)ph->p_vaddr, pg);
-        size_t seg_hi = page_align_up((size_t)(ph->p_vaddr + ph->p_memsz), pg);
+        uint64_t seg_hi_u64 = 0;
+        if (!page_align_up_checked(ph->p_vaddr + ph->p_memsz, pg, &seg_hi_u64)) {
+            st = TA_ERR_ELF_OVERLAP_OR_OOB; goto fail;
+        }
+        size_t seg_hi = (size_t)seg_hi_u64;
         void *seg_ptr = (void *)(h->load_bias + seg_lo);
         size_t seg_len = seg_hi - seg_lo;
 
@@ -342,17 +368,22 @@ ta_status_t ta_lib_read(const uint8_t *bytes, size_t len,
         st = TA_ERR_MISSING_REQUIRED_SECTION; goto fail;
     }
 
-    if (has_imports && imports.header.sym_count > 0) {
+    if (has_imports && imports.header.lib_count > 0) {
         Elf64_Shdr islot_shdr;
-        if (!find_section(bytes, &ehdr, shstrtab, TA_SEC_IMPORT_SLOTS, &islot_shdr)) {
-            st = TA_ERR_MISSING_REQUIRED_SECTION; goto fail;
+        uint64_t *slots = NULL;
+        bool has_islots = false;
+        if (imports.header.sym_count > 0 || h->manifest.header.import_slot_count > 0) {
+            if (!find_section(bytes, &ehdr, shstrtab, TA_SEC_IMPORT_SLOTS, &islot_shdr)) {
+                st = TA_ERR_MISSING_REQUIRED_SECTION; goto fail;
+            }
+            uint64_t need_bytes = (uint64_t)h->manifest.header.import_slot_count * 8u;
+            if (islot_shdr.sh_size < need_bytes ||
+                !vaddr_in_segment(islot_shdr.sh_addr, islot_shdr.sh_size, loads, load_cnt, PF_W)) {
+                st = TA_ERR_ELF_OVERLAP_OR_OOB; goto fail;
+            }
+            slots = (uint64_t *)(h->load_bias + (uintptr_t)islot_shdr.sh_addr);
+            has_islots = true;
         }
-        uint64_t need_bytes = (uint64_t)h->manifest.header.import_slot_count * 8u;
-        if (islot_shdr.sh_size < need_bytes ||
-            !vaddr_in_segment(islot_shdr.sh_addr, islot_shdr.sh_size, loads, load_cnt, PF_W)) {
-            st = TA_ERR_ELF_OVERLAP_OR_OOB; goto fail;
-        }
-        uint64_t *slots = (uint64_t *)(h->load_bias + (uintptr_t)islot_shdr.sh_addr);
 
         for (uint32_t li = 0; li < imports.header.lib_count; ++li) {
             const ta_import_lib_t *lb = &imports.libs[li];
@@ -383,9 +414,44 @@ ta_status_t ta_lib_read(const uint8_t *bytes, size_t len,
                 st = TA_ERR_HASH_MISMATCH; goto fail;
             }
 
+            /* Enforce declared import security policy */
+            if (lb->policy_kind == TA_POLICY_PUBLISHER_ONLY) {
+                if (!prov->publisher_verified) {
+                    st = TA_ERR_TRUST_UNAUTHORIZED; goto fail;
+                }
+                if (lb->required_lib_id != 0) {
+                    ta_str_slice_t req_id;
+                    if (!ta_strpool_get(&imports.strings, lb->required_lib_id, &req_id)) {
+                        st = TA_ERR_INVALID_INDEX; goto fail;
+                    }
+                    if (!prov->library_id ||
+                        strlen(prov->library_id) != req_id.len ||
+                        memcmp(prov->library_id, req_id.ptr, req_id.len) != 0) {
+                        st = TA_ERR_TRUST_UNAUTHORIZED; goto fail;
+                    }
+                }
+            } else if (lb->policy_kind == TA_POLICY_EXACT_PAYLOAD_HASH) {
+                if (!prov->payload_hash) {
+                    st = TA_ERR_HASH_MISMATCH; goto fail;
+                }
+                bool matched_exact = false;
+                for (uint32_t hi = 0; hi < lb->exact_hash_cnt; ++hi) {
+                    const uint8_t *eh = imports.exact_hashes +
+                                        (size_t)(lb->exact_hash_off + hi) * TA_HASH_SIZE;
+                    if (memcmp(prov->payload_hash, eh, TA_HASH_SIZE) == 0) {
+                        matched_exact = true;
+                        break;
+                    }
+                }
+                if (!matched_exact) {
+                    st = TA_ERR_HASH_MISMATCH; goto fail;
+                }
+            }
+
             for (uint32_t si = 0; si < lb->sym_cnt; ++si) {
                 const ta_import_sym_t *sym = &imports.syms[lb->sym_off + si];
-                if (sym->slot_idx >= h->manifest.header.import_slot_count ||
+                if (!has_islots ||
+                    sym->slot_idx >= h->manifest.header.import_slot_count ||
                     sym->fn_idx >= prov->fn_count ||
                     !prov->fn_ptrs || !prov->fn_ptrs[sym->fn_idx]) {
                     st = TA_ERR_UNRESOLVED_IMPORT; goto fail;
@@ -395,7 +461,7 @@ ta_status_t ta_lib_read(const uint8_t *bytes, size_t len,
         }
 
         /* RELRO: seal .ta.import_slots as RO when page-isolated */
-        if ((islot_shdr.sh_addr % pg) == 0 && (islot_shdr.sh_size % pg) == 0) {
+        if (has_islots && (islot_shdr.sh_addr % pg) == 0 && (islot_shdr.sh_size % pg) == 0) {
             if (mprotect((void *)(h->load_bias + (uintptr_t)islot_shdr.sh_addr),
                          (size_t)islot_shdr.sh_size, PROT_READ) != 0) {
                 st = TA_ERR_MAP_FAILED; goto fail;
@@ -510,6 +576,13 @@ ta_status_t ta_lib_read(const uint8_t *bytes, size_t len,
                 hooks[0] = (opts && opts->error_registry) ? (uint64_t)(uintptr_t)opts->error_registry : 0u;
                 hooks[1] = (uint64_t)(uintptr_t)&ta_rt_error_str_cb;
                 hooks[2] = (uint64_t)(uintptr_t)&ta_rt_error_owner_cb;
+            }
+            /* RELRO: seal .ta.rt_hooks as RO when page-isolated */
+            if ((rth_shdr.sh_addr % pg) == 0 && (rth_shdr.sh_size % pg) == 0) {
+                if (mprotect((void *)(h->load_bias + (uintptr_t)rth_shdr.sh_addr),
+                             (size_t)rth_shdr.sh_size, PROT_READ) != 0) {
+                    st = TA_ERR_MAP_FAILED; goto fail;
+                }
             }
         }
     }

@@ -450,10 +450,14 @@ static bool range_ok(uint64_t off, uint64_t sz, size_t total) {
     return off <= total && sz <= total - off;
 }
 
-static bool is_excluded_rel_sec(const char *name) {
+static bool is_excluded_rel_ta_sec(const char *name) {
     return strcmp(name, TA_SEC_SIG) == 0 ||
            strcmp(name, TA_SEC_DOC) == 0 ||
-           strcmp(name, TA_SEC_HINTS) == 0 ||
+           strcmp(name, TA_SEC_HINTS) == 0;
+}
+
+static bool is_excluded_rel_sec(const char *name) {
+    return is_excluded_rel_ta_sec(name) ||
            strcmp(name, ".shstrtab") == 0;
 }
 
@@ -492,7 +496,10 @@ ta_status_t ta_verify_obj_bytes(const uint8_t *bytes, size_t len,
 
     rel_hash_sec_t *hsecs = calloc(ehdr.e_shnum, sizeof(rel_hash_sec_t));
     if (!hsecs) return TA_ERR_OUT_OF_MEMORY;
+    const char **seen_ta_names = calloc(ehdr.e_shnum, sizeof(const char *));
+    if (!seen_ta_names) { free(hsecs); return TA_ERR_OUT_OF_MEMORY; }
     uint32_t hsec_cnt = 0;
+    uint32_t seen_ta_cnt = 0;
 
     bool found_obj = false, found_sig = false;
     Elf64_Shdr obj_shdr = {0}, sig_shdr = {0};
@@ -514,7 +521,7 @@ ta_status_t ta_verify_obj_bytes(const uint8_t *bytes, size_t len,
             sh.sh_type == SHT_PREINIT_ARRAY) {
             st = TA_ERR_ELF_FORBIDDEN_INIT_FINI; goto fail;
         }
-        if (sh.sh_type == SHT_SYMTAB) {
+        if (sh.sh_type == SHT_SYMTAB || sh.sh_type == SHT_DYNSYM) {
             size_t cnt = (size_t)(sh.sh_size / sizeof(Elf64_Sym));
             for (size_t s = 0; s < cnt; ++s) {
                 Elf64_Sym sym;
@@ -533,9 +540,41 @@ ta_status_t ta_verify_obj_bytes(const uint8_t *bytes, size_t len,
                     st = TA_ERR_ELF_FORBIDDEN_IFUNC; goto fail;
                 }
             }
+        } else if (sh.sh_type == SHT_REL) {
+            size_t cnt = (size_t)(sh.sh_size / sizeof(Elf64_Rel));
+            for (size_t r = 0; r < cnt; ++r) {
+                Elf64_Rel rel;
+                memcpy(&rel, bytes + sh.sh_offset + r * sizeof(Elf64_Rel), sizeof(rel));
+                if (ELF64_R_TYPE(rel.r_info) == R_X86_64_IRELATIVE) {
+                    st = TA_ERR_ELF_FORBIDDEN_IFUNC; goto fail;
+                }
+            }
+        }
+
+        if (strncmp(sname, ".ta.", 4) == 0) {
+            for (uint32_t t = 0; t < seen_ta_cnt; ++t) {
+                if (strcmp(seen_ta_names[t], sname) == 0) {
+                    st = TA_ERR_ELF_FORMAT; goto fail;
+                }
+            }
+            seen_ta_names[seen_ta_cnt++] = sname;
+
+            if (sh.sh_type == SHT_RELA || sh.sh_type == SHT_REL) {
+                st = TA_ERR_ELF_FORMAT; goto fail;
+            }
+            if (is_excluded_rel_ta_sec(sname) &&
+                (sh.sh_type != SHT_PROGBITS ||
+                 (sh.sh_flags & (SHF_ALLOC | SHF_WRITE | SHF_EXECINSTR)) != 0)) {
+                st = TA_ERR_ELF_FORMAT; goto fail;
+            }
+        } else if (strcmp(sname, ".shstrtab") == 0) {
+            if (sh.sh_type != SHT_STRTAB || (sh.sh_flags & SHF_ALLOC) != 0) {
+                st = TA_ERR_ELF_FORMAT; goto fail;
+            }
         }
 
         if (strcmp(sname, TA_SEC_OBJ) == 0) {
+            if (sh.sh_type != SHT_PROGBITS) { st = TA_ERR_ELF_FORMAT; goto fail; }
             found_obj = true;
             obj_shdr = sh;
         } else if (strcmp(sname, TA_SEC_SIG) == 0) {
@@ -575,6 +614,8 @@ ta_status_t ta_verify_obj_bytes(const uint8_t *bytes, size_t len,
         ta_sha256_update(&hctx, (const uint8_t *)hsecs[i].name, nlen);
         ta_sha256_update_u32le(&hctx, hsecs[i].shdr.sh_type);
         ta_sha256_update_u64le(&hctx, hsecs[i].shdr.sh_flags);
+        ta_sha256_update_u32le(&hctx, hsecs[i].shdr.sh_link);
+        ta_sha256_update_u32le(&hctx, hsecs[i].shdr.sh_info);
         ta_sha256_update_u64le(&hctx, hsecs[i].shdr.sh_size);
         if (hsecs[i].shdr.sh_type != SHT_NOBITS) {
             ta_sha256_update(&hctx, bytes + hsecs[i].shdr.sh_offset, (size_t)hsecs[i].shdr.sh_size);
@@ -623,10 +664,12 @@ ta_status_t ta_verify_obj_bytes(const uint8_t *bytes, size_t len,
     }
 
     free(hsecs);
+    free((void *)seen_ta_names);
     return TA_OK;
 
 fail:
     free(hsecs);
+    free((void *)seen_ta_names);
     ta_obj_verify_result_free(out_res);
     return st;
 }

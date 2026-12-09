@@ -43,8 +43,9 @@ bool elf_find_symbol_rva(const std::vector<uint8_t> &elf_bytes,
         Elf64_Shdr str_sh{};
         std::memcpy(&str_sh, elf_bytes.data() + ehdr.e_shoff + sh.sh_link * sizeof(Elf64_Shdr),
                     sizeof(str_sh));
-        if (!in_bounds(str_sh.sh_offset, str_sh.sh_size, elf_bytes.size())) continue;
+        if (!in_bounds(str_sh.sh_offset, str_sh.sh_size, elf_bytes.size()) || str_sh.sh_size == 0) continue;
         const char *strtab = reinterpret_cast<const char *>(elf_bytes.data() + str_sh.sh_offset);
+        if (strtab[str_sh.sh_size - 1] != '\0') continue;
 
         size_t count = static_cast<size_t>(sh.sh_size / sizeof(Elf64_Sym));
         for (size_t s = 0; s < count; ++s) {
@@ -88,8 +89,9 @@ bool elf_patch_symbol_u64(std::vector<uint8_t> &elf_bytes,
         Elf64_Shdr str_sh{};
         std::memcpy(&str_sh, elf_bytes.data() + ehdr.e_shoff + sh.sh_link * sizeof(Elf64_Shdr),
                     sizeof(str_sh));
-        if (!in_bounds(str_sh.sh_offset, str_sh.sh_size, elf_bytes.size())) continue;
+        if (!in_bounds(str_sh.sh_offset, str_sh.sh_size, elf_bytes.size()) || str_sh.sh_size == 0) continue;
         const char *strtab = reinterpret_cast<const char *>(elf_bytes.data() + str_sh.sh_offset);
+        if (strtab[str_sh.sh_size - 1] != '\0') continue;
 
         size_t count = static_cast<size_t>(sh.sh_size / sizeof(Elf64_Sym));
         for (size_t s = 0; s < count; ++s) {
@@ -108,8 +110,13 @@ bool elf_patch_symbol_u64(std::vector<uint8_t> &elf_bytes,
                 out_err = "link-time ID target symbol '" + sym_name + "' cannot be in SHT_NOBITS (.bss); place in .data/.rodata";
                 return false;
             }
+            if (ehdr.e_type == ET_DYN && sym.st_value < sec_sh.sh_addr) {
+                out_err = "symbol address below section start for '" + sym_name + "'";
+                return false;
+            }
             uint64_t sec_rel = (ehdr.e_type == ET_DYN) ? (sym.st_value - sec_sh.sh_addr) : sym.st_value;
-            if (offset > UINT64_MAX - sec_rel || sec_rel + offset + 8 > sec_sh.sh_size) {
+            if (offset > UINT64_MAX - sec_rel || sec_rel + offset > UINT64_MAX - 8 ||
+                sec_rel + offset + 8 > sec_sh.sh_size) {
                 out_err = "link-time ID target offset out of section bounds for '" + sym_name + "'";
                 return false;
             }

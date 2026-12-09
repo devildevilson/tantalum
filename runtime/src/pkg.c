@@ -587,14 +587,22 @@ static ta_status_t zstd_decompress_stream(const uint8_t *in, size_t in_len,
     ZSTD_inBuffer zin = { in, in_len, 0 };
     uint8_t chunk[32768];
     ta_status_t st = TA_OK;
+    size_t last_ret = 1;
 
-    while (zin.pos < zin.size) {
+    if (in_len == 0) {
+        ZSTD_freeDStream(ds);
+        return TA_ERR_TRUNCATED;
+    }
+
+    while (zin.pos < zin.size || last_ret != 0) {
         ZSTD_outBuffer zout = { chunk, sizeof(chunk), 0 };
+        size_t prev_in = zin.pos;
         size_t ret = ZSTD_decompressStream(ds, &zout, &zin);
         if (ZSTD_isError(ret)) {
             st = TA_ERR_PKG_COMPRESS;
             break;
         }
+        last_ret = ret;
         if (out->len + zout.pos > TA_PKG_MAX_DECOMPRESSED) {
             st = TA_ERR_PKG_FORMAT;
             break;
@@ -603,11 +611,21 @@ static ta_status_t zstd_decompress_stream(const uint8_t *in, size_t in_len,
             st = TA_ERR_OUT_OF_MEMORY;
             break;
         }
-        if (ret == 0 && zin.pos < zin.size) {
-            /* Reject trailing garbage after zstd frame */
-            st = TA_ERR_TRAILING_BYTES;
+        if (ret == 0) {
+            if (zin.pos < zin.size) {
+                /* Reject trailing garbage after zstd frame */
+                st = TA_ERR_TRAILING_BYTES;
+            }
             break;
         }
+        if (zin.pos == zin.size && zout.pos == 0 && zin.pos == prev_in) {
+            /* Input exhausted before zstd frame completed */
+            st = TA_ERR_TRUNCATED;
+            break;
+        }
+    }
+    if (st == TA_OK && last_ret != 0) {
+        st = TA_ERR_TRUNCATED;
     }
 
     ZSTD_freeDStream(ds);
@@ -641,6 +659,13 @@ ta_status_t ta_pkg_verify_bytes(const uint8_t *bytes, size_t len,
     while (pos + TA_TAR_BLOCK <= tar.len) {
         const uint8_t *hdr = tar.data + pos;
         if (tar_is_zero_block(hdr)) {
+            /* Reject any non-zero trailing data smuggled after the first EOF block */
+            for (size_t zpos = pos + TA_TAR_BLOCK; zpos < tar.len; zpos += TA_TAR_BLOCK) {
+                if (!tar_is_zero_block(tar.data + zpos)) {
+                    st = TA_ERR_TRAILING_BYTES;
+                    goto fail;
+                }
+            }
             saw_eof = true;
             break;
         }
@@ -779,8 +804,9 @@ ta_status_t ta_pkg_verify_bytes(const uint8_t *bytes, size_t len,
             ta_strpool_get(&out_res->manifest.strings, out_res->manifest.header.family_str, &fam_s);
             ta_strpool_get(&out_res->manifest.strings, out_res->manifest.header.name_str, &nam_s);
             char subj[512];
-            snprintf(subj, sizeof(subj), "%.*s/%.*s",
-                     (int)fam_s.len, fam_s.ptr, (int)nam_s.len, nam_s.ptr);
+            int n = snprintf(subj, sizeof(subj), "%.*s/%.*s",
+                             (int)fam_s.len, fam_s.ptr, (int)nam_s.len, nam_s.ptr);
+            if (n < 0 || (size_t)n >= sizeof(subj)) { st = TA_ERR_INVALID_INDEX; goto fail; }
             st = ta_trust_store_verify_sig(opts->trust_store, subj,
                                            out_res->revision_hash, &out_res->sig,
                                            opts->required_role, opts->now_unix);

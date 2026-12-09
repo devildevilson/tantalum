@@ -326,8 +326,10 @@ typedef struct stored_grant_s {
 } stored_grant_t;
 
 typedef struct stored_revoke_s {
-    uint8_t target_kind;
-    uint8_t target_hash[TA_HASH_SIZE];
+    uint8_t  target_kind;
+    uint8_t  scope_kind;
+    char    *scope;
+    uint8_t  target_hash[TA_HASH_SIZE];
 } stored_revoke_t;
 
 struct ta_trust_store_s {
@@ -347,6 +349,9 @@ void ta_trust_store_destroy(ta_trust_store_t *store) {
     if (!store) return;
     for (size_t i = 0; i < store->grant_count; ++i) {
         free(store->grants[i].scope);
+    }
+    for (size_t i = 0; i < store->revoke_count; ++i) {
+        free(store->revokes[i].scope);
     }
     free(store->grants);
     free(store->revokes);
@@ -389,9 +394,40 @@ static uint64_t min_expiry(uint64_t a, uint64_t b) {
     return a < b ? a : b;
 }
 
-static bool is_revoked(const ta_trust_store_t *store, uint8_t kind, const uint8_t hash[TA_HASH_SIZE]) {
+static bool is_revoked_for_subject(const ta_trust_store_t *store,
+                                   uint8_t kind, const uint8_t hash[TA_HASH_SIZE],
+                                   const char *subject) {
     for (size_t i = 0; i < store->revoke_count; ++i) {
         if (store->revokes[i].target_kind == kind &&
+            memcmp(store->revokes[i].target_hash, hash, TA_HASH_SIZE) == 0 &&
+            scope_matches(store->revokes[i].scope_kind, store->revokes[i].scope, subject)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool is_revoked_for_grant(const ta_trust_store_t *store,
+                                 uint8_t kind, const uint8_t hash[TA_HASH_SIZE],
+                                 uint8_t grant_scope_kind, const char *grant_scope) {
+    for (size_t i = 0; i < store->revoke_count; ++i) {
+        if (store->revokes[i].target_kind == kind &&
+            memcmp(store->revokes[i].target_hash, hash, TA_HASH_SIZE) == 0 &&
+            scope_is_narrowed(store->revokes[i].scope_kind, store->revokes[i].scope,
+                              grant_scope_kind, grant_scope)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool revoke_exact_exists(const ta_trust_store_t *store,
+                                uint8_t kind, const uint8_t hash[TA_HASH_SIZE],
+                                uint8_t scope_kind, const char *scope) {
+    for (size_t i = 0; i < store->revoke_count; ++i) {
+        if (store->revokes[i].target_kind == kind &&
+            store->revokes[i].scope_kind == scope_kind &&
+            strcmp(store->revokes[i].scope, scope) == 0 &&
             memcmp(store->revokes[i].target_hash, hash, TA_HASH_SIZE) == 0) {
             return true;
         }
@@ -426,8 +462,9 @@ static ta_status_t store_append_grant(ta_trust_store_t *store,
 }
 
 static ta_status_t store_append_revoke(ta_trust_store_t *store,
-                                       uint8_t kind, const uint8_t hash[TA_HASH_SIZE]) {
-    if (is_revoked(store, kind, hash)) return TA_OK;
+                                       uint8_t kind, const uint8_t hash[TA_HASH_SIZE],
+                                       uint8_t scope_kind, const char *scope) {
+    if (revoke_exact_exists(store, kind, hash, scope_kind, scope)) return TA_OK;
     if (store->revoke_count == store->revoke_cap) {
         size_t ncap = store->revoke_cap ? store->revoke_cap * 2u : 16u;
         stored_revoke_t *p = realloc(store->revokes, ncap * sizeof(stored_revoke_t));
@@ -435,10 +472,29 @@ static ta_status_t store_append_revoke(ta_trust_store_t *store,
         store->revokes = p;
         store->revoke_cap = ncap;
     }
+    size_t slen = strlen(scope);
+    char *scopy = malloc(slen + 1u);
+    if (!scopy) return TA_ERR_OUT_OF_MEMORY;
+    memcpy(scopy, scope, slen + 1u);
+
     stored_revoke_t *r = &store->revokes[store->revoke_count++];
     r->target_kind = kind;
+    r->scope_kind = scope_kind;
+    r->scope = scopy;
     memcpy(r->target_hash, hash, TA_HASH_SIZE);
     return TA_OK;
+}
+
+typedef struct issuer_grant_snap_s {
+    uint8_t  allowed_roles;
+    uint8_t  scope_kind;
+    char    *scope;
+    uint64_t eff_exp;
+} issuer_grant_snap_t;
+
+static uint64_t max_expiry(uint64_t a, uint64_t b) {
+    if (a == 0 || b == 0) return 0; /* 0 = unbounded */
+    return a > b ? a : b;
 }
 
 ta_status_t ta_trust_store_add_root(ta_trust_store_t *store,
@@ -457,53 +513,83 @@ ta_status_t ta_trust_store_add_doc(ta_trust_store_t *store,
     ta_status_t st = ta_parse_trust_doc(doc_bytes, doc_len, &doc);
     if (st != TA_OK) return st;
 
+    if (doc.header.expires_unix != 0 && doc.header.issued_unix > doc.header.expires_unix) {
+        ta_trust_doc_view_free(&doc);
+        return TA_ERR_TRUST_EXPIRED;
+    }
     if (now_unix != 0 && doc.header.expires_unix != 0 && now_unix > doc.header.expires_unix) {
         ta_trust_doc_view_free(&doc);
         return TA_ERR_TRUST_EXPIRED;
     }
 
-    if (is_revoked(store, TA_TRUST_REVOKE_KEY_ID, doc.header.issuer_key_id)) {
-        ta_trust_doc_view_free(&doc);
-        return TA_ERR_TRUST_REVOKED;
-    }
-
-    /* Find active delegator grant matching issuer_key_id */
-    const stored_grant_t *issuer = NULL;
+    /* Collect ALL active (non-revoked, non-expired) DELEGATOR grants for issuer_key_id */
+    uint8_t issuer_pk[TA_PUBKEY_SIZE];
+    bool have_pk = false;
     bool saw_expired = false;
+    bool saw_revoked = false;
+    size_t active_cnt = 0;
+
     for (size_t i = 0; i < store->grant_count; ++i) {
         const stored_grant_t *g = &store->grants[i];
         if (memcmp(g->key_id, doc.header.issuer_key_id, TA_HASH_SIZE) != 0) continue;
         if ((g->allowed_roles & TA_TRUST_ROLE_DELEGATOR) == 0) continue;
+        if (is_revoked_for_grant(store, TA_TRUST_REVOKE_KEY_ID, g->key_id,
+                                 g->scope_kind, g->scope)) {
+            saw_revoked = true;
+            continue;
+        }
         if (now_unix != 0 && g->not_after_unix != 0 && now_unix > g->not_after_unix) {
             saw_expired = true;
             continue;
         }
-        issuer = g;
-        break;
+        if (!have_pk) {
+            memcpy(issuer_pk, g->pubkey, TA_PUBKEY_SIZE);
+            have_pk = true;
+        }
+        active_cnt++;
     }
-    if (!issuer) {
+    if (active_cnt == 0) {
         ta_trust_doc_view_free(&doc);
+        if (saw_revoked) return TA_ERR_TRUST_REVOKED;
         return saw_expired ? TA_ERR_TRUST_EXPIRED : TA_ERR_TRUST_UNAUTHORIZED;
     }
 
     /* Verify Ed25519 signature of .tatrust */
-    st = ta_ed25519_verify_trust(doc.body_hash, issuer->pubkey, doc.signature);
+    st = ta_ed25519_verify_trust(doc.body_hash, issuer_pk, doc.signature);
     if (st != TA_OK) {
         ta_trust_doc_view_free(&doc);
         return st;
     }
 
-    /* Snapshot issuer fields before reallocating store->grants */
-    uint8_t parent_kind = issuer->scope_kind;
-    uint64_t parent_exp = min_expiry(issuer->not_after_unix, doc.header.expires_unix);
-    char *parent_scope = malloc(strlen(issuer->scope) + 1u);
-    if (!parent_scope) {
+    /* Snapshot active issuer grants before mutating store->grants */
+    issuer_grant_snap_t *ig_snaps = calloc(active_cnt, sizeof(issuer_grant_snap_t));
+    uint64_t *grant_eff_exps = doc.header.grant_count ? calloc(doc.header.grant_count, sizeof(uint64_t)) : NULL;
+    if (!ig_snaps || (doc.header.grant_count && !grant_eff_exps)) {
+        free(ig_snaps);
+        free(grant_eff_exps);
         ta_trust_doc_view_free(&doc);
         return TA_ERR_OUT_OF_MEMORY;
     }
-    strcpy(parent_scope, issuer->scope);
 
-    /* Validate narrowing for EVERY grant before mutating store (atomic fail-closed) */
+    size_t wi = 0;
+    for (size_t i = 0; i < store->grant_count && wi < active_cnt; ++i) {
+        const stored_grant_t *g = &store->grants[i];
+        if (memcmp(g->key_id, doc.header.issuer_key_id, TA_HASH_SIZE) != 0) continue;
+        if ((g->allowed_roles & TA_TRUST_ROLE_DELEGATOR) == 0) continue;
+        if (is_revoked_for_grant(store, TA_TRUST_REVOKE_KEY_ID, g->key_id,
+                                 g->scope_kind, g->scope)) continue;
+        if (now_unix != 0 && g->not_after_unix != 0 && now_unix > g->not_after_unix) continue;
+        size_t slen = strlen(g->scope);
+        ig_snaps[wi].scope = malloc(slen + 1u);
+        if (!ig_snaps[wi].scope) { st = TA_ERR_OUT_OF_MEMORY; goto done; }
+        memcpy(ig_snaps[wi].scope, g->scope, slen + 1u);
+        ig_snaps[wi].allowed_roles = g->allowed_roles;
+        ig_snaps[wi].scope_kind = g->scope_kind;
+        ig_snaps[wi].eff_exp = min_expiry(g->not_after_unix, doc.header.expires_unix);
+        wi++;
+    }
+
+    /* Validate scope AND role narrowing for EVERY grant before mutating store (atomic fail-closed) */
     for (uint32_t i = 0; i < doc.header.grant_count; ++i) {
         ta_str_slice_t s;
         if (!ta_strpool_get(&doc.strings, doc.grants[i].scope_str, &s)) {
@@ -514,16 +600,36 @@ ta_status_t ta_trust_store_add_doc(ta_trust_store_t *store,
         memcpy(scope_buf, s.ptr, s.len);
         scope_buf[s.len] = '\0';
 
-        if (!scope_is_narrowed(parent_kind, parent_scope, doc.grants[i].scope_kind, scope_buf)) {
+        bool covered = false;
+        uint64_t best_exp = 0;
+        for (size_t k = 0; k < wi; ++k) {
+            /* Monotone role & scope attenuation */
+            if ((doc.grants[i].allowed_roles & ~ig_snaps[k].allowed_roles) != 0) continue;
+            if (!scope_is_narrowed(ig_snaps[k].scope_kind, ig_snaps[k].scope,
+                                   doc.grants[i].scope_kind, scope_buf)) continue;
+            uint64_t cand_exp = min_expiry(ig_snaps[k].eff_exp, doc.grants[i].not_after_unix);
+            if (!covered) {
+                best_exp = cand_exp;
+                covered = true;
+            } else {
+                best_exp = max_expiry(best_exp, cand_exp);
+            }
+        }
+        if (!covered) {
             st = TA_ERR_TRUST_UNAUTHORIZED;
             goto done;
         }
+        grant_eff_exps[i] = best_exp;
     }
 
-    /* Apply revocations first, then grants */
+    /* Apply revocations scoped to the issuer's authorized scopes (never outside issuer's scope) */
     for (uint32_t i = 0; i < doc.header.revoke_count; ++i) {
-        st = store_append_revoke(store, doc.revokes[i].target_kind, doc.revokes[i].target_hash);
-        if (st != TA_OK) goto done;
+        for (size_t k = 0; k < wi; ++k) {
+            st = store_append_revoke(store, doc.revokes[i].target_kind,
+                                     doc.revokes[i].target_hash,
+                                     ig_snaps[k].scope_kind, ig_snaps[k].scope);
+            if (st != TA_OK) goto done;
+        }
     }
 
     for (uint32_t i = 0; i < doc.header.grant_count; ++i) {
@@ -533,17 +639,19 @@ ta_status_t ta_trust_store_add_doc(ta_trust_store_t *store,
         memcpy(scope_buf, s.ptr, s.len);
         scope_buf[s.len] = '\0';
 
-        uint64_t eff_exp = min_expiry(parent_exp, doc.grants[i].not_after_unix);
         st = store_append_grant(store, doc.grants[i].subject_pubkey,
                                 doc.grants[i].allowed_roles,
-                                doc.grants[i].scope_kind, scope_buf, eff_exp);
+                                doc.grants[i].scope_kind, scope_buf,
+                                grant_eff_exps[i]);
         if (st != TA_OK) goto done;
     }
 
     st = TA_OK;
 
 done:
-    free(parent_scope);
+    for (size_t k = 0; k < wi; ++k) free(ig_snaps[k].scope);
+    free(ig_snaps);
+    free(grant_eff_exps);
     ta_trust_doc_view_free(&doc);
     return st;
 }
@@ -564,8 +672,8 @@ ta_status_t ta_trust_store_verify_sig(const ta_trust_store_t *store,
         return TA_ERR_INVALID_ARG;
     }
 
-    /* Payload revocation has absolute priority */
-    if (is_revoked(store, TA_TRUST_REVOKE_PAYLOAD_HASH, payload_hash)) {
+    /* Payload revocation has absolute priority within its authorized scope */
+    if (is_revoked_for_subject(store, TA_TRUST_REVOKE_PAYLOAD_HASH, payload_hash, subject_id)) {
         return TA_ERR_TRUST_REVOKED;
     }
 
@@ -579,7 +687,7 @@ ta_status_t ta_trust_store_verify_sig(const ta_trust_store_t *store,
         uint8_t needed_bit = sig_role_to_trust_bit(se->role);
         if (needed_bit == 0) continue;
 
-        if (is_revoked(store, TA_TRUST_REVOKE_KEY_ID, se->key_id)) {
+        if (is_revoked_for_subject(store, TA_TRUST_REVOKE_KEY_ID, se->key_id, subject_id)) {
             saw_revoked = true;
             continue;
         }

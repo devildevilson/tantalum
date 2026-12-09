@@ -117,6 +117,29 @@ static bool is_ta_size_only_section(const char *name) {
            strcmp(name, TA_SEC_ERROR_SLOTS) == 0;
 }
 
+static bool is_ta_metadata_progbits_only(const char *name) {
+    return strcmp(name, TA_SEC_MANIFEST) == 0 ||
+           strcmp(name, TA_SEC_BINDINGS) == 0 ||
+           strcmp(name, TA_SEC_SIG) == 0 ||
+           strcmp(name, TA_SEC_IMPORTS) == 0 ||
+           strcmp(name, TA_SEC_ERRORS) == 0 ||
+           strcmp(name, TA_SEC_DOC) == 0 ||
+           strcmp(name, TA_SEC_HINTS) == 0 ||
+           strncmp(name, TA_SEC_EXPORT_PFX, strlen(TA_SEC_EXPORT_PFX)) == 0;
+}
+
+#define TA_MIN_PAGE_SIZE     4096ULL
+#define TA_MAX_MMAP_SPAN     (512ULL * 1024ULL * 1024ULL)
+
+static bool page_aligned_bounds(uint64_t va, uint64_t memsz, uint64_t *out_lo, uint64_t *out_hi) {
+    if (memsz > UINT64_MAX - va) return false;
+    uint64_t end = va + memsz;
+    if (end > UINT64_MAX - (TA_MIN_PAGE_SIZE - 1ULL)) return false;
+    *out_lo = va & ~(TA_MIN_PAGE_SIZE - 1ULL);
+    *out_hi = (end + (TA_MIN_PAGE_SIZE - 1ULL)) & ~(TA_MIN_PAGE_SIZE - 1ULL);
+    return true;
+}
+
 ta_status_t ta_verify_tadyn_bytes(const uint8_t *bytes, size_t len,
                                   const ta_elf_verify_opts_t *opts,
                                   ta_elf_verify_result_t *out_result) {
@@ -165,13 +188,17 @@ ta_status_t ta_verify_tadyn_bytes(const uint8_t *bytes, size_t len,
     uint32_t load_count = 0;
     hash_sec_ref_t *hash_secs = NULL;
     uint32_t hash_sec_count = 0;
+    const char **seen_ta_names = NULL;
+    uint32_t seen_ta_count = 0;
 
     if (ehdr.e_phnum > 0) {
         loads = calloc(ehdr.e_phnum, sizeof(Elf64_Phdr));
         if (!loads) { st = TA_ERR_OUT_OF_MEMORY; goto fail; }
     }
 
-    /* 2. Validate program headers (PT_LOAD strict W^X, no overlaps; PT_DYNAMIC) */
+    /* 2. Validate program headers (PT_LOAD strict W^X, page isolation, no overlaps; PT_DYNAMIC) */
+    uint64_t min_load_lo = UINT64_MAX;
+    uint64_t max_load_hi = 0;
     for (uint16_t i = 0; i < ehdr.e_phnum; ++i) {
         Elf64_Phdr ph;
         memcpy(&ph, bytes + ehdr.e_phoff + (size_t)i * sizeof(Elf64_Phdr), sizeof(ph));
@@ -181,9 +208,22 @@ ta_status_t ta_verify_tadyn_bytes(const uint8_t *bytes, size_t len,
                 st = TA_ERR_ELF_OVERLAP_OR_OOB;
                 goto fail;
             }
+            if (ph.p_align != 0 && (ph.p_align & (ph.p_align - 1ULL)) != 0) {
+                st = TA_ERR_ELF_FORMAT;
+                goto fail;
+            }
             if ((ph.p_flags & PF_W) && (ph.p_flags & PF_X)) {
                 st = TA_ERR_ELF_WX_SEGMENT;
                 goto fail;
+            }
+            uint64_t pg_lo = 0, pg_hi = 0;
+            if (!page_aligned_bounds(ph.p_vaddr, ph.p_memsz, &pg_lo, &pg_hi)) {
+                st = TA_ERR_ELF_OVERLAP_OR_OOB;
+                goto fail;
+            }
+            if (ph.p_memsz > 0) {
+                if (pg_lo < min_load_lo) min_load_lo = pg_lo;
+                if (pg_hi > max_load_hi) max_load_hi = pg_hi;
             }
             for (uint32_t j = 0; j < load_count; ++j) {
                 if (ranges_overlap(loads[j].p_vaddr, loads[j].p_memsz, ph.p_vaddr, ph.p_memsz) ||
@@ -191,12 +231,29 @@ ta_status_t ta_verify_tadyn_bytes(const uint8_t *bytes, size_t len,
                     st = TA_ERR_ELF_OVERLAP_OR_OOB;
                     goto fail;
                 }
+                if (loads[j].p_memsz > 0 && ph.p_memsz > 0 &&
+                    ((loads[j].p_flags ^ ph.p_flags) & (PF_W | PF_X)) != 0) {
+                    uint64_t j_lo = 0, j_hi = 0;
+                    if (!page_aligned_bounds(loads[j].p_vaddr, loads[j].p_memsz, &j_lo, &j_hi)) {
+                        st = TA_ERR_ELF_OVERLAP_OR_OOB;
+                        goto fail;
+                    }
+                    if (ranges_overlap(j_lo, j_hi - j_lo, pg_lo, pg_hi - pg_lo)) {
+                        st = TA_ERR_ELF_WX_SEGMENT;
+                        goto fail;
+                    }
+                }
             }
             loads[load_count++] = ph;
         } else if (ph.p_type == PT_DYNAMIC) {
             st = scan_dynamic_table(bytes, len, ph.p_offset, ph.p_filesz);
             if (st != TA_OK) goto fail;
         }
+    }
+    if (load_count > 0 && max_load_hi > min_load_lo &&
+        (max_load_hi - min_load_lo) > TA_MAX_MMAP_SPAN) {
+        st = TA_ERR_ELF_OVERLAP_OR_OOB;
+        goto fail;
     }
     out_result->pt_load_count = load_count;
 
@@ -219,6 +276,8 @@ ta_status_t ta_verify_tadyn_bytes(const uint8_t *bytes, size_t len,
 
     hash_secs = calloc(ehdr.e_shnum, sizeof(hash_sec_ref_t));
     if (!hash_secs) { st = TA_ERR_OUT_OF_MEMORY; goto fail; }
+    seen_ta_names = calloc(ehdr.e_shnum, sizeof(const char *));
+    if (!seen_ta_names) { st = TA_ERR_OUT_OF_MEMORY; goto fail; }
 
     bool found_manifest = false;
     bool found_bindings = false;
@@ -298,17 +357,40 @@ ta_status_t ta_verify_tadyn_bytes(const uint8_t *bytes, size_t len,
 
         bool is_ta = (strncmp(sname, ".ta.", 4) == 0);
         if (is_ta) {
+            /* Reject duplicate .ta.* sections (prevents verify-last vs load-first confusion) */
+            for (uint32_t t = 0; t < seen_ta_count; ++t) {
+                if (strcmp(seen_ta_names[t], sname) == 0) {
+                    st = TA_ERR_ELF_FORMAT;
+                    goto fail;
+                }
+            }
+            seen_ta_names[seen_ta_count++] = sname;
+
+            /* Never allow relocation tables masquerading as .ta.* sections */
+            if (sh.sh_type == SHT_RELA || sh.sh_type == SHT_REL) {
+                st = TA_ERR_ELF_FORMAT;
+                goto fail;
+            }
+            /* Metadata and signature .ta.* sections must be concrete SHT_PROGBITS */
+            if (is_ta_metadata_progbits_only(sname) && sh.sh_type != SHT_PROGBITS) {
+                st = TA_ERR_ELF_FORMAT;
+                goto fail;
+            }
+            /* Excluded sections (.ta.sig/.ta.doc/.ta.hints) must never be ALLOC/WRITE/EXEC */
+            if (is_ta_excluded_from_payload_hash(sname) &&
+                (sh.sh_flags & (SHF_ALLOC | SHF_WRITE | SHF_EXECINSTR)) != 0) {
+                st = TA_ERR_ELF_FORMAT;
+                goto fail;
+            }
+
             out_result->ta_section_count++;
             if (strcmp(sname, TA_SEC_MANIFEST) == 0) {
-                if (sh.sh_type == SHT_NOBITS) { st = TA_ERR_ELF_FORMAT; goto fail; }
                 found_manifest = true;
                 manifest_shdr = sh;
             } else if (strcmp(sname, TA_SEC_BINDINGS) == 0) {
-                if (sh.sh_type == SHT_NOBITS) { st = TA_ERR_ELF_FORMAT; goto fail; }
                 found_bindings = true;
                 bindings_shdr = sh;
             } else if (strcmp(sname, TA_SEC_SIG) == 0) {
-                if (sh.sh_type == SHT_NOBITS) { st = TA_ERR_ELF_FORMAT; goto fail; }
                 found_sig = true;
                 sig_shdr = sh;
             }
@@ -438,7 +520,9 @@ ta_status_t ta_verify_tadyn_bytes(const uint8_t *bytes, size_t len,
         uint32_t nlen = (uint32_t)strlen(hash_secs[i].name);
         ta_sha256_update_u32le(&hctx, nlen);
         ta_sha256_update(&hctx, (const uint8_t *)hash_secs[i].name, nlen);
+        ta_sha256_update_u32le(&hctx, hash_secs[i].shdr.sh_type);
         ta_sha256_update_u64le(&hctx, hash_secs[i].shdr.sh_flags);
+        ta_sha256_update_u64le(&hctx, hash_secs[i].shdr.sh_addr);
         ta_sha256_update_u64le(&hctx, hash_secs[i].shdr.sh_size);
         if (hash_secs[i].hash_bytes) {
             ta_sha256_update(&hctx, bytes + hash_secs[i].shdr.sh_offset,
@@ -525,11 +609,13 @@ ta_status_t ta_verify_tadyn_bytes(const uint8_t *bytes, size_t len,
 
     free(loads);
     free(hash_secs);
+    free((void *)seen_ta_names);
     return TA_OK;
 
 fail:
     free(loads);
     free(hash_secs);
+    free((void *)seen_ta_names);
     ta_elf_verify_result_free(out_result);
     return st;
 }

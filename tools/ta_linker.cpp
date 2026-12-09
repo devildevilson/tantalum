@@ -14,8 +14,12 @@
 #include "ta_runtime/trust.h"
 
 #include <elf.h>
+#include <sodium.h>
+#include <spawn.h>
+#include <sys/wait.h>
 
 #include <algorithm>
+#include <charconv>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
@@ -29,6 +33,8 @@
 #include <string_view>
 #include <unistd.h>
 #include <vector>
+
+extern char **environ;
 
 namespace ta_tools {
 
@@ -73,16 +79,68 @@ std::vector<std::string> split_char(const std::string &s, char delim) {
     return parts;
 }
 
-fs::path make_scratch_dir(const char *tag) {
-    static unsigned counter = 0;
-    fs::path p = fs::temp_directory_path() /
-                 ("ta_" + std::string(tag) + "_" + std::to_string(getpid()) + "_" + std::to_string(++counter));
-    fs::create_directories(p);
-    return p;
+bool parse_u32_strict(const std::string &s, uint32_t &out) {
+    if (s.empty()) return false;
+    uint32_t v = 0;
+    auto [ptr, ec] = std::from_chars(s.data(), s.data() + s.size(), v);
+    if (ec != std::errc{} || ptr != s.data() + s.size()) return false;
+    out = v;
+    return true;
 }
 
-int run_cmd(const std::string &cmd) {
-    return std::system(cmd.c_str());
+bool parse_u64_strict(const std::string &s, uint64_t &out) {
+    if (s.empty()) return false;
+    uint64_t v = 0;
+    auto [ptr, ec] = std::from_chars(s.data(), s.data() + s.size(), v);
+    if (ec != std::errc{} || ptr != s.data() + s.size()) return false;
+    out = v;
+    return true;
+}
+
+bool is_safe_elf_sym(const std::string &s) {
+    if (s.empty() || s.size() > 512 || s[0] == '-') return false;
+    for (unsigned char c : s) {
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+            (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '$' ||
+            c == '@' || c == '/') {
+            continue;
+        }
+        return false;
+    }
+    return true;
+}
+
+fs::path make_scratch_dir(const char *tag) {
+    fs::path tmpl_path = fs::temp_directory_path() / ("ta_" + std::string(tag) + "_XXXXXX");
+    std::string tmpl = tmpl_path.string();
+    std::vector<char> buf(tmpl.begin(), tmpl.end());
+    buf.push_back('\0');
+    char *res = ::mkdtemp(buf.data());
+    if (!res) {
+        std::cerr << "error: mkdtemp failed for scratch directory\n";
+        return {};
+    }
+    return fs::path(res);
+}
+
+int run_exec(const std::vector<std::string> &args) {
+    if (args.empty()) return -1;
+    std::vector<char *> argv;
+    argv.reserve(args.size() + 1);
+    for (const auto &a : args) {
+        argv.push_back(const_cast<char *>(a.c_str()));
+    }
+    argv.push_back(nullptr);
+
+    pid_t pid = 0;
+    int rc = ::posix_spawnp(&pid, argv[0], nullptr, nullptr, argv.data(), environ);
+    if (rc != 0) return -1;
+    int status = 0;
+    while (::waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) return -1;
+    }
+    if (WIFEXITED(status)) return WEXITSTATUS(status);
+    return -1;
 }
 
 bool find_elf_section_addr_size(const std::vector<uint8_t> &elf_bytes,
@@ -253,7 +311,10 @@ int cmd_obj_pack(int argc, char **argv) {
                 std::cerr << "error: invalid 64-hex api_hash in --import\n";
                 return 1;
             }
-            r.fn_idx = static_cast<uint32_t>(std::stoul(p[3]));
+            if (!parse_u32_strict(p[3], r.fn_idx)) {
+                std::cerr << "error: invalid fn_idx in --import\n";
+                return 1;
+            }
             r.fn_name = p[4];
             r.local_sym = p[5];
             imports.push_back(std::move(r));
@@ -268,7 +329,11 @@ int cmd_obj_pack(int argc, char **argv) {
             l.domain_key = p[0];
             l.entity_key = p[1];
             l.target_sym = p[2];
-            l.target_offset = (p.size() == 4) ? std::stoull(p[3]) : 0;
+            l.target_offset = 0;
+            if (p.size() == 4 && !parse_u64_strict(p[3], l.target_offset)) {
+                std::cerr << "error: invalid offset in --link-id\n";
+                return 1;
+            }
             l.is_domain_count = 0;
             link_ids.push_back(std::move(l));
         }
@@ -281,7 +346,11 @@ int cmd_obj_pack(int argc, char **argv) {
             OwnedLinkIdReq l;
             l.domain_key = p[0];
             l.target_sym = p[1];
-            l.target_offset = (p.size() == 3) ? std::stoull(p[2]) : 0;
+            l.target_offset = 0;
+            if (p.size() == 3 && !parse_u64_strict(p[2], l.target_offset)) {
+                std::cerr << "error: invalid offset in --link-count\n";
+                return 1;
+            }
             l.is_domain_count = 1;
             link_ids.push_back(std::move(l));
         }
@@ -415,12 +484,13 @@ int cmd_lib_pack(int argc, char **argv) {
     }
 
     fs::path scratch = make_scratch_dir("libpack");
+    if (scratch.empty()) return 1;
     std::string combined_o = (scratch / "combined.o").string();
     std::string sealed_o   = (scratch / "sealed.o").string();
     std::string keep_file  = (scratch / "keep.syms").string();
 
     /* Strip .ta.* sections from scratch copies and combine via ld -r */
-    std::string ld_cmd = "ld -r -o \"" + combined_o + "\"";
+    std::vector<std::string> ld_args = {"ld", "-r", "-o", combined_o};
     for (size_t i = 0; i < objs.size(); ++i) {
         std::string raw_o = (scratch / ("in_" + std::to_string(i) + ".o")).string();
         if (!write_bytes(raw_o, objs[i].raw.data(), objs[i].raw.size())) {
@@ -428,17 +498,17 @@ int cmd_lib_pack(int argc, char **argv) {
             return 1;
         }
         std::string clean_o = (scratch / ("clean_" + std::to_string(i) + ".o")).string();
-        if (run_cmd("objcopy --remove-section=.ta.obj --remove-section=.ta.sig \"" + raw_o + "\" \"" + clean_o + "\"") != 0) {
+        if (run_exec({"objcopy", "--remove-section=.ta.obj", "--remove-section=.ta.sig", raw_o, clean_o}) != 0) {
             fs::remove_all(scratch);
             std::cerr << "error: objcopy strip failed\n";
             return 1;
         }
-        ld_cmd += " \"" + clean_o + "\"";
+        ld_args.push_back(clean_o);
     }
 
     if (objs.size() == 1) {
         fs::copy_file(scratch / "clean_0.o", combined_o, fs::copy_options::overwrite_existing);
-    } else if (run_cmd(ld_cmd) != 0) {
+    } else if (run_exec(ld_args) != 0) {
         fs::remove_all(scratch);
         std::cerr << "error: ld -r failed during lib-pack\n";
         return 1;
@@ -453,29 +523,51 @@ int cmd_lib_pack(int argc, char **argv) {
 
     for (const auto &o : objs) {
         for (const auto &e : o.exports) {
+            if (!is_safe_elf_sym(e.elf_sym)) {
+                fs::remove_all(scratch);
+                std::cerr << "error: invalid ELF symbol name in export: " << e.elf_sym << "\n";
+                return 1;
+            }
             all_exports.push_back(e);
             keep_syms.insert(e.elf_sym);
         }
         for (const auto &r : o.imports) {
+            if (!is_safe_elf_sym(r.local_sym)) {
+                fs::remove_all(scratch);
+                std::cerr << "error: invalid ELF symbol name in import: " << r.local_sym << "\n";
+                return 1;
+            }
             all_imports.push_back(r);
             keep_syms.insert(r.local_sym);
         }
         for (const auto &l : o.link_ids) {
+            if (!is_safe_elf_sym(l.target_sym)) {
+                fs::remove_all(scratch);
+                std::cerr << "error: invalid ELF symbol name in link-id: " << l.target_sym << "\n";
+                return 1;
+            }
             all_link_ids.push_back(l);
             keep_syms.insert(l.target_sym);
         }
         for (const auto &d : o.dep_libs) all_deps.insert(d);
     }
 
-    {
-        std::ofstream kfs(keep_file);
-        for (const auto &s : keep_syms) kfs << s << "\n";
-    }
-
-    if (run_cmd("objcopy --keep-global-symbols=\"" + keep_file + "\" \"" + combined_o + "\" \"" + sealed_o + "\"") != 0) {
-        fs::remove_all(scratch);
-        std::cerr << "error: objcopy symbol sealing failed\n";
-        return 1;
+    if (keep_syms.empty()) {
+        if (run_exec({"objcopy", "-w", "--localize-symbol=*", combined_o, sealed_o}) != 0) {
+            fs::remove_all(scratch);
+            std::cerr << "error: objcopy symbol sealing failed\n";
+            return 1;
+        }
+    } else {
+        {
+            std::ofstream kfs(keep_file);
+            for (const auto &s : keep_syms) kfs << s << "\n";
+        }
+        if (run_exec({"objcopy", "--keep-global-symbols=" + keep_file, combined_o, sealed_o}) != 0) {
+            fs::remove_all(scratch);
+            std::cerr << "error: objcopy symbol sealing failed\n";
+            return 1;
+        }
     }
 
     std::vector<uint8_t> sealed_bytes;
@@ -556,15 +648,19 @@ int cmd_lib_pack(int argc, char **argv) {
         uint8_t pk[TA_PUBKEY_SIZE]{}, sk[TA_SECKEY_SIZE]{};
         if (!read_bytes(sec_path, sec_bytes) ||
             ta_decode_seckey_file(sec_bytes.data(), sec_bytes.size(), pk, sk) != TA_OK) {
+            if (!sec_bytes.empty()) sodium_memzero(sec_bytes.data(), sec_bytes.size());
+            sodium_memzero(sk, sizeof(sk));
             std::cerr << "error: invalid .tasec file\n";
             return 1;
         }
+        if (!sec_bytes.empty()) sodium_memzero(sec_bytes.data(), sec_bytes.size());
         ta_sig_entry_t se{};
         se.alg = TA_SIG_ALG_ED25519;
         se.role = role;
         ta_ed25519_key_id(pk, se.key_id);
         se.timestamp_unix = static_cast<uint64_t>(std::time(nullptr));
         st = ta_ed25519_sign_artifact(phash, pk, sk, role, se.signature);
+        sodium_memzero(sk, sizeof(sk));
         if (st != TA_OK) { std::cerr << "error: signing .talib failed\n"; return 1; }
         ta_buf_t sig_buf{};
         st = ta_build_sig_section(phash, &se, 1, &sig_buf);
@@ -604,9 +700,13 @@ int cmd_link(int argc, char **argv) {
     std::string abi_profile = TA_ABI_PROFILE_STD;
     std::string target_cc = TA_CC_SYSV_AMD64;
     bool embed_export = true;
+    bool require_signed = false;
+    bool has_now_unix = false;
+    uint64_t now_unix = 0;
     uint8_t role = TA_SIG_ROLE_PUBLISHER;
     std::vector<std::string> root_paths;
     std::vector<std::string> trust_paths;
+    std::set<size_t> strict_lib_indices;
 
     struct ProviderDef {
         uint8_t api_hash[TA_HASH_SIZE]{};
@@ -629,6 +729,10 @@ int cmd_link(int argc, char **argv) {
     for (int i = 2; i < argc; ++i) {
         std::string_view arg = argv[i];
         if (arg == "--in" && i + 1 < argc) inputs.emplace_back(argv[++i]);
+        else if (arg == "--in-lib" && i + 1 < argc) {
+            strict_lib_indices.insert(inputs.size());
+            inputs.emplace_back(argv[++i]);
+        }
         else if (arg == "--out" && i + 1 < argc) out_path = argv[++i];
         else if (arg == "--id" && i + 1 < argc) lib_id = argv[++i];
         else if (arg == "--version" && i + 1 < argc) version_tag = argv[++i];
@@ -642,6 +746,14 @@ int cmd_link(int argc, char **argv) {
         else if (arg == "--sec" && i + 1 < argc) sec_path = argv[++i];
         else if (arg == "--root" && i + 1 < argc) root_paths.emplace_back(argv[++i]);
         else if (arg == "--trust" && i + 1 < argc) trust_paths.emplace_back(argv[++i]);
+        else if (arg == "--now" && i + 1 < argc) {
+            if (!parse_u64_strict(argv[++i], now_unix)) {
+                std::cerr << "error: invalid --now timestamp\n";
+                return 1;
+            }
+            has_now_unix = true;
+        }
+        else if (arg == "--require-signed") require_signed = true;
         else if (arg == "--no-embed-export") embed_export = false;
         else if (arg == "--provider-exp" && i + 1 < argc) {
             /* Format: prov_name=path.taexp:obj_id:block */
@@ -683,7 +795,16 @@ int cmd_link(int argc, char **argv) {
                 std::cerr << "error: invalid api_hash in --provider\n";
                 return 1;
             }
-            pr.fn_syms[static_cast<uint32_t>(std::stoul(p[2]))] = p[3];
+            uint32_t fn_idx = 0;
+            if (!parse_u32_strict(p[2], fn_idx)) {
+                std::cerr << "error: invalid fn_idx in --provider\n";
+                return 1;
+            }
+            if (!is_safe_elf_sym(p[3])) {
+                std::cerr << "error: invalid target symbol in --provider: " << p[3] << "\n";
+                return 1;
+            }
+            pr.fn_syms[fn_idx] = p[3];
         }
         else if (arg == "--bind" && i + 1 < argc) {
             /* Format: scope_id:alias=prov_name */
@@ -708,8 +829,14 @@ int cmd_link(int argc, char **argv) {
         return 1;
     }
 
+    if (!trust_paths.empty() && root_paths.empty()) {
+        std::cerr << "error: --trust requires at least one --root .takey\n";
+        return 1;
+    }
+
     /* Build offline trust store if --root given (enforced on all .talib inputs!) */
     ta_trust_store_t *store = nullptr;
+    uint64_t eff_now = has_now_unix ? now_unix : static_cast<uint64_t>(std::time(nullptr));
     if (!root_paths.empty()) {
         store = ta_trust_store_create();
         for (const auto &rp : root_paths) {
@@ -724,7 +851,7 @@ int cmd_link(int argc, char **argv) {
         }
         for (const auto &tp : trust_paths) {
             std::vector<uint8_t> tb;
-            if (!read_bytes(tp, tb) || ta_trust_store_add_doc(store, tb.data(), tb.size(), 0) != TA_OK) {
+            if (!read_bytes(tp, tb) || ta_trust_store_add_doc(store, tb.data(), tb.size(), eff_now) != TA_OK) {
                 std::cerr << "error: invalid --trust doc: " << tp << "\n";
                 ta_trust_store_destroy(store);
                 return 1;
@@ -734,15 +861,25 @@ int cmd_link(int argc, char **argv) {
 
     std::vector<LoadedObj> objs(inputs.size());
     for (size_t i = 0; i < inputs.size(); ++i) {
-        /* First inspect kind; enforce trust store on all .talib inputs */
+        /* First inspect kind; enforce trust store on all .talib inputs (and prevent kind-flip bypass) */
         if (!load_and_verify_obj(inputs[i], nullptr, objs[i])) {
             ta_trust_store_destroy(store);
             return 1;
         }
-        if (store && objs[i].kind == TA_OBJ_KIND_TALIB) {
+        bool expects_talib = strict_lib_indices.count(i) > 0 ||
+                             (inputs[i].size() >= 6 &&
+                              inputs[i].compare(inputs[i].size() - 6, 6, ".talib") == 0);
+        if (expects_talib && objs[i].kind != TA_OBJ_KIND_TALIB) {
+            std::cerr << "error: expected .talib artifact but got non-library object kind: "
+                      << inputs[i] << "\n";
+            ta_trust_store_destroy(store);
+            return 1;
+        }
+        if (store && (objs[i].kind == TA_OBJ_KIND_TALIB || require_signed)) {
             ta_elf_verify_opts_t vopts{};
             vopts.required_role = TA_SIG_ROLE_PUBLISHER;
             vopts.trust_store = store;
+            vopts.now_unix = eff_now;
             ta_obj_verify_result_t tv{};
             ta_status_t st = ta_verify_obj_bytes(objs[i].raw.data(), objs[i].raw.size(), &vopts, &tv);
             ta_obj_verify_result_free(&tv);
@@ -831,9 +968,12 @@ int cmd_link(int argc, char **argv) {
 
     /* Prepare rewritten scratch objects: rebind service imports & unique link-id targets */
     fs::path scratch = make_scratch_dir("link");
-    std::string ld_cmd = "ld -shared -nostdlib -Bsymbolic -z norelro --hash-style=sysv --build-id=none";
+    if (scratch.empty()) return 1;
     std::string linked_so = (scratch / "linked.so").string();
-    ld_cmd += " -o \"" + linked_so + "\"";
+    std::vector<std::string> ld_args = {
+        "ld", "-shared", "-nostdlib", "-Bsymbolic", "-z", "norelro",
+        "--hash-style=sysv", "--build-id=none", "-o", linked_so
+    };
 
     struct PendingPatch {
         std::string domain_key;
@@ -861,10 +1001,17 @@ int cmd_link(int argc, char **argv) {
             return 1;
         }
 
-        std::string oc_cmd = "objcopy --remove-section=.ta.obj --remove-section=.ta.sig";
+        std::vector<std::string> oc_args = {
+            "objcopy", "--remove-section=.ta.obj", "--remove-section=.ta.sig"
+        };
 
         /* Validate & rebind every service import of this object */
         for (const auto &imp : o.imports) {
+            if (!is_safe_elf_sym(imp.local_sym)) {
+                fs::remove_all(scratch);
+                std::cerr << "error: invalid ELF symbol name in import: " << imp.local_sym << "\n";
+                return 1;
+            }
             auto bit = effective_binds.find({o.id, imp.alias});
             if (bit == effective_binds.end()) {
                 fs::remove_all(scratch);
@@ -890,18 +1037,30 @@ int cmd_link(int argc, char **argv) {
                 std::cerr << "error: provider '" << bit->second << "' missing fn_idx " << imp.fn_idx << "\n";
                 return 1;
             }
-            oc_cmd += " --redefine-sym \"" + imp.local_sym + "=" + fit->second + "\"";
+            if (!is_safe_elf_sym(fit->second)) {
+                fs::remove_all(scratch);
+                std::cerr << "error: invalid provider ELF symbol name: " << fit->second << "\n";
+                return 1;
+            }
+            oc_args.push_back("--redefine-sym");
+            oc_args.push_back(imp.local_sym + "=" + fit->second);
         }
 
         /* Uniquify link-time ID target symbols so static names never collide across objects */
         std::map<std::string, std::string> renamed_lids;
         for (const auto &l : o.link_ids) {
+            if (!is_safe_elf_sym(l.target_sym)) {
+                fs::remove_all(scratch);
+                std::cerr << "error: invalid ELF symbol name in link-id: " << l.target_sym << "\n";
+                return 1;
+            }
             std::string usym;
             auto rit = renamed_lids.find(l.target_sym);
             if (rit == renamed_lids.end()) {
                 usym = "__ta_lid_" + std::to_string(i) + "_" + l.target_sym;
                 renamed_lids[l.target_sym] = usym;
-                oc_cmd += " --redefine-sym \"" + l.target_sym + "=" + usym + "\"";
+                oc_args.push_back("--redefine-sym");
+                oc_args.push_back(l.target_sym + "=" + usym);
             } else {
                 usym = rit->second;
             }
@@ -935,17 +1094,18 @@ int cmd_link(int argc, char **argv) {
             }
         }
 
-        oc_cmd += " \"" + raw_o + "\" \"" + rew_o + "\"";
-        if (run_cmd(oc_cmd) != 0) {
+        oc_args.push_back(raw_o);
+        oc_args.push_back(rew_o);
+        if (run_exec(oc_args) != 0) {
             fs::remove_all(scratch);
             std::cerr << "error: objcopy rewrite failed for " << o.path << "\n";
             return 1;
         }
-        ld_cmd += " \"" + rew_o + "\"";
+        ld_args.push_back(rew_o);
     }
 
     /* Link rewritten objects into a clean PIC ELF64 ET_DYN */
-    if (run_cmd(ld_cmd) != 0) {
+    if (run_exec(ld_args) != 0) {
         fs::remove_all(scratch);
         std::cerr << "error: ld -shared failed\n";
         return 1;
@@ -1184,15 +1344,19 @@ int cmd_link(int argc, char **argv) {
         uint8_t pk[TA_PUBKEY_SIZE]{}, sk[TA_SECKEY_SIZE]{};
         if (!read_bytes(sec_path, sec_bytes) ||
             ta_decode_seckey_file(sec_bytes.data(), sec_bytes.size(), pk, sk) != TA_OK) {
+            if (!sec_bytes.empty()) sodium_memzero(sec_bytes.data(), sec_bytes.size());
+            sodium_memzero(sk, sizeof(sk));
             std::cerr << "error: invalid .tasec file\n";
             return 1;
         }
+        if (!sec_bytes.empty()) sodium_memzero(sec_bytes.data(), sec_bytes.size());
         ta_sig_entry_t se{};
         se.alg = TA_SIG_ALG_ED25519;
         se.role = role;
         ta_ed25519_key_id(pk, se.key_id);
         se.timestamp_unix = static_cast<uint64_t>(std::time(nullptr));
         st = ta_ed25519_sign_artifact(phash, pk, sk, role, se.signature);
+        sodium_memzero(sk, sizeof(sk));
         if (st != TA_OK) { std::cerr << "error: signing linked .tadyn failed\n"; return 1; }
         ta_buf_t sig_buf{};
         st = ta_build_sig_section(phash, &se, 1, &sig_buf);

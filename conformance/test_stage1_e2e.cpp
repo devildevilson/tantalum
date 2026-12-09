@@ -194,8 +194,8 @@ void run_stage1_e2e(const std::string &ta_cli, const std::string &sample_so) {
     const void *fns_b[2] = {reinterpret_cast<const void *>(&alloc_b),
                             reinterpret_cast<const void *>(&free_b)};
 
-    ta_import_provider_t prov_a{"sys_alloc", "v1", alloc_api_hash, fns_a, 2};
-    ta_import_provider_t prov_b{"sys_alloc", "v1", alloc_api_hash, fns_b, 2};
+    ta_import_provider_t prov_a{"sys_alloc", "v1", alloc_api_hash, fns_a, 2, nullptr, nullptr, 0};
+    ta_import_provider_t prov_b{"sys_alloc", "v1", alloc_api_hash, fns_b, 2, nullptr, nullptr, 0};
 
     ta_elf_verify_opts_t vopts_ok{pub_pk, TA_SIG_ROLE_PUBLISHER, nullptr, 0};
     ta_lib_read_opts_t ropts_a{&vopts_ok, reg, &prov_a, 1, 0};
@@ -277,7 +277,7 @@ void run_stage1_e2e(const std::string &ta_cli, const std::string &sample_so) {
         /* Tamper with incompatible allocator API hash -> rejected before init */
         uint8_t wrong_hash[TA_HASH_SIZE]{};
         wrong_hash[0] = 0xAA;
-        ta_import_provider_t bad_prov{"sys_alloc", "v1", wrong_hash, fns_a, 2};
+        ta_import_provider_t bad_prov{"sys_alloc", "v1", wrong_hash, fns_a, 2, nullptr, nullptr, 0};
         ta_lib_read_opts_t ropts_bad_api{&vopts_ok, reg, &bad_prov, 1, 0};
         CHECK_EQ(ta_lib_open(tadyn_path.c_str(), &ropts_bad_api, &bad_h, &init_err),
                  TA_ERR_HASH_MISMATCH);

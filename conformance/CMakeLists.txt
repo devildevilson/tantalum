@@ -92,6 +92,22 @@ if(TA_BUILD_TOOLS)
             $<TARGET_OBJECTS:link_fix_app>
     )
 
+    add_executable(test_pass_a_security
+        test_pass_a_security.cpp
+    )
+    target_link_libraries(test_pass_a_security PRIVATE ta_runtime)
+    target_compile_features(test_pass_a_security PRIVATE cxx_std_20)
+    target_compile_options(test_pass_a_security PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    add_dependencies(test_pass_a_security ta sample_lib_raw link_fix_c)
+
+    add_test(
+        NAME conformance_pass_a_security
+        COMMAND test_pass_a_security
+            $<TARGET_FILE:ta>
+            $<TARGET_FILE:sample_lib_raw>
+            $<TARGET_OBJECTS:link_fix_c>
+    )
+
     if(TA_BUILD_COMPILER)
       add_executable(test_stage3_compiler
         test_stage3_compiler.cpp
