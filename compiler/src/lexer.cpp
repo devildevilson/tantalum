@@ -47,7 +47,10 @@ const std::unordered_map<std::string, token_kind> &keyword_map() {
     {"abi", token_kind::kw_abi},
     {"as", token_kind::kw_as},
     {"fn", token_kind::kw_fn},
+    {"ctor", token_kind::kw_ctor},
     {"dtor", token_kind::kw_dtor},
+    {"copy", token_kind::kw_copy},
+    {"delete", token_kind::kw_delete},
     {"class", token_kind::kw_class},
     {"interface", token_kind::kw_interface},
     {"from", token_kind::kw_from},
@@ -114,7 +117,10 @@ const char *token_kind_name(token_kind k) {
     case token_kind::kw_abi: return "'abi'";
     case token_kind::kw_as: return "'as'";
     case token_kind::kw_fn: return "'fn'";
+    case token_kind::kw_ctor: return "'ctor'";
     case token_kind::kw_dtor: return "'dtor'";
+    case token_kind::kw_copy: return "'copy'";
+    case token_kind::kw_delete: return "'delete'";
     case token_kind::kw_class: return "'class'";
     case token_kind::kw_interface: return "'interface'";
     case token_kind::kw_from: return "'from'";

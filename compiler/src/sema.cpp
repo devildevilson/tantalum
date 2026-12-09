@@ -86,6 +86,7 @@ struct flat_iface {
     std::vector<bool> param_is_mut;
     std::vector<bool> param_is_move;
     uint32_t ret_type = 0;
+    const fn_decl *default_body = nullptr;
   };
   std::vector<method_sig> methods;
 };
@@ -245,7 +246,7 @@ public:
         for (const auto &f : c.fields) {
           uint32_t ftid = resolve_type(f.type.get(), cname);
           if (!ok()) return std::move(res_);
-          res_.types[tid].fields.push_back({f.name, ftid, 0, f.is_mut});
+          res_.types[tid].fields.push_back({f.name, ftid, 0, f.is_mut, f.default_expr.get()});
         }
       }
       compute_struct_layout(res_.types[tid]);
@@ -353,6 +354,13 @@ public:
       }
     }
 
+    // 8.5. Type-check field default expressions on all concrete classes
+    for (uint32_t tid = 0; tid < res_.types.size(); ++tid) {
+      if (res_.types[tid].kind == sem_type_kind::class_t) {
+        if (!check_class_field_defaults(tid)) return std::move(res_);
+      }
+    }
+
     // 9. Type-check and constant-fold all non-extern function bodies (note: loop index may grow
     //    as generic `number`/`as` templates get monomorphized on demand!)
     for (size_t idx = 0; idx < res_.functions.size(); ++idx) {
@@ -411,6 +419,12 @@ private:
   std::string cur_owner_class_;
   uint32_t cur_ret_type_ = 0;
   bool cur_is_test_ = false;
+  bool cur_in_ctor_ = false;
+  bool cur_is_copy_or_move_ = false;
+  uint32_t cur_ctor_class_tid_ = 0;
+  std::vector<bool> cur_ctor_inited_;
+  bool direct_ctor_ctx_ = false;
+  std::set<uint32_t> checked_default_classes_;
   int loop_depth_ = 0;
   uint32_t const_for_counter_ = 0;
   std::vector<sem_param> cur_fn_params_;
@@ -799,32 +813,58 @@ private:
         bool nd = t.needs_drop;
         bool de = t.drop_has_error;
         bool mo = t.is_move_only;
+        bool cdc = t.can_default_construct;
         switch (t.kind) {
           case sem_type_kind::class_t:
             nd = !t.dtor_symbol.empty();
             de = t.dtor_returns_error;
-            mo = !t.dtor_symbol.empty();
+            if (t.copy_deleted) {
+              mo = true;
+            } else if (!t.copy_symbol.empty()) {
+              mo = false;
+            } else {
+              mo = !t.dtor_symbol.empty();
+              for (const auto &f : t.fields) {
+                mo = mo || res_.types[f.type_id].is_move_only;
+              }
+            }
             for (const auto &f : t.fields) {
               nd = nd || res_.types[f.type_id].needs_drop;
               de = de || res_.types[f.type_id].drop_has_error;
-              mo = mo || res_.types[f.type_id].is_move_only;
+            }
+            if (t.default_ctor_deleted) {
+              cdc = false;
+            } else if (t.has_custom_default_ctor) {
+              cdc = true;
+            } else {
+              cdc = true;
+              for (const auto &f : t.fields) {
+                if (!f.default_expr && !res_.types[f.type_id].can_default_construct) {
+                  cdc = false;
+                  break;
+                }
+              }
             }
             break;
           case sem_type_kind::tuple_t:
             nd = de = mo = false;
+            cdc = true;
             for (const auto &f : t.fields) {
               nd = nd || res_.types[f.type_id].needs_drop;
               de = de || res_.types[f.type_id].drop_has_error;
               mo = mo || res_.types[f.type_id].is_move_only;
+              cdc = cdc && res_.types[f.type_id].can_default_construct;
             }
             break;
           case sem_type_kind::array_t:
             nd = (t.array_len > 0) && res_.types[t.elem_type_id].needs_drop;
             de = (t.array_len > 0) && res_.types[t.elem_type_id].drop_has_error;
             mo = res_.types[t.elem_type_id].is_move_only;
+            cdc = (t.array_len == 0) || res_.types[t.elem_type_id].can_default_construct;
             break;
           case sem_type_kind::variant_t:
             nd = de = mo = false;
+            cdc = false;
             for (uint32_t atid : t.variant_alts) {
               nd = nd || res_.types[atid].needs_drop;
               de = de || res_.types[atid].drop_has_error;
@@ -835,19 +875,29 @@ private:
             nd = true;
             de = res_.types[t.elem_type_id].drop_has_error;
             mo = true;
+            cdc = false;
             break;
           case sem_type_kind::shared_t:
             nd = true;
             de = false;
             mo = true;
+            cdc = false;
+            break;
+          case sem_type_kind::runtime_iface_t:
+            nd = (t.runtime_own == TA_OWN_UNIQUE || t.runtime_own == TA_OWN_SHARED);
+            de = false;
+            mo = nd;
+            cdc = false;
             break;
           default:
+            cdc = true;
             break;
         }
-        if (nd != t.needs_drop || de != t.drop_has_error || mo != t.is_move_only) {
+        if (nd != t.needs_drop || de != t.drop_has_error || mo != t.is_move_only || cdc != t.can_default_construct) {
           t.needs_drop = nd;
           t.drop_has_error = de;
           t.is_move_only = mo;
+          t.can_default_construct = cdc;
           changed = true;
         }
       }
@@ -1144,11 +1194,12 @@ private:
     for (const auto &f : tmpl->fields) {
       uint32_t ftid = resolve_type(f.type.get(), "", nullptr, 0, nullptr, nullptr, &ct_types, &ct_consts);
       if (!ok()) return {};
-      fi.fields.push_back({f.name, ftid, 0, f.is_mut});
+      fi.fields.push_back({f.name, ftid, 0, f.is_mut, f.default_expr.get()});
     }
     for (const auto &m : tmpl->methods) {
       flat_iface::method_sig ms;
       ms.name = m.name;
+      if (m.has_body) ms.default_body = &m;
       for (const auto &p : m.params) {
         if (p.is_this) {
           ms.receiver_mut = p.is_mut;
@@ -1287,7 +1338,7 @@ private:
       for (const auto &f : tmpl->fields) {
         uint32_t ftid = resolve_type(f.type.get(), canon, nullptr, 0, nullptr, nullptr, &ct_types, &ct_consts);
         if (!ok()) return tid_unit_;
-        res_.types[tid].fields.push_back({f.name, ftid, 0, f.is_mut});
+        res_.types[tid].fields.push_back({f.name, ftid, 0, f.is_mut, f.default_expr.get()});
       }
     }
     compute_struct_layout(res_.types[tid]);
@@ -1337,6 +1388,7 @@ private:
     }
 
     recompute_all_drop_props();
+    if (!check_class_field_defaults(tid)) return tid_unit_;
     return tid;
   }
 
@@ -2139,12 +2191,13 @@ private:
     for (const auto &f : ast->fields) {
       uint32_t ftid = resolve_type(f.type.get(), "");
       if (!ok()) return false;
-      if (!add_field_checked({f.name, ftid, 0, f.is_mut}, f.loc)) return false;
+      if (!add_field_checked({f.name, ftid, 0, f.is_mut, f.default_expr.get()}, f.loc)) return false;
     }
 
     for (const auto &m : ast->methods) {
       flat_iface::method_sig ms;
       ms.name = m.name;
+      if (m.has_body) ms.default_body = &m;
       for (const auto &p : m.params) {
         if (p.is_this) {
           ms.receiver_mut = p.is_mut;
@@ -2190,6 +2243,85 @@ private:
     return false;
   }
 
+  bool register_special_class_op(const fn_decl &f, sem_fn &sf, const std::string &owner_class) {
+    uint32_t ctid = named_types_.at(owner_class);
+    auto &ct = res_.types[ctid];
+    if (f.is_ctor) {
+      if (sf.ret_type_id != tid_unit_ && sf.ret_type_id != tid_err_) {
+        fail(f.loc, "ctor return type must be omitted (unit) or 'error'");
+        return false;
+      }
+      sf.elf_symbol = make_fn_elf_sym(ast_.module_name, "", "", owner_class,
+                                      "__ctor_" + std::to_string(ct.ctors.size()));
+      sf.is_ctor = true;
+      sf.ctor_class_tid = ctid;
+      sem_ctor_info ci;
+      ci.elf_symbol = sf.elf_symbol;
+      ci.returns_error = (sf.ret_type_id == tid_err_);
+      ci.is_deleted = f.is_deleted;
+      for (const auto &p : sf.params) {
+        if (p.is_this) continue;
+        ci.param_types.push_back(p.type_id);
+        ci.param_is_mut.push_back(p.is_mut);
+        ci.param_is_move.push_back(p.is_move);
+      }
+      if (ci.param_types.empty()) {
+        if (f.is_deleted) {
+          ct.default_ctor_deleted = true;
+        } else {
+          ct.has_custom_default_ctor = true;
+          ct.default_ctor_symbol = sf.elf_symbol;
+          ct.default_ctor_returns_error = ci.returns_error;
+        }
+      }
+      ct.ctors.push_back(std::move(ci));
+      if (!f.is_deleted) {
+        res_.functions.push_back(std::move(sf));
+      }
+      return true;
+    }
+    if (f.is_copy) {
+      if (f.is_deleted) {
+        ct.copy_deleted = true;
+        return true;
+      }
+      if (sf.params.size() != 2 || sf.params[1].type_id != ctid) {
+        fail(f.loc, "copy must take 1 parameter of type 'self' (e.g. copy(o))");
+        return false;
+      }
+      if (sf.ret_type_id != tid_unit_) {
+        fail(f.loc, "copy must not return a value");
+        return false;
+      }
+      sf.is_copy = true;
+      sf.ctor_class_tid = ctid;
+      ct.copy_symbol = sf.elf_symbol;
+      res_.functions.push_back(std::move(sf));
+      return true;
+    }
+    if (f.is_move) {
+      if (f.is_deleted) {
+        ct.move_deleted = true;
+        return true;
+      }
+      if (sf.params.size() != 2 || sf.params[1].type_id != ctid) {
+        fail(f.loc, "move must take 1 parameter of type 'self' (e.g. move(o))");
+        return false;
+      }
+      if (sf.ret_type_id != tid_unit_) {
+        fail(f.loc, "move must not return a value");
+        return false;
+      }
+      sf.params[1].is_mut = true;
+      sf.is_move = true;
+      sf.ctor_class_tid = ctid;
+      ct.move_symbol = sf.elf_symbol;
+      res_.functions.push_back(std::move(sf));
+      return true;
+    }
+    return false;
+  }
+
   bool register_method_with_ct(const fn_decl &f, const std::string &owner_class,
                                const std::unordered_map<std::string, uint32_t> &ct_types,
                                const std::unordered_map<std::string, ct_const_val> &ct_consts) {
@@ -2197,7 +2329,7 @@ private:
     sf.owner_class = owner_class;
     sf.source_name = owner_class + "::" + f.name;
     sf.elf_symbol = make_fn_elf_sym(ast_.module_name, "", "", owner_class, f.name);
-    sf.body = &f.body;
+    sf.body = f.is_deleted ? nullptr : &f.body;
     sf.ct_types = ct_types;
     sf.ct_consts = ct_consts;
 
@@ -2217,6 +2349,10 @@ private:
     sf.ret_type_id = resolve_type(f.ret_type.get(), owner_class, &pmap, 0, nullptr, nullptr,
                                   &ct_types, &ct_consts);
     if (!ok()) return false;
+
+    if (f.is_ctor || f.is_copy || f.is_move) {
+      return register_special_class_op(f, sf, owner_class);
+    }
 
     if (f.is_dtor) {
       if (sf.params.size() != 1 || !sf.params[0].is_this || !sf.params[0].is_mut) {
@@ -2278,6 +2414,15 @@ private:
     }
     sf.ret_type_id = resolve_type(f.ret_type.get(), owner_class, &pmap);
     if (!ok()) return false;
+
+    if (f.is_ctor || f.is_copy || f.is_move) {
+      if (owner_class.empty()) {
+        fail(f.loc, "ctor/copy/move must be declared inside a class or impl block");
+        return false;
+      }
+      if (f.is_deleted) sf.body = nullptr;
+      return register_special_class_op(f, sf, owner_class);
+    }
 
     if (f.is_dtor) {
       if (owner_class.empty()) {
@@ -2345,9 +2490,14 @@ private:
       std::string key = cname + "::" + req_m.name;
       auto mit = methods_.find(key);
       if (mit == methods_.end()) {
-        fail(loc, "class '" + cname + "' missing required method '" + req_m.name +
-                  "' from interface '" + iface_name + "'");
-        return false;
+        if (req_m.default_body != nullptr) {
+          if (!register_function(*req_m.default_body, cname)) return false;
+          mit = methods_.find(key);
+        } else {
+          fail(loc, "class '" + cname + "' missing required method '" + req_m.name +
+                    "' from interface '" + iface_name + "'");
+          return false;
+        }
       }
       const auto &sm = res_.functions[mit->second];
       std::vector<uint32_t> non_this_params;
@@ -2904,12 +3054,243 @@ private:
     return nullptr;
   }
 
+  bool check_class_field_defaults(uint32_t tid) {
+    if (checked_default_classes_.count(tid)) return true;
+    checked_default_classes_.insert(tid);
+    const auto fields = res_.types[tid].fields;
+    const std::string cname = res_.types[tid].name;
+    std::string saved_sym = cur_fn_sym_;
+    std::string saved_owner = cur_owner_class_;
+    bool saved_in_ctor = cur_in_ctor_;
+    auto saved_scopes = std::move(scopes_);
+
+    cur_fn_sym_ = "__field_defaults__" + cname;
+    cur_owner_class_.clear();
+    cur_in_ctor_ = false;
+    scopes_.clear();
+    scopes_.emplace_back();
+
+    bool all_ok = true;
+    for (const auto &f : fields) {
+      if (!f.default_expr) continue;
+      expr_info di = check_expr(f.default_expr, f.type_id);
+      if (!ok()) { all_ok = false; break; }
+      if (!types_assignable(di.type_id, f.type_id)) {
+        fail(f.default_expr->loc, "default value for field '" + f.name + "' of class '" + cname +
+                                  "' has wrong type: expected " + res_.types[f.type_id].name +
+                                  ", got " + res_.types[di.type_id].name);
+        all_ok = false;
+        break;
+      }
+      if (!prepare_assignment_coercion(f.default_expr, di.type_id, f.type_id)) {
+        all_ok = false;
+        break;
+      }
+    }
+
+    cur_fn_sym_ = std::move(saved_sym);
+    cur_owner_class_ = std::move(saved_owner);
+    cur_in_ctor_ = saved_in_ctor;
+    scopes_ = std::move(saved_scopes);
+    return all_ok;
+  }
+
+  // Matches a custom `ctor` overload on `ct` for `elems`, returning index or -1 if none matches.
+  int match_custom_ctor(const sem_type &ct, const std::vector<expr_ptr> &elems,
+                        std::vector<expr_info> &out_arg_infos) {
+    for (size_t ci_idx = 0; ci_idx < ct.ctors.size(); ++ci_idx) {
+      const auto &ci = ct.ctors[ci_idx];
+      if (ci.param_types.size() != elems.size()) continue;
+      // Probe arg types using candidate parameter types as hints
+      std::string saved_err = res_.error;
+      std::vector<expr_info> infos;
+      bool matched = true;
+      for (size_t i = 0; i < elems.size(); ++i) {
+        expr_info ai = check_expr(elems[i].get(), ci.param_types[i]);
+        if (!ok() || !types_assignable(ai.type_id, ci.param_types[i])) {
+          matched = false;
+          break;
+        }
+        infos.push_back(ai);
+      }
+      if (matched) {
+        out_arg_infos = std::move(infos);
+        return static_cast<int>(ci_idx);
+      }
+      res_.error = saved_err;
+    }
+    return -1;
+  }
+
+  bool check_class_construct(const expr *e, uint32_t class_tid, bool allow_custom_ctor, expr_info &ei) {
+    const auto &ct = res_.types[class_tid];
+    bool has_named = false;
+    bool has_positional = false;
+    for (size_t i = 0; i < e->elems.size(); ++i) {
+      if (i < e->elem_names.size() && !e->elem_names[i].empty()) has_named = true;
+      else has_positional = true;
+    }
+    if (has_named && has_positional) {
+      fail(e->loc, "cannot mix named and positional elements in initializer for '" + ct.name + "'");
+      return false;
+    }
+
+    // 1. Empty `{}` / `T{}` -> default construction
+    if (e->elems.empty()) {
+      if (ct.default_ctor_deleted) {
+        fail(e->loc, "default constructor of class '" + ct.name + "' is deleted");
+        return false;
+      }
+      if (ct.has_custom_default_ctor) {
+        ei.is_ctor_call = true;
+        ei.ctor_class_tid = class_tid;
+        ei.ctor_returns_error = ct.default_ctor_returns_error;
+        ei.resolved_symbol = ct.default_ctor_symbol;
+        ei.type_id = ct.default_ctor_returns_error
+                         ? intern_variant_type({class_tid, tid_err_}, e->loc)
+                         : class_tid;
+        return ok();
+      }
+      if (!ct.can_default_construct) {
+        fail(e->loc, "class '" + ct.name + "' cannot be default-constructed (missing default initializer or non-defaultable field)");
+        return false;
+      }
+      ei.type_id = class_tid;
+      ei.is_all_fields_ctor = true;
+      ei.ctor_class_tid = class_tid;
+      ei.field_arg_indices.assign(ct.fields.size(), UINT32_MAX);
+      return true;
+    }
+
+    // 2. Named tuple initialization `{b := 10, a := 3}`
+    if (has_named) {
+      std::vector<uint32_t> f_args(ct.fields.size(), UINT32_MAX);
+      for (size_t i = 0; i < e->elems.size(); ++i) {
+        const std::string &fname = e->elem_names[i];
+        uint32_t found_fi = UINT32_MAX;
+        for (uint32_t fi = 0; fi < ct.fields.size(); ++fi) {
+          if (ct.fields[fi].name == fname) { found_fi = fi; break; }
+        }
+        if (found_fi == UINT32_MAX) {
+          fail(e->elems[i]->loc, "class '" + ct.name + "' has no field named '" + fname + "'");
+          return false;
+        }
+        if (f_args[found_fi] != UINT32_MAX) {
+          fail(e->elems[i]->loc, "duplicate initializer for field '" + fname + "'");
+          return false;
+        }
+        uint32_t ftid = ct.fields[found_fi].type_id;
+        expr_info ai = check_expr(e->elems[i].get(), ftid);
+        if (!ok()) return false;
+        if (!types_assignable(ai.type_id, ftid)) {
+          fail(e->elems[i]->loc, "field '" + fname + "' type mismatch: expected " +
+                                 res_.types[ftid].name + ", got " + res_.types[ai.type_id].name);
+          return false;
+        }
+        if (!prepare_assignment_coercion(e->elems[i].get(), ai.type_id, ftid)) return false;
+        f_args[found_fi] = static_cast<uint32_t>(i);
+      }
+      for (size_t fi = 0; fi < ct.fields.size(); ++fi) {
+        if (f_args[fi] == UINT32_MAX) {
+          if (!ct.fields[fi].default_expr && !res_.types[ct.fields[fi].type_id].can_default_construct) {
+            fail(e->loc, "missing initializer for required field '" + ct.fields[fi].name +
+                         "' of class '" + ct.name + "'");
+            return false;
+          }
+        }
+      }
+      ei.type_id = class_tid;
+      ei.is_all_fields_ctor = true;
+      ei.ctor_class_tid = class_tid;
+      ei.field_arg_indices = std::move(f_args);
+      return true;
+    }
+
+    // 3. Positional: first try matching a custom `ctor(...)` if direct initialization is allowed
+    if (allow_custom_ctor && !ct.ctors.empty()) {
+      std::vector<expr_info> arg_infos;
+      int ci_idx = match_custom_ctor(ct, e->elems, arg_infos);
+      if (ci_idx >= 0) {
+        const auto &ci = ct.ctors[static_cast<size_t>(ci_idx)];
+        if (ci.is_deleted) {
+          fail(e->loc, "matching constructor of class '" + ct.name + "' is deleted");
+          return false;
+        }
+        for (size_t i = 0; i < e->elems.size(); ++i) {
+          uint32_t pt = ci.param_types[i];
+          bool pmut = ci.param_is_mut[i];
+          bool pmov = ci.param_is_move[i];
+          if (pmut && !check_lvalue_mutable(e->elems[i].get())) return false;
+          if (pmov || (!pmut && !res_.types[pt].is_move_only)) {
+            if (!prepare_assignment_coercion(e->elems[i].get(), arg_infos[i].type_id, pt)) return false;
+          }
+          bool by_ptr = pmut || (!pmov && res_.types[pt].is_move_only);
+          ei.runtime_arg_indices.push_back(static_cast<uint32_t>(i));
+          ei.runtime_arg_is_mut.push_back(by_ptr);
+        }
+        ei.is_ctor_call = true;
+        ei.ctor_class_tid = class_tid;
+        ei.ctor_returns_error = ci.returns_error;
+        ei.resolved_symbol = ci.elf_symbol;
+        ei.type_id = ci.returns_error ? intern_variant_type({class_tid, tid_err_}, e->loc) : class_tid;
+        return ok();
+      }
+    }
+
+    // 4. All-fields positional construction (trailing fields with defaults may be omitted)
+    if (e->elems.size() > ct.fields.size()) {
+      fail(e->loc, "tuple constructor arity mismatch for class '" + ct.name + "'");
+      return false;
+    }
+    std::vector<uint32_t> f_args(ct.fields.size(), UINT32_MAX);
+    for (size_t i = 0; i < e->elems.size(); ++i) {
+      uint32_t ftid = ct.fields[i].type_id;
+      expr_info ai = check_expr(e->elems[i].get(), ftid);
+      if (!ok()) return false;
+      if (!types_assignable(ai.type_id, ftid)) {
+        fail(e->elems[i]->loc, "field '" + ct.fields[i].name + "' type mismatch in tuple constructor");
+        return false;
+      }
+      if (!prepare_assignment_coercion(e->elems[i].get(), ai.type_id, ftid)) return false;
+      f_args[i] = static_cast<uint32_t>(i);
+    }
+    for (size_t i = e->elems.size(); i < ct.fields.size(); ++i) {
+      if (!ct.fields[i].default_expr) {
+        fail(e->loc, "missing initializer for field '" + ct.fields[i].name +
+                     "' of class '" + ct.name + "' (no default value)");
+        return false;
+      }
+    }
+    ei.type_id = class_tid;
+    ei.is_all_fields_ctor = true;
+    ei.ctor_class_tid = class_tid;
+    ei.field_arg_indices = std::move(f_args);
+    return true;
+  }
+
   bool check_function_body(size_t fn_idx) {
     // Copy metadata fields before body checking (res_.functions may reallocate on mono!)
     cur_fn_sym_ = res_.functions[fn_idx].elf_symbol;
     cur_owner_class_ = res_.functions[fn_idx].owner_class;
     cur_ret_type_ = res_.functions[fn_idx].ret_type_id;
     cur_is_test_ = res_.functions[fn_idx].is_test;
+    cur_in_ctor_ = res_.functions[fn_idx].is_ctor || res_.functions[fn_idx].is_copy || res_.functions[fn_idx].is_move;
+    cur_is_copy_or_move_ = res_.functions[fn_idx].is_copy || res_.functions[fn_idx].is_move;
+    cur_ctor_class_tid_ = res_.functions[fn_idx].ctor_class_tid;
+    cur_ctor_inited_.clear();
+    if (cur_in_ctor_) {
+      const auto &ct = res_.types[cur_ctor_class_tid_];
+      cur_ctor_inited_.assign(ct.fields.size(), false);
+      res_.functions[fn_idx].ctor_field_auto_default.assign(ct.fields.size(), false);
+      if (res_.functions[fn_idx].is_ctor) {
+        for (size_t fi = 0; fi < ct.fields.size(); ++fi) {
+          if (ct.fields[fi].default_expr != nullptr) {
+            cur_ctor_inited_[fi] = true;
+            res_.functions[fn_idx].ctor_field_auto_default[fi] = true;
+          }
+        }
+      }
+    }
     cur_ct_types_ = res_.functions[fn_idx].ct_types;
     cur_ct_consts_ = res_.functions[fn_idx].ct_consts;
     const auto *body = res_.functions[fn_idx].body;
@@ -2941,6 +3322,19 @@ private:
         if (!check_stmt(s.get())) return false;
       }
     }
+
+    if (cur_in_ctor_ && (!body || !block_always_exits(*body))) {
+      const auto &ct = res_.types[cur_ctor_class_tid_];
+      for (size_t fi = 0; fi < ct.fields.size(); ++fi) {
+        if (!cur_ctor_inited_[fi]) {
+          fail({}, "constructor of class '" + ct.name + "' does not initialize field '" +
+                   ct.fields[fi].name + "'");
+          return false;
+        }
+      }
+    }
+    cur_in_ctor_ = false;
+    cur_is_copy_or_move_ = false;
     return true;
   }
 
@@ -2962,8 +3356,70 @@ private:
           expected = resolve_type(s->type.get(), cur_owner_class_);
           if (!ok()) return false;
         }
+        bool prev_dc = direct_ctor_ctx_;
+        direct_ctor_ctx_ = has_explicit;
         expr_info ei = check_expr(s->expr1.get(), has_explicit ? expected : UINT32_MAX);
+        direct_ctor_ctx_ = prev_dc;
         if (!ok()) return false;
+
+        // Direct single-value custom constructor: `abc : MyClass = 5` (or `r : variant(MyClass, error) = 5`)
+        if (has_explicit && !types_assignable(ei.type_id, expected) &&
+            s->expr1->kind != expr_kind::tuple_lit && s->expr1->kind != expr_kind::type_ctor) {
+          uint32_t target_cls = UINT32_MAX;
+          if (res_.types[expected].kind == sem_type_kind::class_t) {
+            target_cls = expected;
+          } else if (res_.types[expected].kind == sem_type_kind::variant_t) {
+            for (uint32_t atid : res_.types[expected].variant_alts) {
+              if (res_.types[atid].kind == sem_type_kind::class_t) {
+                target_cls = atid;
+                break;
+              }
+            }
+          }
+          if (target_cls != UINT32_MAX && !res_.types[target_cls].ctors.empty()) {
+            const auto &ct = res_.types[target_cls];
+            int matched_ci = -1;
+            expr_info matched_ai{};
+            for (size_t ci_idx = 0; ci_idx < ct.ctors.size(); ++ci_idx) {
+              const auto &ci = ct.ctors[ci_idx];
+              if (ci.param_types.size() != 1) continue;
+              std::string saved_err = res_.error;
+              expr_info probe = check_expr(s->expr1.get(), ci.param_types[0]);
+              if (ok() && types_assignable(probe.type_id, ci.param_types[0])) {
+                matched_ci = static_cast<int>(ci_idx);
+                matched_ai = probe;
+                break;
+              }
+              res_.error = saved_err;
+            }
+            if (matched_ci >= 0) {
+              const auto &ci = ct.ctors[static_cast<size_t>(matched_ci)];
+              if (ci.is_deleted) {
+                fail(s->loc, "matching constructor of class '" + ct.name + "' is deleted");
+                return false;
+              }
+              if (ci.returns_error && res_.types[expected].kind != sem_type_kind::variant_t) {
+                fail(s->loc, "constructor of '" + ct.name + "' can return error; target type must be variant(" +
+                             ct.name + ", error)");
+                return false;
+              }
+              if (ci.param_is_mut[0] && !check_lvalue_mutable(s->expr1.get())) return false;
+              if (ci.param_is_move[0] || (!ci.param_is_mut[0] && !res_.types[ci.param_types[0]].is_move_only)) {
+                if (!prepare_assignment_coercion(s->expr1.get(), matched_ai.type_id, ci.param_types[0])) return false;
+              }
+              if (!check_fn_allows_drop_error(expected, s->loc)) return false;
+              auto &si = res_.fn_stmt_info[cur_fn_sym_][s];
+              si.var_type_id = expected;
+              si.var_direct_ctor = true;
+              si.var_ctor_returns_error = ci.returns_error;
+              si.var_ctor_class_tid = target_cls;
+              si.var_ctor_sym = ci.elf_symbol;
+              scopes_.back()[s->name] = make_var_binding(expected, s->is_mut);
+              return true;
+            }
+          }
+        }
+
         if (has_explicit && !types_assignable(ei.type_id, expected)) {
           fail(s->loc, "type mismatch in declaration of '" + s->name + "': expected " +
                        res_.types[expected].name + ", got " + res_.types[ei.type_id].name);
@@ -3013,6 +3469,61 @@ private:
       }
 
       case stmt_kind::assign: {
+        // Inside `ctor`/`copy`/`move`: first assignment to a field of `this` initializes it!
+        if (cur_in_ctor_) {
+          uint32_t ctor_fi = UINT32_MAX;
+          const auto &ct = res_.types[cur_ctor_class_tid_];
+          if (s->expr1->kind == expr_kind::ident && !lookup_var(s->expr1->text)) {
+            for (uint32_t fi = 0; fi < ct.fields.size(); ++fi) {
+              if (ct.fields[fi].name == s->expr1->text) { ctor_fi = fi; break; }
+            }
+          } else if (s->expr1->kind == expr_kind::field &&
+                     s->expr1->lhs && s->expr1->lhs->kind == expr_kind::this_expr) {
+            for (uint32_t fi = 0; fi < ct.fields.size(); ++fi) {
+              if (ct.fields[fi].name == s->expr1->text) { ctor_fi = fi; break; }
+            }
+          }
+          if (ctor_fi != UINT32_MAX) {
+            uint32_t ftid = ct.fields[ctor_fi].type_id;
+            bool was_inited = cur_ctor_inited_[ctor_fi];
+            if (!was_inited && s->assign_op != token_kind::eq) {
+              fail(s->loc, "cannot use compound assignment on uninitialized field '" +
+                           ct.fields[ctor_fi].name + "'");
+              return false;
+            }
+            // Check RHS BEFORE marking field initialized (so `b = b + 1` catches uninitialized read!)
+            expr_info ri = check_expr(s->expr2.get(), ftid);
+            if (!ok()) return false;
+            if (!types_assignable(ri.type_id, ftid)) {
+              fail(s->loc, "type mismatch initializing field '" + ct.fields[ctor_fi].name + "': expected " +
+                           res_.types[ftid].name + ", got " + res_.types[ri.type_id].name);
+              return false;
+            }
+            if (!prepare_assignment_coercion(s->expr2.get(), ri.type_id, ftid)) return false;
+
+            // Record LHS expr_info so codegen emits the exact field pointer on `this`
+            expr_info li{};
+            li.type_id = ftid;
+            li.field_index = ctor_fi;
+            if (s->expr1->kind == expr_kind::ident) {
+              li.resolved_symbol = "__implicit_this_field";
+            } else {
+              expr_info ti{};
+              ti.type_id = cur_ctor_class_tid_;
+              record_expr(s->expr1->lhs.get(), ti);
+            }
+            record_expr(s->expr1.get(), li);
+
+            if (!was_inited) {
+              cur_ctor_inited_[ctor_fi] = true;
+              auto &si = res_.fn_stmt_info[cur_fn_sym_][s];
+              si.is_ctor_first_init = true;
+              si.ctor_init_field_idx = ctor_fi;
+            }
+            return true;
+          }
+        }
+
         // Allow re-assigning a previously moved `mut` local variable `x = new_val`
         var_binding *reinit_vb = nullptr;
         if (s->expr1->kind == expr_kind::ident) {
@@ -3095,6 +3606,7 @@ private:
         }
         // Flow-sensitive variant narrowing on `if v is T { ... } else { ... }`!
         moved_snapshot before_if = capture_moved();
+        auto before_ctor_init = cur_ctor_inited_;
         if (ci.is_runtime_variant_is && s->expr1->kind == expr_kind::is_type &&
             s->expr1->lhs && s->expr1->lhs->kind == expr_kind::ident) {
           std::string vname = s->expr1->lhs->text;
@@ -3171,21 +3683,30 @@ private:
         }
         if (!check_block(s->body)) return false;
         moved_snapshot after_then = capture_moved();
+        auto ctor_then = cur_ctor_inited_;
         bool then_exits = block_always_exits(s->body);
         restore_moved(before_if);
+        cur_ctor_inited_ = before_ctor_init;
         moved_snapshot after_else = before_if;
+        auto ctor_else = before_ctor_init;
         bool else_exits = false;
         if (!s->else_body.empty()) {
           if (!check_block(s->else_body)) return false;
           after_else = capture_moved();
+          ctor_else = cur_ctor_inited_;
           else_exits = block_always_exits(s->else_body);
         }
         if (then_exits && !else_exits) {
           restore_moved(after_else);
+          cur_ctor_inited_ = ctor_else;
         } else if (!then_exits && else_exits) {
           restore_moved(after_then);
+          cur_ctor_inited_ = ctor_then;
         } else if (!then_exits && !else_exits) {
           merge_moved_or(after_then, after_else);
+          for (size_t fi = 0; fi < cur_ctor_inited_.size(); ++fi) {
+            cur_ctor_inited_[fi] = ctor_then[fi] && ctor_else[fi];
+          }
         }
         return true;
       }
@@ -3631,6 +4152,15 @@ private:
           fail(e->loc, "'this' used outside method");
           return ei;
         }
+        if (cur_in_ctor_) {
+          for (size_t fi = 0; fi < cur_ctor_inited_.size(); ++fi) {
+            if (!cur_ctor_inited_[fi]) {
+              fail(e->loc, "cannot use 'this' before all fields are initialized (missing '" +
+                           res_.types[cur_ctor_class_tid_].fields[fi].name + "')");
+              return ei;
+            }
+          }
+        }
         ei.type_id = vb->type_id;
         return record_expr(e, ei);
       }
@@ -3674,6 +4204,10 @@ private:
           const auto &ct = res_.types[named_types_.at(cur_owner_class_)];
           for (uint32_t fi = 0; fi < ct.fields.size(); ++fi) {
             if (ct.fields[fi].name == e->text) {
+              if (cur_in_ctor_ && fi < cur_ctor_inited_.size() && !cur_ctor_inited_[fi]) {
+                fail(e->loc, "read of uninitialized field '" + e->text + "' inside constructor");
+                return ei;
+              }
               ei.type_id = ct.fields[fi].type_id;
               ei.field_index = fi;
               ei.resolved_symbol = "__implicit_this_field";
@@ -3705,13 +4239,36 @@ private:
           return ei;
         }
         uint32_t vtid = vb->type_id;
+        if (res_.types[vtid].move_deleted) {
+          fail(e->loc, "move operation of type '" + res_.types[vtid].name + "' is deleted");
+          return ei;
+        }
         mark_var_moved(vname);
         ei.type_id = vtid;
         ei.resolved_symbol = vname;
         return record_expr(e, ei);
       }
 
+      case expr_kind::type_ctor: {
+        uint32_t target_tid = resolve_type(e->target_type.get(), cur_owner_class_);
+        if (!ok()) return ei;
+        if (res_.types[target_tid].kind != sem_type_kind::class_t) {
+          fail(e->loc, "explicit T{...} construction requires a class type, got " +
+                       res_.types[target_tid].name);
+          return ei;
+        }
+        bool saved_dc = direct_ctor_ctx_;
+        direct_ctor_ctx_ = false;
+        bool ok_c = check_class_construct(e, target_tid, true, ei);
+        direct_ctor_ctx_ = saved_dc;
+        if (!ok_c) return ei;
+        return record_expr(e, ei);
+      }
+
       case expr_kind::tuple_lit: {
+        bool allow_custom = direct_ctor_ctx_;
+        direct_ctor_ctx_ = false;
+
         // Fixed array construction when expected_tid is array(T, N)
         if (expected_tid != UINT32_MAX && res_.types[expected_tid].kind == sem_type_kind::array_t) {
           const auto &at = res_.types[expected_tid];
@@ -3739,30 +4296,21 @@ private:
           return record_expr(e, ei);
         }
 
-        // Explicit class construction via tuple conversion when expected_tid is a class
+        // Class construction (including direct `variant(C, error) = {...}` for fallible ctor!)
+        uint32_t target_cls = UINT32_MAX;
         if (expected_tid != UINT32_MAX && res_.types[expected_tid].kind == sem_type_kind::class_t) {
-          const auto &ct = res_.types[expected_tid];
-          if (e->elems.empty()) {
-            // Default zero-initialized construction: `v : my_class = {}` or `f({})`
-            ei.type_id = expected_tid;
-            ei.is_tuple_ctor = true;
-            return record_expr(e, ei);
-          }
-          if (e->elems.size() != ct.fields.size()) {
-            fail(e->loc, "tuple constructor arity mismatch for class '" + ct.name + "'");
-            return ei;
-          }
-          for (size_t i = 0; i < e->elems.size(); ++i) {
-            expr_info ai = check_expr(e->elems[i].get(), ct.fields[i].type_id);
-            if (!ok()) return ei;
-            if (!types_assignable(ai.type_id, ct.fields[i].type_id)) {
-              fail(e->elems[i]->loc, "field '" + ct.fields[i].name + "' type mismatch in tuple constructor");
-              return ei;
+          target_cls = expected_tid;
+        } else if (allow_custom && expected_tid != UINT32_MAX &&
+                   res_.types[expected_tid].kind == sem_type_kind::variant_t) {
+          for (uint32_t atid : res_.types[expected_tid].variant_alts) {
+            if (res_.types[atid].kind == sem_type_kind::class_t) {
+              target_cls = atid;
+              break;
             }
-            if (!prepare_assignment_coercion(e->elems[i].get(), ai.type_id, ct.fields[i].type_id)) return ei;
           }
-          ei.type_id = expected_tid;
-          ei.is_tuple_ctor = true;
+        }
+        if (target_cls != UINT32_MAX) {
+          if (!check_class_construct(e, target_cls, allow_custom, ei)) return ei;
           return record_expr(e, ei);
         }
 
@@ -3932,7 +4480,25 @@ private:
           lhs_tid = resolve_expr_as_type(e->lhs.get());
           lhs_is_type_param = true;
         } else {
-          expr_info li = check_expr(e->lhs.get(), UINT32_MAX);
+          // Special case inside `ctor`: allow reading initialized `this.field` without triggering full-`this` check
+        if (cur_in_ctor_ && e->lhs->kind == expr_kind::this_expr) {
+          const auto &ct = res_.types[cur_ctor_class_tid_];
+          for (uint32_t fi = 0; fi < ct.fields.size(); ++fi) {
+            if (ct.fields[fi].name == e->text) {
+              if (fi < cur_ctor_inited_.size() && !cur_ctor_inited_[fi]) {
+                fail(e->loc, "read of uninitialized field '" + e->text + "' inside constructor");
+                return ei;
+              }
+              expr_info ti{};
+              ti.type_id = cur_ctor_class_tid_;
+              record_expr(e->lhs.get(), ti);
+              ei.type_id = ct.fields[fi].type_id;
+              ei.field_index = fi;
+              return record_expr(e, ei);
+            }
+          }
+        }
+        expr_info li = check_expr(e->lhs.get(), UINT32_MAX);
           if (!ok()) return ei;
           lhs_tid = li.type_id;
         }
@@ -3969,6 +4535,24 @@ private:
       }
 
       case expr_kind::index: {
+        // Special case inside `ctor`: allow reading initialized `this.field` without triggering full-`this` check
+        if (cur_in_ctor_ && e->lhs->kind == expr_kind::this_expr) {
+          const auto &ct = res_.types[cur_ctor_class_tid_];
+          for (uint32_t fi = 0; fi < ct.fields.size(); ++fi) {
+            if (ct.fields[fi].name == e->text) {
+              if (fi < cur_ctor_inited_.size() && !cur_ctor_inited_[fi]) {
+                fail(e->loc, "read of uninitialized field '" + e->text + "' inside constructor");
+                return ei;
+              }
+              expr_info ti{};
+              ti.type_id = cur_ctor_class_tid_;
+              record_expr(e->lhs.get(), ti);
+              ei.type_id = ct.fields[fi].type_id;
+              ei.field_index = fi;
+              return record_expr(e, ei);
+            }
+          }
+        }
         expr_info li = check_expr(e->lhs.get(), UINT32_MAX);
         if (!ok()) return ei;
         expr_info ri = check_expr(e->rhs.get(), tid_usize_);
@@ -4000,6 +4584,24 @@ private:
             ei.const_int = static_cast<int64_t>(res_.types[ctid].fields.size());
             ei.is_const_field = true;
             return record_expr(e, ei);
+          }
+        }
+        // Special case inside `ctor`: allow reading initialized `this.field` without triggering full-`this` check
+        if (cur_in_ctor_ && e->lhs->kind == expr_kind::this_expr) {
+          const auto &ct = res_.types[cur_ctor_class_tid_];
+          for (uint32_t fi = 0; fi < ct.fields.size(); ++fi) {
+            if (ct.fields[fi].name == e->text) {
+              if (fi < cur_ctor_inited_.size() && !cur_ctor_inited_[fi]) {
+                fail(e->loc, "read of uninitialized field '" + e->text + "' inside constructor");
+                return ei;
+              }
+              expr_info ti{};
+              ti.type_id = cur_ctor_class_tid_;
+              record_expr(e->lhs.get(), ti);
+              ei.type_id = ct.fields[fi].type_id;
+              ei.field_index = fi;
+              return record_expr(e, ei);
+            }
           }
         }
         expr_info li = check_expr(e->lhs.get(), UINT32_MAX);

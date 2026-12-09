@@ -1,0 +1,209 @@
+// SPDX-FileCopyrightText: 2026 Tantalum Project Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+module ctor_defaults_demo
+
+error bad_init
+
+// 1. Interface with BOTH default field values AND default method implementations!
+interface measurable {
+  scale : i32 = 10
+  val : i32
+
+  fn scaled(this : self) : i32 {
+    return this.val * this.scale
+  }
+
+  fn double_scaled(this : self) : i32 {
+    return this.scaled() * 2
+  }
+}
+
+// Inherits `scale = 10`, `scaled()`, and `double_scaled()` automatically!
+class plain_m from measurable
+
+// Overrides `scaled()`, inherits `double_scaled()` (which dispatches to overridden `scaled()`!)
+class custom_m : measurable {
+  scale : i32 = 3
+  val : i32
+
+  fn scaled(this : self) : i32 {
+    return this.val * this.scale + 1
+  }
+}
+
+fn eval_rt_m(m : runtime measurable) : i32 {
+  return m.double_scaled() + m.scale
+}
+
+// 2. Class with default field, uninitialized field, ctor(), ctor(i32), all-fields & named tuple!
+class my_class {
+  a : i32 = 4
+  b : i32
+
+  ctor() {
+    b = 2
+  }
+
+  ctor(v : i32) {
+    // `a` is already pre-initialized to 4 top-to-bottom before ctor body!
+    b = a + v
+  }
+
+  fn sum(this : self) : i32 {
+    return this.a * 100 + this.b
+  }
+}
+
+fn take_my(x : my_class) : i32 {
+  return x.sum()
+}
+
+// 3. Fallible `ctor : error` with partial-initialization reverse rollback!
+class drop_guard {
+  id : i32
+  log : view(mut i32)
+  pos : view(mut i32)
+
+  dtor(this : mut self) {
+    i := usize(this.pos[0])
+    this.log[i] = this.id
+    this.pos[0] = this.pos[0] + 1
+  }
+}
+
+class checked_pair {
+  g1 : drop_guard
+  g2 : drop_guard
+  log : view(mut i32)
+  pos : view(mut i32)
+
+  ctor(fail_after_first : bool, lg : view(mut i32), ps : view(mut i32)) : error {
+    log = lg
+    pos = ps
+    g1 = {1, lg, ps}
+    if fail_after_first {
+      return bad_init
+    }
+    g2 = {2, lg, ps}
+    return error(0)
+  }
+
+  dtor(this : mut self) {
+    i := usize(this.pos[0])
+    this.log[i] = 99
+    this.pos[0] = this.pos[0] + 1
+  }
+}
+
+// 4. Custom `copy(o)` and `move(o)` on a class that also has `dtor()`!
+class tracked_res {
+  id : i32
+  ev : view(mut i32) // [0]=copies, [1]=moves, [2]=dtors
+
+  copy(o) {
+    id = o.id + 10
+    ev = o.ev
+    ev[0] = ev[0] + 1
+  }
+
+  move(o) {
+    id = o.id + 100
+    ev = o.ev
+    ev[1] = ev[1] + 1
+  }
+
+  dtor(this : mut self) {
+    this.ev[2] = this.ev[2] + 1
+  }
+}
+
+export v1 abi(std) {
+  fn test_iface_defaults() : i32 {
+    // plain_m: scale defaults to 10 via `from measurable`
+    p : plain_m = {val := 5}
+    if p.scale != 10 || p.val != 5 { return -1 }
+    if p.scaled() != 50 || p.double_scaled() != 100 { return -2 }
+
+    // custom_m: overrides `scaled()` (+1), inherits `double_scaled()`
+    c : custom_m = {val := 5}
+    if c.scale != 3 || c.scaled() != 16 || c.double_scaled() != 32 { return -3 }
+
+    // Both work through `runtime measurable` (synthesized default methods in WitnessTable!)
+    if eval_rt_m(p) != 110 { return -4 }
+    if eval_rt_m(c) != 35 { return -5 }
+    return 100
+  }
+
+  fn test_ctors_and_tuples() : i32 {
+    c1 : my_class = {}         // ctor() -> a=4, b=2 -> 402
+    c2 : my_class = {3, 7}     // all-fields positional -> a=3, b=7 -> 307
+    c3 : my_class = {b := 9}   // named tuple + default a=4 -> 409
+    c4 : my_class = 5          // direct single-arg ctor(5) -> a=4, b=9 -> 409
+    c5 := my_class{10}         // explicit T{10} -> a=4, b=14 -> 414
+    c6 := my_class{b := 8, a := 6} // named out-of-order -> 608
+
+    if c1.sum() != 402 { return -10 }
+    if c2.sum() != 307 { return -11 }
+    if c3.sum() != 409 { return -12 }
+    if c4.sum() != 409 { return -13 }
+    if c5.sum() != 414 { return -14 }
+    if c6.sum() != 608 { return -15 }
+    if take_my(my_class{7}) != 411 { return -16 }
+    if take_my(my_class{}) != 402 { return -17 }
+    return 200
+  }
+
+  fn test_fallible_ctor_rollback() : i32 {
+    log : mut array(i32, 8) = {}
+    pos : mut array(i32, 1) = {}
+    lv := log.view_mut()
+    pv := pos.view_mut()
+
+    // Case A: ctor fails after initializing g1 -> ONLY g1 dropped (NOT g2, NOT checked_pair::dtor!)
+    do {
+      r : variant(checked_pair, error) = {true, lv, pv}
+      if r is checked_pair { return -20 }
+    }
+    if pos[0] != 1 || log[0] != 1 { return -21 }
+
+    // Case B: ctor succeeds -> at scope exit checked_pair::dtor (99), then g2 (2), then g1 (1)!
+    pos[0] = 0
+    do {
+      r := checked_pair{false, lv, pv}
+      if r is error { return -22 }
+    }
+    if pos[0] != 3 { return -23 }
+    if log[0] != 99 || log[1] != 2 || log[2] != 1 { return -24 }
+    return 300
+  }
+
+  fn test_custom_copy_and_move() : i32 {
+    ev : mut array(i32, 3) = {}
+    evv := ev.view_mut()
+
+    do {
+      a : tracked_res = {1, evv}
+      // Reading field `a.id` must NOT invoke copy(a)!
+      if a.id != 1 || ev[0] != 0 { return -30 }
+
+      // Copy `b := a` invokes custom copy(o) -> id = 11, copies = 1
+      b := a
+      if b.id != 11 || ev[0] != 1 { return -31 }
+
+      // Move `c := move b` invokes custom move(o) -> id = 111, moves = 1, suppresses b's dtor!
+      c := move b
+      if c.id != 111 || ev[1] != 1 { return -32 }
+    }
+    // Only `a` and `c` ran dtor (2 dtors, NOT 3!)
+    if ev[0] != 1 || ev[1] != 1 || ev[2] != 2 { return -33 }
+    return 400
+  }
+}
+
+test "defaults, ctor, copy, and move work" {
+  assert(test_iface_defaults() == 100)
+  assert(test_ctors_and_tuples() == 200)
+  assert(test_fallible_ctor_rollback() == 300)
+  assert(test_custom_copy_and_move() == 400)
+}

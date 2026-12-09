@@ -66,6 +66,7 @@ enum class expr_kind {
   binary,     // a + b, a == b, ...
   is_type,    // a is f64, a is number, T is my_iface
   type_value, // view(mut i32), array(i32, 4), etc. passed as `type` argument
+  type_ctor,  // explicit MyClass{...} construction
   call,       // f(a, b) or i64(x)
   field,      // x.f or x.0
   index       // x[i]
@@ -81,8 +82,9 @@ struct expr {
   token_kind op = token_kind::eof;
   expr_ptr lhs;
   expr_ptr rhs;
-  type_ptr target_type;      // for is_type / type_value
-  std::vector<expr_ptr> elems; // tuple_lit / call args
+  type_ptr target_type;      // for is_type / type_value / type_ctor
+  std::vector<expr_ptr> elems; // tuple_lit / call args / type_ctor args
+  std::vector<std::string> elem_names; // optional named tuple elements `{b := 10}`
 };
 
 enum class stmt_kind {
@@ -145,6 +147,7 @@ struct field_decl {
   std::string name;
   bool is_mut = false;
   type_ptr type;
+  expr_ptr default_expr; // optional default value `a : i32 = 4`
 };
 
 struct fn_decl {
@@ -159,6 +162,10 @@ struct fn_decl {
   std::vector<stmt_ptr> body;
   bool has_body = true;
   bool is_dtor = false;
+  bool is_ctor = false;
+  bool is_copy = false;
+  bool is_move = false;
+  bool is_deleted = false;
 };
 
 struct interface_decl {

@@ -193,5 +193,20 @@ if(TA_BUILD_TOOLS)
           $<TARGET_OBJECTS:budget_alloc_obj>
           "${CMAKE_CURRENT_SOURCE_DIR}/fixtures"
       )
+
+      add_executable(test_stage3_ctor_defaults
+        test_stage3_ctor_defaults.cpp
+      )
+      target_link_libraries(test_stage3_ctor_defaults PRIVATE ta_compiler ta_runtime)
+      target_compile_features(test_stage3_ctor_defaults PRIVATE cxx_std_20)
+      target_compile_options(test_stage3_ctor_defaults PRIVATE -Wall -Wextra -Wpedantic -Werror)
+      add_dependencies(test_stage3_ctor_defaults ta)
+
+      add_test(
+        NAME conformance_stage3_ctor_defaults
+        COMMAND test_stage3_ctor_defaults
+          $<TARGET_FILE:ta>
+          "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/ctor_defaults_demo.ta"
+      )
     endif()
 endif()

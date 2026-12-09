@@ -39,6 +39,7 @@ private:
   const std::vector<token> &toks_;
   size_t pos_ = 0;
   std::string err_;
+  bool allow_brace_ctor_ = true;
 
   bool ok() const { return err_.empty(); }
 
@@ -334,8 +335,17 @@ private:
       if (check(token_kind::kw_fn)) {
         fn_decl m = parse_fn(d.name, "", "", "", true);
         if (ok()) d.methods.push_back(std::move(m));
+      } else if (check(token_kind::kw_ctor)) {
+        fn_decl m = parse_ctor(d.name);
+        if (ok()) d.methods.push_back(std::move(m));
       } else if (check(token_kind::kw_dtor)) {
         fn_decl m = parse_dtor(d.name);
+        if (ok()) d.methods.push_back(std::move(m));
+      } else if (check(token_kind::kw_copy)) {
+        fn_decl m = parse_copy_or_move(d.name, true);
+        if (ok()) d.methods.push_back(std::move(m));
+      } else if (check(token_kind::kw_move)) {
+        fn_decl m = parse_copy_or_move(d.name, false);
         if (ok()) d.methods.push_back(std::move(m));
       } else {
         field_decl f = parse_field_decl();
@@ -361,11 +371,20 @@ private:
       if (check(token_kind::kw_fn)) {
         fn_decl m = parse_fn(d.class_name, "", "", "", true);
         if (ok()) d.methods.push_back(std::move(m));
+      } else if (check(token_kind::kw_ctor)) {
+        fn_decl m = parse_ctor(d.class_name);
+        if (ok()) d.methods.push_back(std::move(m));
       } else if (check(token_kind::kw_dtor)) {
         fn_decl m = parse_dtor(d.class_name);
         if (ok()) d.methods.push_back(std::move(m));
+      } else if (check(token_kind::kw_copy)) {
+        fn_decl m = parse_copy_or_move(d.class_name, true);
+        if (ok()) d.methods.push_back(std::move(m));
+      } else if (check(token_kind::kw_move)) {
+        fn_decl m = parse_copy_or_move(d.class_name, false);
+        if (ok()) d.methods.push_back(std::move(m));
       } else {
-        set_error(cur().loc, "expected 'fn' or 'dtor' inside impl block");
+        set_error(cur().loc, "expected 'fn', 'ctor', 'dtor', 'copy', or 'move' inside impl block");
         return;
       }
       skip_semis();
@@ -381,6 +400,9 @@ private:
     if (!expect(token_kind::colon, "expected ':' in field declaration")) return f;
     if (match(token_kind::kw_mut)) f.is_mut = true;
     f.type = parse_type();
+    if (match(token_kind::eq)) {
+      f.default_expr = parse_expr();
+    }
     return f;
   }
 
@@ -427,6 +449,76 @@ private:
     }
     if (match(token_kind::colon)) {
       f.ret_type = parse_type();
+    }
+    f.has_body = true;
+    f.body = parse_block();
+    return f;
+  }
+
+  fn_decl parse_ctor(const std::string &owner_class) {
+    fn_decl f;
+    f.loc = cur().loc;
+    f.owner_class = owner_class;
+    f.name = "__ctor";
+    f.is_ctor = true;
+    advance(); // 'ctor'
+    if (check(token_kind::lparen)) {
+      f.params = parse_param_list(true);
+      if (!ok()) return f;
+    }
+    if (match(token_kind::colon)) {
+      f.ret_type = parse_type();
+    }
+    if (match(token_kind::eq)) {
+      if (!expect(token_kind::kw_delete, "expected 'delete' after '=' in ctor")) return f;
+      f.is_deleted = true;
+      f.has_body = false;
+      return f;
+    }
+    f.has_body = true;
+    f.body = parse_block();
+    return f;
+  }
+
+  fn_decl parse_copy_or_move(const std::string &owner_class, bool is_copy) {
+    fn_decl f;
+    f.loc = cur().loc;
+    f.owner_class = owner_class;
+    f.name = is_copy ? "__copy" : "__move";
+    f.is_copy = is_copy;
+    f.is_move = !is_copy;
+    advance(); // 'copy' or 'move'
+    if (match(token_kind::eq)) {
+      if (!expect(token_kind::kw_delete, "expected 'delete' after '=' in copy/move")) return f;
+      f.is_deleted = true;
+      f.has_body = false;
+      return f;
+    }
+    if (!expect(token_kind::lparen, "expected '(' after 'copy'/'move'")) return f;
+    if (!check(token_kind::rparen)) {
+      // Allow shorthand `copy(o)` or explicit `copy(o : self)` / `move(o : mut self)`
+      param_decl p;
+      p.loc = cur().loc;
+      p.name = expect_ident("expected parameter name in copy/move");
+      if (match(token_kind::colon)) {
+        if (match(token_kind::kw_mut)) p.is_mut = true;
+        p.type = parse_type();
+      } else {
+        p.is_mut = !is_copy;
+        auto st = std::make_unique<type_expr>();
+        st->kind = type_expr_kind::named;
+        st->loc = p.loc;
+        st->name = "self";
+        p.type = std::move(st);
+      }
+      f.params.push_back(std::move(p));
+    }
+    if (!expect(token_kind::rparen, "expected ')' after copy/move parameter")) return f;
+    if (match(token_kind::eq)) {
+      if (!expect(token_kind::kw_delete, "expected 'delete' after '=' in copy/move")) return f;
+      f.is_deleted = true;
+      f.has_body = false;
+      return f;
     }
     f.has_body = true;
     f.body = parse_block();
@@ -612,7 +704,10 @@ private:
       s->loc = loc;
       s->name = expect_ident("expected service name after 'with' (e.g. 'allocator')");
       if (!expect(token_kind::eq, "expected '=' after service name in 'with'")) return s;
+      bool prev_bc = allow_brace_ctor_;
+      allow_brace_ctor_ = false;
       s->expr1 = parse_expr();
+      allow_brace_ctor_ = prev_bc;
       s->body = parse_block();
       return s;
     }
@@ -718,7 +813,10 @@ private:
     if (match(token_kind::kw_const)) {
       s->is_const_if = true;
     }
+    bool prev_bc = allow_brace_ctor_;
+    allow_brace_ctor_ = false;
     s->expr1 = parse_expr();
+    allow_brace_ctor_ = prev_bc;
     s->body = parse_block();
 
     // Allow optional newline before 'else'
@@ -741,7 +839,10 @@ private:
     s->kind = stmt_kind::match_stmt;
     s->loc = cur().loc;
     advance(); // 'match'
+    bool prev_bc = allow_brace_ctor_;
+    allow_brace_ctor_ = false;
     s->expr1 = parse_expr();
+    allow_brace_ctor_ = prev_bc;
     if (!expect(token_kind::lbrace, "expected '{' opening match")) return s;
     skip_semis();
     while (ok() && !check(token_kind::rbrace) && !check(token_kind::eof)) {
@@ -765,7 +866,10 @@ private:
     s->kind = stmt_kind::while_stmt;
     s->loc = cur().loc;
     advance(); // 'while'
+    bool prev_bc = allow_brace_ctor_;
+    allow_brace_ctor_ = false;
     s->expr1 = parse_expr();
+    allow_brace_ctor_ = prev_bc;
     s->body = parse_block();
     return s;
   }
@@ -779,6 +883,8 @@ private:
     }
     s->name = expect_ident("expected loop variable name after 'for'");
     if (!expect(token_kind::kw_in, "expected 'in' in for loop")) return s;
+    bool prev_bc = allow_brace_ctor_;
+    allow_brace_ctor_ = false;
     s->expr1 = parse_expr();
     if (match(token_kind::dot_dot)) {
       s->kind = stmt_kind::for_range;
@@ -791,6 +897,7 @@ private:
     } else {
       s->kind = stmt_kind::for_each;
     }
+    allow_brace_ctor_ = prev_bc;
     s->body = parse_block();
     return s;
   }
@@ -879,11 +986,14 @@ private:
         c->kind = expr_kind::call;
         c->loc = e->loc;
         c->lhs = std::move(e);
+        bool prev_bc = allow_brace_ctor_;
+        allow_brace_ctor_ = true;
         if (!check(token_kind::rparen)) {
           do {
             c->elems.push_back(parse_expr());
           } while (ok() && match(token_kind::comma));
         }
+        allow_brace_ctor_ = prev_bc;
         expect(token_kind::rparen, "expected ')' after arguments");
         e = std::move(c);
       } else if (match(token_kind::dot)) {
@@ -916,6 +1026,27 @@ private:
       }
     }
     return e;
+  }
+
+  void parse_brace_elems(std::vector<expr_ptr> &elems, std::vector<std::string> &names) {
+    if (!expect(token_kind::lbrace, "expected '{'")) return;
+    bool prev_bc = allow_brace_ctor_;
+    allow_brace_ctor_ = true;
+    if (!check(token_kind::rbrace)) {
+      do {
+        if (check(token_kind::ident) && peek(1).kind == token_kind::colon_eq) {
+          std::string fn = advance().text;
+          advance(); // ':='
+          names.push_back(std::move(fn));
+          elems.push_back(parse_expr());
+        } else {
+          names.push_back("");
+          elems.push_back(parse_expr());
+        }
+      } while (ok() && match(token_kind::comma));
+    }
+    allow_brace_ctor_ = prev_bc;
+    expect(token_kind::rbrace, "expected '}' closing initializer");
   }
 
   expr_ptr parse_primary() {
@@ -999,24 +1130,34 @@ private:
         advance();
       } else {
         e->text = parse_qualified_name();
+        if (allow_brace_ctor_ && check(token_kind::lbrace)) {
+          auto tc = std::make_unique<expr>();
+          tc->kind = expr_kind::type_ctor;
+          tc->loc = loc;
+          auto tt = std::make_unique<type_expr>();
+          tt->kind = type_expr_kind::named;
+          tt->loc = loc;
+          tt->name = e->text;
+          tc->target_type = std::move(tt);
+          parse_brace_elems(tc->elems, tc->elem_names);
+          return tc;
+        }
       }
       return e;
     }
     if (match(token_kind::lparen)) {
+      bool prev_bc = allow_brace_ctor_;
+      allow_brace_ctor_ = true;
       expr_ptr inner = parse_expr();
+      allow_brace_ctor_ = prev_bc;
       expect(token_kind::rparen, "expected ')'");
       return inner;
     }
-    if (match(token_kind::lbrace)) {
+    if (check(token_kind::lbrace)) {
       auto e = std::make_unique<expr>();
       e->kind = expr_kind::tuple_lit;
       e->loc = loc;
-      if (!check(token_kind::rbrace)) {
-        do {
-          e->elems.push_back(parse_expr());
-        } while (ok() && match(token_kind::comma));
-      }
-      expect(token_kind::rbrace, "expected '}' closing tuple literal");
+      parse_brace_elems(e->elems, e->elem_names);
       return e;
     }
 

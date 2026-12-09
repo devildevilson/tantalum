@@ -46,6 +46,16 @@ struct sem_field {
   uint32_t type_id = 0;
   uint32_t offset = 0;
   bool is_mut = false;
+  const expr *default_expr = nullptr; // optional default value `a : i32 = 4`
+};
+
+struct sem_ctor_info {
+  std::string elf_symbol;
+  std::vector<uint32_t> param_types;
+  std::vector<bool> param_is_mut;
+  std::vector<bool> param_is_move;
+  bool returns_error = false;
+  bool is_deleted = false;
 };
 
 struct sem_type {
@@ -71,6 +81,16 @@ struct sem_type {
   uint8_t runtime_own = 0;            // runtime_iface_t: ta_runtime_iface_ownership_t
   std::string dtor_symbol;            // class_t custom dtor ELF symbol
   bool dtor_returns_error = false;    // class_t custom dtor returns `error`
+  std::vector<sem_ctor_info> ctors;   // class_t custom constructors
+  bool default_ctor_deleted = false;
+  bool has_custom_default_ctor = false;
+  std::string default_ctor_symbol;
+  bool default_ctor_returns_error = false;
+  bool copy_deleted = false;
+  std::string copy_symbol;
+  bool move_deleted = false;
+  std::string move_symbol;
+  bool can_default_construct = true;
   bool needs_drop = false;            // transitive RAII drop needed
   bool drop_has_error = false;        // transitive drop_effect == error
   bool is_move_only = false;          // transitive move-only ownership
@@ -98,6 +118,11 @@ struct sem_fn {
   const std::vector<stmt_ptr> *body = nullptr;
   bool is_test = false;
   std::string test_title;
+  bool is_ctor = false;
+  bool is_copy = false;
+  bool is_move = false;
+  uint32_t ctor_class_tid = 0;
+  std::vector<bool> ctor_field_auto_default; // fields pre-initialized from default_expr before ctor body
   bool is_extern = false;
   bool is_lib_import = false;
   bool is_used = false;
@@ -180,6 +205,11 @@ struct expr_info {
   bool is_method_call = false;
   bool is_tuple_ctor = false;
   bool is_array_lit = false;
+  bool is_ctor_call = false;       // calls custom ctor `resolved_symbol`
+  bool ctor_returns_error = false; // custom ctor returns `error` -> expression produces variant(C, error)
+  bool is_all_fields_ctor = false; // builds class fields from field_arg_indices / defaults
+  uint32_t ctor_class_tid = 0;
+  std::vector<uint32_t> field_arg_indices; // per-field arg index into e->elems (UINT32_MAX = default)
   bool is_const_field = false; // e.g. arr.len / tup.len / Ts.len
   bool is_error_slot = false;  // global u32 error slot in .ta.error_slots
   bool is_fn_args_tuple = false; // built-in `args` tuple
@@ -223,6 +253,12 @@ struct match_arm_info {
 
 struct stmt_info {
   uint32_t var_type_id = 0;
+  bool var_direct_ctor = false;
+  bool var_ctor_returns_error = false;
+  uint32_t var_ctor_class_tid = 0;
+  std::string var_ctor_sym;
+  bool is_ctor_first_init = false;
+  uint32_t ctor_init_field_idx = UINT32_MAX;
   std::vector<uint32_t> destr_type_ids;
   int const_if_taken = 0; // 0=runtime, 1=then, 2=else
   // Variant narrowing on `if v is T { ... } else { ... }`
