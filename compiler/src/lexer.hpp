@@ -17,7 +17,7 @@ struct lex_result {
   bool ok() const { return error.empty(); }
 };
 
-lex_result lex_source(const std::string &src);
+lex_result lex_source(const std::string &src, uint32_t file_id = 0);
 
 } // namespace ta_comp
 

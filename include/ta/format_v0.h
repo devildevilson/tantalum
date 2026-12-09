@@ -132,7 +132,9 @@ typedef enum ta_type_kind_e {
     TA_TYPE_KIND_UNIQUE        = 8u,
     TA_TYPE_KIND_SHARED        = 9u,
     TA_TYPE_KIND_RUNTIME_IFACE = 10u,
-    TA_TYPE_KIND_EXTERNAL_TYPE = 11u
+    TA_TYPE_KIND_EXTERNAL_TYPE = 11u,
+    TA_TYPE_KIND_ARRAY         = 12u,
+    TA_TYPE_KIND_FN_PTR        = 13u
 } ta_type_kind_t;
 
 /* runtime I ownership kind */

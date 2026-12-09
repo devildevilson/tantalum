@@ -12,6 +12,7 @@ namespace ta_comp {
 struct source_loc {
   uint32_t line = 1;
   uint32_t col = 1;
+  uint32_t file_id = 0; // 0 = primary source, 1..N = extra_sources / imported source modules
 };
 
 enum class token_kind {

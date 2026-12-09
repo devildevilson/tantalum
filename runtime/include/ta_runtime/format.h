@@ -75,6 +75,10 @@ typedef struct ta_export_type_info_s {
     ta_export_field_info_t *fields;
     uint32_t                iface_idx;    /* RUNTIME_IFACE */
     uint8_t                 ownership;    /* RUNTIME_IFACE (ta_runtime_iface_ownership_t) */
+    uint64_t                array_len;    /* ARRAY */
+    uint32_t                fn_ret_tid;   /* FN_PTR */
+    uint32_t                fn_param_cnt; /* FN_PTR */
+    ta_fn_param_spec_t     *fn_params;    /* FN_PTR */
 } ta_export_type_info_t;
 
 typedef struct ta_export_iface_field_info_s {
@@ -215,6 +219,10 @@ typedef struct ta_type_spec_s {
     uint32_t                    field_count;
     uint32_t                    iface_idx;    /* RUNTIME_IFACE only */
     uint8_t                     ownership;    /* RUNTIME_IFACE only */
+    uint64_t                    array_len;    /* ARRAY only */
+    uint32_t                    fn_ret_tid;   /* FN_PTR only */
+    const ta_fn_param_spec_t   *fn_params;    /* FN_PTR only */
+    uint32_t                    fn_param_cnt; /* FN_PTR only */
 } ta_type_spec_t;
 
 typedef struct ta_iface_field_spec_s {

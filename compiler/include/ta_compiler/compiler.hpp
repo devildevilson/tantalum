@@ -59,6 +59,9 @@ struct compile_output {
   std::string llvm_ir;
   std::vector<compiled_test_entry> tests;
   std::string error;
+  std::string error_file;
+  uint32_t error_line = 0;
+  uint32_t error_col = 0;
 
   bool ok() const { return error.empty(); }
 };

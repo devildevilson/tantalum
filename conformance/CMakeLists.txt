@@ -362,5 +362,31 @@ if(TA_BUILD_TOOLS)
           $<TARGET_FILE:ta>
           "${CMAKE_CURRENT_SOURCE_DIR}/fixtures"
       )
+
+      # Pass B freestanding PIC C object fixture for bidirectional SysV AMD64 abi(C) interop
+      add_library(c_abi_provider_obj OBJECT fixtures/abi_linking/c_abi_provider.c)
+      target_compile_options(c_abi_provider_obj PRIVATE
+          -fPIC
+          -fno-plt
+          -fno-asynchronous-unwind-tables
+          -fno-stack-protector
+          -Wall -Wextra -Wpedantic -Werror
+      )
+
+      add_executable(test_pass_b_compiler
+        test_pass_b_compiler.cpp
+      )
+      target_link_libraries(test_pass_b_compiler PRIVATE ta_compiler ta_runtime)
+      target_compile_features(test_pass_b_compiler PRIVATE cxx_std_20)
+      target_compile_options(test_pass_b_compiler PRIVATE -Wall -Wextra -Wpedantic -Werror)
+      add_dependencies(test_pass_b_compiler ta c_abi_provider_obj)
+
+      add_test(
+        NAME conformance_pass_b_compiler
+        COMMAND test_pass_b_compiler
+          $<TARGET_FILE:ta>
+          "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/core/pass_b_hardening.ta"
+          $<TARGET_OBJECTS:c_abi_provider_obj>
+      )
     endif()
 endif()

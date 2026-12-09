@@ -342,6 +342,7 @@ struct test_decl {
 
 struct module_ast {
   std::string module_name;
+  std::vector<std::string> source_files; // indexed by source_loc::file_id
   std::vector<import_decl> imports;
   std::vector<using_decl> usings;
   std::vector<error_decl> errors;

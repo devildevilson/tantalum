@@ -326,6 +326,7 @@ void ta_export_view_free(ta_export_view_t *view) {
         for (uint32_t i = 0; i < view->header.type_count; ++i) {
             free(view->types[i].fields);
             free(view->types[i].alt_type_ids);
+            free(view->types[i].fn_params);
         }
     }
     if (view->fns) {
@@ -538,8 +539,15 @@ ta_status_t ta_parse_export_block(const uint8_t *data, size_t len,
                     if (!cur_read_u32(&c, &sz) || !cur_read_u32(&c, &al) || !cur_read_u32(&c, &cnt)) {
                         st = TA_ERR_TRUNCATED; goto fail;
                     }
+                    if (al == 0 || (al & (al - 1u)) != 0) { st = TA_ERR_INVALID_KIND; goto fail; }
                     out_view->types[i].size = sz;
                     out_view->types[i].align = al;
+                    if (cnt > 0) {
+                        if ((uint64_t)cnt * 8u > (len - c.pos)) { st = TA_ERR_TRUNCATED; goto fail; }
+                        out_view->types[i].fields = calloc(cnt, sizeof(ta_export_field_info_t));
+                        if (!out_view->types[i].fields) { st = TA_ERR_OUT_OF_MEMORY; goto fail; }
+                        out_view->types[i].field_count = cnt;
+                    }
                     for (uint32_t k = 0; k < cnt; ++k) {
                         uint32_t aname = 0, tid = 0;
                         if (!cur_read_u32(&c, &aname) || !cur_read_u32(&c, &tid)) {
@@ -548,6 +556,9 @@ ta_status_t ta_parse_export_block(const uint8_t *data, size_t len,
                         if (aname == 0 || aname >= h->string_count || !valid_type_id(tid, h->type_count)) {
                             st = TA_ERR_INVALID_INDEX; goto fail;
                         }
+                        out_view->types[i].fields[k].name_str = aname;
+                        out_view->types[i].fields[k].type_id = tid;
+                        out_view->types[i].fields[k].offset = 0;
                     }
                     break;
                 }
@@ -616,8 +627,54 @@ ta_status_t ta_parse_export_block(const uint8_t *data, size_t len,
                     if (if_idx >= h->iface_count || own > TA_OWN_MUT_BORROW) { st = TA_ERR_INVALID_INDEX; goto fail; }
                     out_view->types[i].iface_idx = if_idx;
                     out_view->types[i].ownership = own;
-                    out_view->types[i].size = (own == TA_OWN_UNIQUE) ? 24u : 16u;
+                    out_view->types[i].size = 16u;
                     out_view->types[i].align = 8u;
+                    break;
+                }
+                case TA_TYPE_KIND_ARRAY: {
+                    uint32_t etid = 0, sz = 0, al = 0;
+                    uint64_t alen = 0;
+                    if (!cur_read_u32(&c, &etid) || !cur_read_u64(&c, &alen) ||
+                        !cur_read_u32(&c, &sz) || !cur_read_u32(&c, &al)) {
+                        st = TA_ERR_TRUNCATED; goto fail;
+                    }
+                    if (!valid_type_id(etid, h->type_count) || al == 0 || (al & (al - 1u)) != 0) {
+                        st = TA_ERR_INVALID_INDEX; goto fail;
+                    }
+                    out_view->types[i].elem_type_id = etid;
+                    out_view->types[i].array_len = alen;
+                    out_view->types[i].size = sz;
+                    out_view->types[i].align = al;
+                    break;
+                }
+                case TA_TYPE_KIND_FN_PTR: {
+                    uint32_t rtid = 0, pcnt = 0;
+                    if (!cur_read_u32(&c, &rtid) || !cur_read_u32(&c, &pcnt)) {
+                        st = TA_ERR_TRUNCATED; goto fail;
+                    }
+                    if (!valid_type_id(rtid, h->type_count)) { st = TA_ERR_INVALID_INDEX; goto fail; }
+                    if ((uint64_t)pcnt * 8u > (len - c.pos)) { st = TA_ERR_TRUNCATED; goto fail; }
+                    out_view->types[i].fn_ret_tid = rtid;
+                    out_view->types[i].fn_param_cnt = pcnt;
+                    out_view->types[i].size = 8u;
+                    out_view->types[i].align = 8u;
+                    if (pcnt > 0) {
+                        out_view->types[i].fn_params = calloc(pcnt, sizeof(ta_fn_param_spec_t));
+                        if (!out_view->types[i].fn_params) { st = TA_ERR_OUT_OF_MEMORY; goto fail; }
+                    }
+                    for (uint32_t p = 0; p < pcnt; ++p) {
+                        uint32_t ptid = 0;
+                        uint8_t pm = 0, pr3[3];
+                        if (!cur_read_u32(&c, &ptid) || !cur_read_u8(&c, &pm) || !cur_read_bytes(&c, pr3, 3)) {
+                            st = TA_ERR_TRUNCATED; goto fail;
+                        }
+                        if (!is_all_zero(pr3, 3)) { st = TA_ERR_NONZERO_RESERVED; goto fail; }
+                        if (!valid_type_id(ptid, h->type_count) || !valid_pass_mode(pm)) {
+                            st = TA_ERR_INVALID_INDEX; goto fail;
+                        }
+                        out_view->types[i].fn_params[p].type_id = ptid;
+                        out_view->types[i].fn_params[p].pass_mode = pm;
+                    }
                     break;
                 }
                 case TA_TYPE_KIND_EXTERNAL_TYPE: {
@@ -1620,9 +1677,12 @@ ta_status_t ta_build_export_block(const ta_export_build_input_t *in,
                 st = TA_ERR_UNSORTED_TABLE; goto fail;
             }
             if (t->kind != TA_TYPE_KIND_CLASS && t->kind != TA_TYPE_KIND_TUPLE &&
-                t->kind != TA_TYPE_KIND_VIEW && t->kind != TA_TYPE_KIND_VARIANT &&
+                t->kind != TA_TYPE_KIND_UNION &&
+                t->kind != TA_TYPE_KIND_VIEW && t->kind != TA_TYPE_KIND_REF &&
+                t->kind != TA_TYPE_KIND_VARIANT &&
                 t->kind != TA_TYPE_KIND_UNIQUE && t->kind != TA_TYPE_KIND_SHARED &&
-                t->kind != TA_TYPE_KIND_RUNTIME_IFACE) {
+                t->kind != TA_TYPE_KIND_RUNTIME_IFACE &&
+                t->kind != TA_TYPE_KIND_ARRAY && t->kind != TA_TYPE_KIND_FN_PTR) {
                 st = TA_ERR_INVALID_KIND; goto fail;
             }
             if (!strset_add(&strs, t->name)) { st = TA_ERR_BAD_UTF8; goto fail; }
@@ -1631,14 +1691,26 @@ ta_status_t ta_build_export_block(const ta_export_build_input_t *in,
                     st = TA_ERR_INVALID_INDEX; goto fail;
                 }
             }
-            if (t->kind == TA_TYPE_KIND_VIEW) {
+            if (t->kind == TA_TYPE_KIND_VIEW || t->kind == TA_TYPE_KIND_REF) {
                 if (t->is_mut > 1 || !valid_type_id(t->elem_type_id, in->type_count)) {
                     st = TA_ERR_INVALID_INDEX; goto fail;
                 }
             }
-            if (t->kind == TA_TYPE_KIND_UNIQUE || t->kind == TA_TYPE_KIND_SHARED) {
+            if (t->kind == TA_TYPE_KIND_UNIQUE || t->kind == TA_TYPE_KIND_SHARED ||
+                t->kind == TA_TYPE_KIND_ARRAY) {
                 if (!valid_type_id(t->elem_type_id, in->type_count)) {
                     st = TA_ERR_INVALID_INDEX; goto fail;
+                }
+            }
+            if (t->kind == TA_TYPE_KIND_FN_PTR) {
+                if (!valid_type_id(t->fn_ret_tid, in->type_count)) {
+                    st = TA_ERR_INVALID_INDEX; goto fail;
+                }
+                for (uint32_t p = 0; p < t->fn_param_cnt; ++p) {
+                    if (!valid_type_id(t->fn_params[p].type_id, in->type_count) ||
+                        !valid_pass_mode(t->fn_params[p].pass_mode)) {
+                        st = TA_ERR_INVALID_INDEX; goto fail;
+                    }
                 }
             }
             if (t->kind == TA_TYPE_KIND_VARIANT) {
@@ -1817,12 +1889,51 @@ ta_status_t ta_build_export_block(const ta_export_build_input_t *in,
                     goto fail;
                 }
             }
-        } else if (t->kind == TA_TYPE_KIND_VIEW) {
+        } else if (t->kind == TA_TYPE_KIND_UNION) {
+            uint32_t al = t->align ? t->align : 1u;
+            if (!buf_push_u32(out_buf, t->size) ||
+                !buf_push_u32(out_buf, al) ||
+                !buf_push_u32(out_buf, t->field_count)) {
+                st = TA_ERR_OUT_OF_MEMORY;
+                goto fail;
+            }
+            for (uint32_t k = 0; k < t->field_count; ++k) {
+                uint32_t fidx = strset_index(&strs, t->fields[k].name);
+                if (!buf_push_u32(out_buf, fidx) ||
+                    !buf_push_u32(out_buf, t->fields[k].type_id)) {
+                    st = TA_ERR_OUT_OF_MEMORY;
+                    goto fail;
+                }
+            }
+        } else if (t->kind == TA_TYPE_KIND_VIEW || t->kind == TA_TYPE_KIND_REF) {
             if (!buf_push_u32(out_buf, t->elem_type_id) ||
                 !buf_push_u8(out_buf, t->is_mut) ||
                 !buf_push_bytes(out_buf, z3, 3)) {
                 st = TA_ERR_OUT_OF_MEMORY;
                 goto fail;
+            }
+        } else if (t->kind == TA_TYPE_KIND_ARRAY) {
+            uint32_t al = t->align ? t->align : 1u;
+            if (!buf_push_u32(out_buf, t->elem_type_id) ||
+                !buf_push_u64(out_buf, t->array_len) ||
+                !buf_push_u32(out_buf, t->size) ||
+                !buf_push_u32(out_buf, al)) {
+                st = TA_ERR_OUT_OF_MEMORY;
+                goto fail;
+            }
+        } else if (t->kind == TA_TYPE_KIND_FN_PTR) {
+            if (!buf_push_u32(out_buf, t->fn_ret_tid) ||
+                !buf_push_u32(out_buf, t->fn_param_cnt)) {
+                st = TA_ERR_OUT_OF_MEMORY;
+                goto fail;
+            }
+            for (uint32_t p = 0; p < t->fn_param_cnt; ++p) {
+                if (!buf_push_u32(out_buf, t->fn_params[p].type_id) ||
+                    !buf_push_u8(out_buf, t->fn_params[p].pass_mode) ||
+                    !buf_push_bytes(out_buf, z3, 3)) {
+                    st = TA_ERR_OUT_OF_MEMORY;
+                    goto fail;
+                }
             }
         } else if (t->kind == TA_TYPE_KIND_UNIQUE || t->kind == TA_TYPE_KIND_SHARED) {
             if (!buf_push_u32(out_buf, t->elem_type_id)) {

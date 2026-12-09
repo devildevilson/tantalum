@@ -301,7 +301,7 @@ static bool is_raw_str_prefix(const std::string &pfx) {
   return pfx == "r" || pfx == "rc" || pfx == "rc8" || pfx == "rc16" || pfx == "rc32";
 }
 
-lex_result lex_source(const std::string &src) {
+lex_result lex_source(const std::string &src, uint32_t file_id) {
   lex_result res;
   if (!validate_utf8_source(src, res.error)) {
     return res;
@@ -337,7 +337,7 @@ lex_result lex_source(const std::string &src) {
 
   while (i < src.size()) {
     char c = peek();
-    source_loc loc{line, col};
+    source_loc loc{line, col, file_id};
 
     if (c == ' ' || c == '\t' || c == '\r') {
       advance();
@@ -638,8 +638,8 @@ lex_result lex_source(const std::string &src) {
     }
   }
 
-  emit_virtual_semi({line, col});
-  res.tokens.push_back({token_kind::eof, "", 0, 0.0, {line, col}, false, ""});
+  emit_virtual_semi({line, col, file_id});
+  res.tokens.push_back({token_kind::eof, "", 0, 0.0, {line, col, file_id}, false, ""});
   return res;
 }
 

@@ -214,6 +214,7 @@ struct sem_iface_method {
   std::string name;
   bool receiver_mut = false;
   bool is_pure = false;
+  bool is_unsafe = false;
   std::vector<uint32_t> param_types;
   std::vector<bool> param_is_mut;
   std::vector<bool> param_is_copy;
@@ -483,6 +484,9 @@ struct sema_result {
   std::unordered_map<std::string, std::unordered_map<const expr *, expr_info>> fn_expr_info;
   std::unordered_map<std::string, std::unordered_map<const stmt *, stmt_info>> fn_stmt_info;
   std::string error;
+  std::string error_file;
+  uint32_t error_line = 0;
+  uint32_t error_col = 0;
 
   bool ok() const { return error.empty(); }
 };
@@ -507,10 +511,12 @@ bool is_char_type(sem_type_kind k);
 bool is_float_type(sem_type_kind k);
 bool is_numeric_type(sem_type_kind k);
 
-inline bool param_passed_by_ptr(const sem_param &p, const sem_type &pt, bool fn_is_copy) {
+inline bool param_passed_by_ptr(const sem_param &p, const sem_type &pt, bool fn_is_copy,
+                                bool is_c_abi = false) {
   if (p.is_this) return true;
   if (p.is_copy || p.is_move) return false;
   if (p.is_mut || fn_is_copy) return true;
+  if (is_c_abi) return false; // SysV AMD64 C ABI passes immutable structs by C value
   if (pt.is_move_only) return true;
   if (pt.kind == sem_type_kind::class_t && !pt.is_fn_functor) return true;
   return false;

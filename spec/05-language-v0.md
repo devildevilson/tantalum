@@ -240,7 +240,7 @@ unsafe fn to_bits(x : f32) : u32 {
   - Конструирование в куче всегда явное и проверяемое: `unique(T, init) : variant(unique T, error)` и `shared(T, init) : variant(shared T, error)`.
   - Базовый аллокатор — библиотечный сервис (`allocate`/`free`), подменяемый через `ta link --bind`; локальная подмена — `with allocator = my_arena { ... }`.
 - **Явный полиморфизм `runtime I`:**
-  - `runtime I` / `runtime mut I` (16 байт `{ data_ptr, witness }`), `unique runtime I` (24 байта `{ data_ptr, deleter, witness }`), `shared runtime I` (16 байт `{ blk_ptr, witness }`).
+  - `runtime I` / `runtime mut I` (16 байт `{ data_ptr, witness }`), `unique runtime I` (16 байт `{ data_ptr, witness }`, делетер хранится в заголовке хипа перед объектом), `shared runtime I` (16 байт `{ blk_ptr, witness }`). В v0 компоненты, отдающие наружу `unique runtime I` или колбэки, живут до завершения процесса.
   - `WitnessTable(T, I)`: 32-байтный заголовок `{ size, align, shared_payload_off, flags, type_meta, methods_off }` + `field_offsets : [u64; F]` + `method_ptrs : [pointer; M]`. Экспортируемые интерфейсы входят в `IfaceDef[]` файла `.taexp` и `exec_api_hash`.
 
 ---

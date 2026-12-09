@@ -196,9 +196,11 @@ test "homogeneous tuple view, view_mut, slice, string view, and unsafe_view" {
   // Explicit ta::unsafe_view / ta::unsafe_view_mut + ta::sizeof / ta::alignof
   assert(ta::sizeof(i32) == usize(4))
   assert(ta::alignof(i64) == usize(8))
-  raw_ro := ta::unsafe_view(i32, mv.ptr, mv.len)
-  assert(sum_view(i32, raw_ro) == 15)
-  raw_rw := ta::unsafe_view_mut(i32, mv.ptr, mv.len)
-  raw_rw[0] = 100
+  unsafe {
+    raw_ro := ta::unsafe_view(i32, mv.ptr, mv.len)
+    assert(sum_view(i32, raw_ro) == 15)
+    raw_rw := ta::unsafe_view_mut(i32, mv.ptr, mv.len)
+    raw_rw[0] = 100
+  }
   assert(nums[0] == 100)
 }

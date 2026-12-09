@@ -300,10 +300,12 @@ test "ta:: namespace, ta::sizeof, ta::typeof, ta::tuple, and tuple indexing" {
   // ta::unsafe_view / ta::unsafe_view_mut
   buf : mut array(i32, 3) = {5, 6, 7}
   mv := buf.view_mut()
-  ro := ta::unsafe_view(i32, mv.ptr, mv.len)
-  assert(ro[2] == 7)
-  rw := ta::unsafe_view_mut(i32, mv.ptr, mv.len)
-  rw[2] = 70
+  unsafe {
+    ro := ta::unsafe_view(i32, mv.ptr, mv.len)
+    assert(ro[2] == 7)
+    rw := ta::unsafe_view_mut(i32, mv.ptr, mv.len)
+    rw[2] = 70
+  }
   assert(buf[2] == 70)
 }
 

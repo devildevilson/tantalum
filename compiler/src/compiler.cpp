@@ -102,31 +102,39 @@ bool load_source_module_from_dir(const std::filesystem::path &dir,
 compile_output compile_source(const std::string &source, const compile_options &opts) {
   compile_output out;
 
-  auto lex = lex_source(source);
+  auto lex = lex_source(source, 0);
   if (!lex.ok()) {
+    out.error_file = opts.source_name;
     out.error = "lex error: " + lex.error;
     return out;
   }
 
   auto parsed = parse_tokens(lex.tokens);
   if (!parsed.ok()) {
+    out.error_file = opts.source_name;
     out.error = "parse error: " + parsed.error;
     return out;
   }
+  parsed.mod.source_files.push_back(opts.source_name);
 
   // Multi-file module compilation: lex, parse, and merge all extra `.ta` files of the same module
   for (const auto &[efname, esrc] : opts.extra_sources) {
-    auto elex = lex_source(esrc);
+    uint32_t fid = static_cast<uint32_t>(parsed.mod.source_files.size());
+    parsed.mod.source_files.push_back(efname);
+    auto elex = lex_source(esrc, fid);
     if (!elex.ok()) {
-      out.error = "lex error in '" + efname + "': " + elex.error;
+      out.error_file = efname;
+      out.error = "lex error: " + elex.error;
       return out;
     }
     auto eparsed = parse_tokens(elex.tokens);
     if (!eparsed.ok()) {
-      out.error = "parse error in '" + efname + "': " + eparsed.error;
+      out.error_file = efname;
+      out.error = "parse error: " + eparsed.error;
       return out;
     }
     if (eparsed.mod.module_name != parsed.mod.module_name) {
+      out.error_file = efname;
       out.error = "module name mismatch in multi-file build ('" + efname + "'): expected '" +
                   parsed.mod.module_name + "', got '" + eparsed.mod.module_name + "'";
       return out;
@@ -188,16 +196,18 @@ compile_output compile_source(const std::string &source, const compile_options &
     }
   }
 
-  // Collect all import declarations recursively (including inside top-level `if const`)
-  std::vector<const import_decl *> all_imports;
+  // Collect all import declarations recursively (including inside top-level `if const`),
+  // and iteratively resolve transitive imports from loaded source modules until fixed point!
+  std::vector<import_decl> pending_imports;
   auto collect_imports = [&](auto &self, const module_ast &m) -> void {
-    for (const auto &imp : m.imports) all_imports.push_back(&imp);
+    for (const auto &imp : m.imports) pending_imports.push_back(imp);
     for (const auto &tic : m.top_if_consts) {
       if (tic.then_mod) self(self, *tic.then_mod);
       if (tic.else_mod) self(self, *tic.else_mod);
     }
   };
   collect_imports(collect_imports, parsed.mod);
+  size_t scanned_mods = 0;
 
   // Ordered search roots: system roots first, then user/package search_paths
   std::vector<std::string> roots;
@@ -205,8 +215,14 @@ compile_output compile_source(const std::string &source, const compile_options &
   for (const auto &r : opts.sys_roots) roots.push_back(r);
   for (const auto &r : opts.search_paths) roots.push_back(r);
 
-  for (const import_decl *imp_ptr : all_imports) {
-    const auto &imp = *imp_ptr;
+  size_t imp_cursor = 0;
+  while (imp_cursor < pending_imports.size() || scanned_mods < resolved_mods.size()) {
+    while (scanned_mods < resolved_mods.size()) {
+      collect_imports(collect_imports, resolved_mods[scanned_mods].ast);
+      scanned_mods++;
+    }
+    if (imp_cursor >= pending_imports.size()) break;
+    const import_decl imp = pending_imports[imp_cursor++];
     auto has_exp = [&](const std::string &blk) {
       for (const auto &re : resolved_exps) {
         if (re.lib_name == imp.primary && (blk.empty() || re.block_name == blk)) return true;
@@ -343,6 +359,9 @@ compile_output compile_source(const std::string &source, const compile_options &
   auto sema = analyze_module(parsed.mod, opts.include_tests, sctx);
   if (!sema.ok()) {
     out.error = "sema error: " + sema.error;
+    out.error_file = sema.error_file;
+    out.error_line = sema.error_line;
+    out.error_col = sema.error_col;
     return out;
   }
 

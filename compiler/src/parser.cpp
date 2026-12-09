@@ -142,7 +142,7 @@ private:
     } else if (check(token_kind::kw_static)) {
       parse_static_decl(mod, ns_pfx, exp_blk);
     } else if (check(token_kind::kw_impl)) {
-      parse_impl(mod);
+      parse_impl(mod, ns_pfx);
     } else if (check(token_kind::kw_const) && peek(1).kind == token_kind::kw_fn) {
       advance(); // 'const'
       fn_decl f = parse_fn("", ns_pfx, exp_blk, exp_abi, true);
@@ -601,11 +601,14 @@ private:
     if (ok()) mod.statics.push_back(std::move(d));
   }
 
-  void parse_impl(module_ast &mod) {
+  void parse_impl(module_ast &mod, const std::string &ns_pfx = "") {
     impl_decl d;
     d.loc = cur().loc;
     advance(); // 'impl'
     d.class_name = parse_qualified_name();
+    if (!ns_pfx.empty() && d.class_name.find("::") == std::string::npos) {
+      d.class_name = ns_pfx + "::" + d.class_name;
+    }
     if (check(token_kind::lparen)) {
       d.template_params = parse_param_list(false);
     }

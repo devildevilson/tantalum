@@ -1233,7 +1233,7 @@ int cmd_compile(int argc, char **argv) {
     opts.source_name = in_path;
     auto res = ta_comp::compile_source(src, opts);
     if (!res.ok()) {
-        std::cerr << in_path << ":" << res.error << "\n";
+        std::cerr << (res.error_file.empty() ? in_path : res.error_file) << ":" << res.error << "\n";
         return 1;
     }
     if (opts.emit_llvm_ir) {
@@ -1339,7 +1339,7 @@ int cmd_test(int argc, char **argv) {
     opts.source_name = in_path;
     auto res = ta_comp::compile_source(src, opts);
     if (!res.ok()) {
-        std::cerr << in_path << ":" << res.error << "\n";
+        std::cerr << (res.error_file.empty() ? in_path : res.error_file) << ":" << res.error << "\n";
         return 1;
     }
     if (res.tests.empty()) {

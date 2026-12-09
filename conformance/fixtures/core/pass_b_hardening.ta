@@ -1,0 +1,515 @@
+// SPDX-FileCopyrightText: 2026 Tantalum Project Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+module pass_b_hardening
+
+error cleanup_fail
+error arena_oom
+
+class local_arena {
+  buf : array(u8, 1024)
+  offset : usize = 0
+  allocs : i32 = 0
+  frees : i32 = 0
+
+  fn allocate(this : mut self, size : usize, align : usize) : variant(pointer, error) {
+    v := this.buf.view_mut()
+    base := usize(v.ptr)
+    cur := base + this.offset
+    mask := align - 1
+    aligned := (cur + mask) & (usize(0) - align)
+    next_off := (aligned - base) + size
+    if next_off > 1024 {
+      return arena_oom
+    }
+    this.offset = next_off
+    this.allocs += 1
+    return pointer(aligned)
+  }
+
+  fn free(this : mut self, ptr : pointer, size : usize, align : usize) : error {
+    this.frees += 1
+    return error(0)
+  }
+}
+
+// =========================================================================
+// 1. SysV AMD64 C ABI (`export v1 abi(C)`), called from a C/C++ host
+// =========================================================================
+
+class pair_i32 abi(C) {
+  a : i32
+  b : i32
+}
+
+class pair_f32 abi(C) {
+  x : f32
+  y : f32
+}
+
+class mixed_16 abi(C) {
+  i : i64
+  d : f64
+}
+
+class big_24 abi(C) {
+  a : i64
+  b : i64
+  c : i64
+}
+
+export v1 abi(C) {
+  // 8-byte INTEGER: passed in %rdi, returned in %rax
+  fn c_swap_pair(p : pair_i32) : pair_i32 {
+    return {p.b, p.a}
+  }
+
+  // 8-byte SSE: passed/returned in %xmm0 (<2 x float>)
+  fn c_scale_pair_f(p : pair_f32, k : f32) : pair_f32 {
+    return {p.x * k, p.y * k}
+  }
+
+  // 16-byte mixed INTEGER+SSE: %rdi + %xmm0 / %rax + %xmm0
+  fn c_bump_mixed(m : mixed_16) : mixed_16 {
+    return {m.i + 1, m.d * 2.0}
+  }
+
+  // 24-byte MEMORY: byval argument, sret return
+  fn c_rotate_big(v : big_24) : big_24 {
+    return {v.b, v.c, v.a}
+  }
+
+  fn c_sum_big(v : big_24) : i64 {
+    return v.a + v.b + v.c
+  }
+
+  // Tantalum -> Tantalum abi(C) call (caller side emitted by Tantalum codegen)
+  fn c_roundtrip(a : i32, b : i32) : i32 {
+    p := c_swap_pair({a, b})
+    big := c_rotate_big({i64(1), i64(2), i64(3)})
+    return p.a * 100 + p.b + i32(big.a) * 1000
+  }
+}
+
+// =========================================================================
+// 2. Transitive pure / CT == RT arithmetic / i128
+// =========================================================================
+
+pure fn wrap_add_i8(a : i8, b : i8) : i8 {
+  return a + b
+}
+
+const fn ct_wrap() : i8 {
+  return i8(127) + i8(1)
+}
+
+fn u8_inclusive_count() : i32 {
+  n : mut i32 = 0
+  for i := u8(255)..=u8(255) {
+    n += i32(i) - 254
+  }
+  return n
+}
+
+const fn ct_u8_inclusive_count() : i32 {
+  n : mut i32 = 0
+  for i := u8(250)..=u8(255) {
+    n += 1
+  }
+  return n
+}
+
+fn div_i128(a : i128, b : i128) : i128 {
+  return a / b
+}
+
+fn rem_u128(a : u128, b : u128) : u128 {
+  return a % b
+}
+
+// =========================================================================
+// 3. Unified LIFO cleanup (defer / dtor / errdefer)
+// =========================================================================
+
+static trace : mut i32 = 0
+
+class tracer {
+  tag : i32
+
+  dtor {
+    trace = trace * 10 + this.tag
+  }
+}
+
+fn lifo_interleave() : void {
+  defer trace = trace * 10 + 1
+  t : tracer = {tag := 2}
+  defer trace = trace * 10 + 3
+}
+
+class failing_res {
+  arm : bool = true
+
+  dtor : error {
+    if this.arm { return cleanup_fail }
+    return error(0)
+  }
+}
+
+fn inner_return_drop_err(log : mut i32) : error {
+  errdefer log = log * 10 + 7
+  defer log = log * 10 + 1
+  r : failing_res = {arm := true}
+  return error(0)
+}
+
+fn shadowed_defer(log : mut i32) : void {
+  x : i32 = 4
+  defer log = log * 10 + x
+  do {
+    x : i64 = i64(9)
+    log = log * 10 + i32(x)
+  }
+}
+
+// =========================================================================
+// 4. Borrow-checker positives (pure by-value args do not pollute lifetime)
+// =========================================================================
+
+fn pick(a : ref i32, flag : i32) : ref i32 {
+  if flag > 0 { return a }
+  return a
+}
+
+fn pick_first(a : ref i32, b : ref i32, take_a : bool) : ref i32 {
+  if take_a { return a }
+  return b
+}
+
+// =========================================================================
+// 5. Codegen fixes: casts through ref, bool(pointer), Derived -> variant(ref Base)
+// =========================================================================
+
+class base_t {
+  v : i32 = 1
+}
+
+class derived_t : base_t {
+  w : i32 = 2
+}
+
+fn base_v_or(x : variant(ref base_t, void)) : i32 {
+  if x is ref base_t {
+    return x.v
+  }
+  return -1
+}
+
+fn widen_ref(r : ref i32) : i64 {
+  return i64(r)
+}
+
+fn ptr_truthy(p : pointer) : bool {
+  return bool(p)
+}
+
+// Function-local static inside a template (registered on monomorphization)
+fn counted(x : any) : i32 {
+  static calls : mut i32 = 0
+  calls += 1
+  return calls
+}
+
+// Interface inheritance through a derived class declared BEFORE its base
+class late_derived : late_base {
+  extra : i32 = 3
+}
+
+interface named_i {
+  fn name_len(this : self) : i32
+}
+
+class late_base : named_i {
+  n : i32 = 5
+
+  fn name_len(this : self) : i32 {
+    return this.n
+  }
+}
+
+fn eval_named(x : runtime named_i) : i32 {
+  return x.name_len()
+}
+
+// impl inside namespace resolves to the namespaced class
+namespace geo {
+  class vec2 {
+    x : i32 = 0
+    y : i32 = 0
+  }
+
+  impl vec2 {
+    fn dot(this : self, o : vec2) : i32 {
+      return this.x * o.x + this.y * o.y
+    }
+  }
+}
+
+// Lambda inside unsafe keeps unsafe context
+unsafe fn raw_one() : i32 {
+  return 1
+}
+
+fn call_unsafe_lambda() : i32 {
+  r : mut i32 = 0
+  unsafe {
+    f := fn [] () : i32 {
+      return 41
+    }
+    r = f() + raw_one()
+  }
+  return r
+}
+
+// =========================================================================
+// 6. 16-byte `unique runtime I`, layouts (`union` / `variant`), tail-padding
+// =========================================================================
+
+interface widget_i {
+  fn val(this : self) : i32
+}
+
+class widget_ok : widget_i {
+  v : i32
+
+  fn val(this : self) : i32 {
+    return this.v
+  }
+
+  dtor {
+    trace = trace * 10 + 9
+  }
+}
+
+class widget_fail : widget_i {
+  v : i32
+
+  fn val(this : self) : i32 {
+    return this.v
+  }
+
+  dtor : error {
+    return cleanup_fail
+  }
+}
+
+fn test_unique_runtime_ok(a : mut local_arena) : error {
+  with allocator = a {
+    u : unique runtime widget_i = unique(widget_ok, {v := 55}) or return err
+    assert(u.val() == 55)
+  }
+  return error(0)
+}
+
+fn test_unique_expr_stmt_no_double_free(a : mut local_arena) : error {
+  with allocator = a {
+    u2 := unique(widget_ok, {v := 12}) or return err
+    u2
+    assert(trace == 0)
+  }
+  return error(0)
+}
+
+fn test_unique_fallible_dtor(a : mut local_arena) : error {
+  with allocator = a {
+    u : unique widget_fail = unique(widget_fail, {v := 7}) or return err
+    assert(u.val() == 7)
+  }
+  return error(0)
+}
+
+class padded_base {
+  a : i64 = 1
+  b : u8 = u8(2)
+}
+
+class padded_derived : padded_base {
+  c : u8 = u8(99)
+}
+
+fn overwrite_base_ref(b : ref mut padded_base) : void {
+  b = padded_base{a := i64(777), b := u8(5)}
+}
+
+fn swap_base_refs(x : ref mut padded_base, y : ref mut padded_base) : void {
+  swap(x, y)
+}
+
+union u128_union {
+  x : i128
+  b : u8
+}
+
+class u8_then_union {
+  tag : u8
+  u : u128_union
+}
+
+class u8_then_variant {
+  tag : u8
+  v : variant(array(u8, 9), u8)
+}
+
+fn fn_ptr_target(a : i32) : i32 {
+  return a + 10
+}
+
+fn call_ref_fn_ptr(fp : ref fn_ptr(i32) : i32, x : i32) : i32 {
+  unsafe {
+    return fp(x)
+  }
+}
+
+fn bump_via_destr(a : ref mut i32, b : ref mut i32) : void {
+  {a, b} = {b + 1, a + 2}
+}
+
+class fallible_ctor_cls {
+  first : tracer
+  second : i32
+
+  ctor(fail_now : bool) : error {
+    first = tracer{tag := 6}
+    if fail_now {
+      return cleanup_fail
+    }
+    second = 42
+    return error(0)
+  }
+}
+
+fn try_build_fallible(fail_now : bool) : variant(i32, error) {
+  obj := fallible_ctor_cls{fail_now} or return err
+  return obj.second
+}
+
+// =========================================================================
+// Tests
+// =========================================================================
+
+test "abi(C) Tantalum -> Tantalum calls" {
+  assert(c_roundtrip(3, 4) == 403 + 2000)
+  s := c_swap_pair({1, 2})
+  assert(s.a == 2 && s.b == 1)
+  m := c_bump_mixed({i64(41), 1.5})
+  assert(m.i == i64(42) && m.d == 3.0)
+  assert(c_sum_big({i64(1), i64(20), i64(300)}) == i64(321))
+}
+
+test "CT == RT arithmetic, inclusive u8 range, i128 div/rem" {
+  assert(wrap_add_i8(i8(127), i8(1)) == i8(-128))
+  assert(ct_wrap() == i8(-128))
+  assert(u8_inclusive_count() == 1)
+  assert(ct_u8_inclusive_count() == 6)
+  assert(div_i128(i128(-100), i128(7)) == i128(-14))
+  assert(rem_u128(u128(1000003), u128(1000)) == u128(3))
+}
+
+test "unified LIFO defer / dtor / errdefer and fallible ctor rollback" {
+  trace = 0
+  lifo_interleave()
+  assert(trace == 321)
+
+  log : mut i32 = 0
+  e := inner_return_drop_err(log)
+  assert(e == cleanup_fail)
+  assert(log == 17)
+
+  log2 : mut i32 = 0
+  shadowed_defer(log2)
+  assert(log2 == 94)
+
+  // Fallible ctor rollback drops already-initialized `first` (tag 6) on error!
+  trace = 0
+  r_fail := try_build_fallible(true)
+  assert(r_fail is error)
+  assert(trace == 6)
+}
+
+test "16-byte unique runtime I, layouts, tail-padding, ref fn_ptr, destructure_assign" {
+  assert(ta::sizeof(unique runtime widget_i) == usize(16))
+
+  // unique runtime I destructor executes cleanly with `with allocator = arena`
+  arena : mut local_arena = {}
+  trace = 0
+  assert(test_unique_runtime_ok(arena) == error(0))
+  assert(trace == 9)
+  assert(arena.allocs == 1 && arena.frees == 1)
+
+  // unique T propagates fallible dtor() : error cleanly with `with allocator = arena`!
+  assert(test_unique_fallible_dtor(arena) == cleanup_fail)
+  assert(arena.allocs == 2 && arena.frees == 2)
+
+  // expr_stmt on bare lvalue of unique must NOT double-free!
+  trace = 0
+  assert(test_unique_expr_stmt_no_double_free(arena) == error(0))
+  assert(trace == 9)
+  assert(arena.allocs == 3 && arena.frees == 3)
+
+  // Tail-padding safety: writing/swapping through ref mut Base must NOT clobber Derived.c!
+  d1 : mut padded_derived = {a := i64(10), b := u8(1), c := u8(99)}
+  overwrite_base_ref(d1)
+  assert(d1.a == i64(777) && d1.b == u8(5) && d1.c == u8(99))
+
+  d2 : mut padded_derived = {a := i64(20), b := u8(2), c := u8(44)}
+  swap_base_refs(d1, d2)
+  assert(d1.a == i64(20) && d1.b == u8(2) && d1.c == u8(99))
+  assert(d2.a == i64(777) && d2.b == u8(5) && d2.c == u8(44))
+
+  // Exact Sema == LLVM alignment & layout for union(i128) and variant(array(u8, 9), u8)
+  assert(ta::sizeof(u128_union) == usize(16))
+  assert(ta::alignof(u128_union) == usize(16))
+  assert(ta::sizeof(u8_then_union) == usize(32))
+  assert(ta::sizeof(u8_then_variant) >= usize(11))
+
+  // Call through ref fn_ptr
+  fp : fn_ptr(i32) : i32 = fn_ptr_target
+  assert(call_ref_fn_ptr(fp, 32) == 42)
+
+  // Destructuring assignment through ref mut params
+  x : mut i32 = 10
+  y : mut i32 = 20
+  bump_via_destr(x, y)
+  assert(x == 21 && y == 12)
+}
+
+test "borrow-checker positive cases" {
+  x : mut i32 = 10
+  y : i32 = 20
+  r := pick(x, 5)
+  assert(r == 10)
+  r2 := pick_first(x, y, false)
+  assert(r2 == 20)
+}
+
+test "codegen casts, variant upcast, templated static, late interfaces, namespaced impl" {
+  v : i32 = 7
+  assert(widen_ref(v) == i64(7))
+  assert(!ptr_truthy(null))
+
+  d : derived_t = {v := 11, w := 22}
+  assert(base_v_or(d) == 11)
+
+  assert(counted(1) == 1)
+  assert(counted(2) == 2)
+  assert(counted(1.5) == 1)
+
+  ld : late_derived = {}
+  assert(eval_named(ld) == 5)
+
+  a : geo::vec2 = {x := 2, y := 3}
+  b : geo::vec2 = {x := 4, y := 5}
+  assert(a.dot(b) == 23)
+
+  assert(call_unsafe_lambda() == 42)
+}
