@@ -153,10 +153,39 @@ public:
     if (!flatten_top_level(ast_)) return std::move(res_);
     cur_fn_sym_.clear();
 
-    // 0. Process imports (library .taexp contracts & source modules)
+    // 0. Process imports (library .taexp contracts & source modules, including logical `<family>/<name>`)
     for (const auto *imp_p : flat_imports_) {
       const auto &imp = *imp_p;
-      if (imp.is_source_mod) {
+      if (imp.is_logical_path) {
+        bool has_lib = false;
+        if (!imp.is_source_mod && ctx_.library_exports) {
+          std::string want_blk = imp.block.empty() ? "v1" : imp.block;
+          for (const auto &e : *ctx_.library_exports) {
+            if (e.lib_name == imp.primary && e.block_name == want_blk) {
+              has_lib = true;
+              break;
+            }
+          }
+        }
+        bool has_mod = false;
+        if (ctx_.source_modules) {
+          for (const auto &m : *ctx_.source_modules) {
+            if (m.mod_name == imp.primary || m.ast.module_name == imp.primary) {
+              has_mod = true;
+              break;
+            }
+          }
+        }
+        if (has_lib) {
+          if (!load_library_import(imp)) return std::move(res_);
+        } else if (has_mod) {
+          if (!load_source_module_import(imp)) return std::move(res_);
+        } else {
+          fail(imp.loc, "cannot resolve logical import '" + imp.primary +
+                        (imp.block.empty() ? "" : ("::" + imp.block)) + "'");
+          return std::move(res_);
+        }
+      } else if (imp.is_source_mod) {
         if (!load_source_module_import(imp)) return std::move(res_);
       } else {
         if (!load_library_import(imp)) return std::move(res_);
@@ -1795,6 +1824,17 @@ private:
                             const std::unordered_map<std::string, ct_const_val> *ct_consts,
                             int64_t &out_val) {
     if (!e) return false;
+    if (e->kind == expr_kind::infer_const_param) {
+      if (ct_consts && ct_consts->count(e->text)) {
+        out_val = ct_consts->at(e->text).int_val;
+        return true;
+      }
+      if (cur_ct_consts_.count(e->text)) {
+        out_val = cur_ct_consts_.at(e->text).int_val;
+        return true;
+      }
+      return false;
+    }
     if (e->kind == expr_kind::int_lit) {
       out_val = static_cast<int64_t>(e->int_val);
       return true;
@@ -1904,7 +1944,13 @@ private:
       return {};
     }
     const interface_decl *tmpl = it->second;
-    if (te->app_args.size() != tmpl->template_params.size()) {
+    size_t min_req = tmpl->template_params.size();
+    while (min_req > 0 &&
+           (tmpl->template_params[min_req - 1].default_type != nullptr ||
+            tmpl->template_params[min_req - 1].default_expr != nullptr)) {
+      min_req--;
+    }
+    if (te->app_args.size() < min_req || te->app_args.size() > tmpl->template_params.size()) {
       fail(te->loc, "wrong template argument count for interface '" + te->name + "'");
       return {};
     }
@@ -1915,14 +1961,21 @@ private:
     for (size_t i = 0; i < tmpl->template_params.size(); ++i) {
       if (i > 0) canon += ",";
       const auto &tp = tmpl->template_params[i];
-      const auto &arg = te->app_args[i];
+      bool has_arg = (i < te->app_args.size());
       if (tp.is_type_param) {
-        if (arg.is_expr || !arg.type) {
-          fail(te->loc, "expected type argument for interface parameter '" + tp.name + "'");
-          return {};
+        uint32_t tid = 0;
+        if (has_arg) {
+          const auto &arg = te->app_args[i];
+          if (arg.is_expr || !arg.type) {
+            fail(te->loc, "expected type argument for interface parameter '" + tp.name + "'");
+            return {};
+          }
+          tid = resolve_type(arg.type.get(), "", nullptr, 0, nullptr, nullptr,
+                             outer_ct_types, outer_ct_consts);
+        } else {
+          tid = resolve_type(tp.default_type.get(), "", nullptr, 0, nullptr, nullptr,
+                             &ct_types, &ct_consts);
         }
-        uint32_t tid = resolve_type(arg.type.get(), "", nullptr, 0, nullptr, nullptr,
-                                    outer_ct_types, outer_ct_consts);
         if (!ok()) return {};
         ct_types[tp.name] = tid;
         canon += res_.types[tid].name;
@@ -1931,16 +1984,21 @@ private:
         if (!ok()) return {};
         int64_t val = 0;
         bool got = false;
-        if (arg.is_expr && arg.expr_val) {
-          got = eval_static_int_expr(arg.expr_val.get(), outer_ct_consts, val);
-        } else if (!arg.is_expr && arg.type && arg.type->kind == type_expr_kind::named) {
-          if (outer_ct_consts && outer_ct_consts->count(arg.type->name)) {
-            val = outer_ct_consts->at(arg.type->name).int_val;
-            got = true;
-          } else if (cur_ct_consts_.count(arg.type->name)) {
-            val = cur_ct_consts_.at(arg.type->name).int_val;
-            got = true;
+        if (has_arg) {
+          const auto &arg = te->app_args[i];
+          if (arg.is_expr && arg.expr_val) {
+            got = eval_static_int_expr(arg.expr_val.get(), outer_ct_consts, val);
+          } else if (!arg.is_expr && arg.type && arg.type->kind == type_expr_kind::named) {
+            if (outer_ct_consts && outer_ct_consts->count(arg.type->name)) {
+              val = outer_ct_consts->at(arg.type->name).int_val;
+              got = true;
+            } else if (cur_ct_consts_.count(arg.type->name)) {
+              val = cur_ct_consts_.at(arg.type->name).int_val;
+              got = true;
+            }
           }
+        } else if (tp.default_expr) {
+          got = eval_static_int_expr(tp.default_expr.get(), &ct_consts, val);
         }
         if (!got) {
           fail(te->loc, "expected compile-time constant for interface parameter '" + tp.name + "'");
@@ -2032,11 +2090,18 @@ private:
     for (size_t i = 0; i < tmpl->template_params.size(); ++i) {
       if (tmpl->template_params[i].is_vatypes) va_idx = static_cast<int>(i);
     }
-    if (va_idx < 0 && te->app_args.size() != tmpl->template_params.size()) {
-      fail(te->loc, "wrong template argument count for class '" + te->name + "'");
-      return tid_unit_;
-    }
-    if (va_idx >= 0 && te->app_args.size() + 1 < tmpl->template_params.size()) {
+    if (va_idx < 0) {
+      size_t min_req = tmpl->template_params.size();
+      while (min_req > 0 &&
+             (tmpl->template_params[min_req - 1].default_type != nullptr ||
+              tmpl->template_params[min_req - 1].default_expr != nullptr)) {
+        min_req--;
+      }
+      if (te->app_args.size() < min_req || te->app_args.size() > tmpl->template_params.size()) {
+        fail(te->loc, "wrong template argument count for class '" + te->name + "'");
+        return tid_unit_;
+      }
+    } else if (te->app_args.size() + 1 < tmpl->template_params.size()) {
       fail(te->loc, "too few template arguments for class '" + te->name + "'");
       return tid_unit_;
     }
@@ -2044,6 +2109,9 @@ private:
     std::unordered_map<std::string, uint32_t> ct_types;
     std::unordered_map<std::string, ct_const_val> ct_consts;
     std::vector<std::pair<bool, std::pair<uint32_t, ct_const_val>>> positional_args;
+    std::vector<uint32_t> origin_types;
+    std::vector<int64_t> origin_consts;
+    std::vector<bool> origin_is_const;
     std::string canon = te->name + "(";
     size_t arg_pos = 0;
     for (size_t i = 0; i < tmpl->template_params.size(); ++i) {
@@ -2067,36 +2135,54 @@ private:
         uint32_t tt_tid = intern_tuple_type(vatids);
         ct_types[tp.name] = tt_tid;
         positional_args.push_back({true, {tt_tid, {}}});
+        origin_types.push_back(tt_tid);
+        origin_consts.push_back(0);
+        origin_is_const.push_back(false);
         canon += res_.types[tt_tid].name;
         continue;
       }
-      const auto &arg = te->app_args[arg_pos++];
+      bool has_arg = (arg_pos < te->app_args.size());
       if (tp.is_type_param) {
-        if (arg.is_expr || !arg.type) {
-          fail(te->loc, "expected type argument for class parameter '" + tp.name + "'");
-          return tid_unit_;
+        uint32_t tid = 0;
+        if (has_arg) {
+          const auto &arg = te->app_args[arg_pos++];
+          if (arg.is_expr || !arg.type) {
+            fail(te->loc, "expected type argument for class parameter '" + tp.name + "'");
+            return tid_unit_;
+          }
+          tid = resolve_type(arg.type.get(), "", nullptr, 0, nullptr, nullptr,
+                             outer_ct_types, outer_ct_consts);
+        } else {
+          tid = resolve_type(tp.default_type.get(), "", nullptr, 0, nullptr, nullptr,
+                             &ct_types, &ct_consts);
         }
-        uint32_t tid = resolve_type(arg.type.get(), "", nullptr, 0, nullptr, nullptr,
-                                    outer_ct_types, outer_ct_consts);
         if (!ok()) return tid_unit_;
         ct_types[tp.name] = tid;
         positional_args.push_back({true, {tid, {}}});
+        origin_types.push_back(tid);
+        origin_consts.push_back(0);
+        origin_is_const.push_back(false);
         canon += res_.types[tid].name;
       } else if (tp.is_const) {
         uint32_t ctid = resolve_type(tp.type.get(), "", nullptr, 0, nullptr, nullptr, &ct_types, &ct_consts);
         if (!ok()) return tid_unit_;
         int64_t val = 0;
         bool got = false;
-        if (arg.is_expr && arg.expr_val) {
-          got = eval_static_int_expr(arg.expr_val.get(), outer_ct_consts, val);
-        } else if (!arg.is_expr && arg.type && arg.type->kind == type_expr_kind::named) {
-          if (outer_ct_consts && outer_ct_consts->count(arg.type->name)) {
-            val = outer_ct_consts->at(arg.type->name).int_val;
-            got = true;
-          } else if (cur_ct_consts_.count(arg.type->name)) {
-            val = cur_ct_consts_.at(arg.type->name).int_val;
-            got = true;
+        if (has_arg) {
+          const auto &arg = te->app_args[arg_pos++];
+          if (arg.is_expr && arg.expr_val) {
+            got = eval_static_int_expr(arg.expr_val.get(), outer_ct_consts, val);
+          } else if (!arg.is_expr && arg.type && arg.type->kind == type_expr_kind::named) {
+            if (outer_ct_consts && outer_ct_consts->count(arg.type->name)) {
+              val = outer_ct_consts->at(arg.type->name).int_val;
+              got = true;
+            } else if (cur_ct_consts_.count(arg.type->name)) {
+              val = cur_ct_consts_.at(arg.type->name).int_val;
+              got = true;
+            }
           }
+        } else if (tp.default_expr) {
+          got = eval_static_int_expr(tp.default_expr.get(), &ct_consts, val);
         }
         if (!got) {
           fail(te->loc, "expected compile-time constant for class parameter '" + tp.name + "'");
@@ -2105,6 +2191,9 @@ private:
         ct_const_val cv{ctid, val, 0.0, val != 0};
         ct_consts[tp.name] = cv;
         positional_args.push_back({false, {0, cv}});
+        origin_types.push_back(UINT32_MAX);
+        origin_consts.push_back(val);
+        origin_is_const.push_back(true);
         canon += std::to_string(val);
       } else {
         fail(tp.loc, "class template parameter must be 'type', 'vatypes', or 'const'");
@@ -2119,6 +2208,10 @@ private:
     sem_type st;
     st.kind = sem_type_kind::class_t;
     st.name = canon;
+    st.tmpl_origin_name = te->name;
+    st.tmpl_origin_types = std::move(origin_types);
+    st.tmpl_origin_consts = std::move(origin_consts);
+    st.tmpl_origin_is_const = std::move(origin_is_const);
     st.abi_profile = tmpl->abi_profile;
     st.has_explicit_abi = tmpl->has_explicit_abi;
     uint32_t tid = static_cast<uint32_t>(res_.types.size());
@@ -2424,6 +2517,14 @@ private:
       return intern_runtime_iface_type(it->second, te->is_mut ? TA_OWN_MUT_BORROW : TA_OWN_BORROW);
     }
 
+    if (te->kind == type_expr_kind::infer_type_param) {
+      if (eff_ct_types && eff_ct_types->count(te->name)) {
+        return eff_ct_types->at(te->name);
+      }
+      fail(te->loc, "unresolved inferred type parameter '" + te->name + "'");
+      return tid_unit_;
+    }
+
     if (te->kind == type_expr_kind::ref_t && te->args.size() == 1) {
       uint32_t elem_tid = resolve_type(te->args[0].get(), self_class, param_types, depth + 1,
                                        local_types, local_usings, eff_ct_types, eff_ct_consts);
@@ -2519,10 +2620,11 @@ private:
   // ---- Library (.taexp) & Source Module (`import mod`) Loaders ----
 
   bool load_library_import(const import_decl &imp) {
+    const std::string want_blk = imp.block.empty() ? "v1" : imp.block;
     const imported_export_input *found = nullptr;
     if (ctx_.library_exports) {
       for (const auto &e : *ctx_.library_exports) {
-        if (e.lib_name == imp.primary && e.block_name == imp.block) {
+        if (e.lib_name == imp.primary && e.block_name == want_blk) {
           found = &e;
           break;
         }
@@ -2530,7 +2632,7 @@ private:
     }
     if (!found) {
       fail(imp.loc, "missing .taexp export contract for library import '" +
-                    imp.primary + "::" + imp.block + "'");
+                    imp.primary + "::" + want_blk + "'");
       return false;
     }
 
@@ -2754,7 +2856,7 @@ private:
       sf.is_extern = true;
       sf.is_lib_import = true;
       sf.import_alias = alias;
-      sf.import_block = imp.block;
+      sf.import_block = want_blk;
       std::memcpy(sf.import_api_hash.data(), view.exec_api_hash, TA_HASH_SIZE);
       sf.import_fn_idx = i;
       sf.import_fn_name = fname;
@@ -2784,13 +2886,22 @@ private:
   static std::string qual_in_source_mod(const std::string &alias,
                                         const std::string &exp_blk,
                                         const std::string &ns_pfx,
-                                        const std::string &name) {
+                                        const std::string &name,
+                                        const std::string &scope_filter = "") {
     // In code<->code source module imports, `export v1 { ... }` acts purely as a namespace!
-    std::string q = alias;
-    if (!exp_blk.empty()) q += "::" + exp_blk;
-    if (!ns_pfx.empty()) q += "::" + ns_pfx;
-    q += "::" + name;
-    return q;
+    // When `import core/math::v1 as m` or `import core/math::detail as d` selects a scope,
+    // strip the selected prefix so `m::add` / `d::helper` resolves directly.
+    std::string full;
+    if (!exp_blk.empty()) full += exp_blk + "::";
+    if (!ns_pfx.empty()) full += ns_pfx + "::";
+    full += name;
+    if (!scope_filter.empty()) {
+      std::string pfx = scope_filter + "::";
+      if (full.rfind(pfx, 0) == 0) {
+        return alias + "::" + full.substr(pfx.size());
+      }
+    }
+    return alias + "::" + full;
   }
 
   bool load_source_module_import(const import_decl &imp) {
@@ -2823,14 +2934,14 @@ private:
       if (!u.export_block.empty()) {
         mod_usings[u.export_block + "::" + local] = u.target.get();
       }
-      std::string qname = qual_in_source_mod(alias, u.export_block, u.ns_prefix, u.alias);
+      std::string qname = qual_in_source_mod(alias, u.export_block, u.ns_prefix, u.alias, imp.block);
       using_map_[qname] = u.target.get();
     }
 
     // 2. Pre-register classes
     for (const auto &c : mast.classes) {
       std::string local = c.ns_prefix.empty() ? c.name : (c.ns_prefix + "::" + c.name);
-      std::string qname = qual_in_source_mod(alias, c.export_block, c.ns_prefix, c.name);
+      std::string qname = qual_in_source_mod(alias, c.export_block, c.ns_prefix, c.name, imp.block);
       sem_type st;
       st.kind = sem_type_kind::class_t;
       st.name = qname;
@@ -2916,7 +3027,7 @@ private:
       std::string local = iface.ns_prefix.empty() ? iface.name : (iface.ns_prefix + "::" + iface.name);
       std::set<std::string> vis;
       if (!flatten_mod_iface(flatten_mod_iface, local, vis)) return false;
-      std::string qname = qual_in_source_mod(alias, iface.export_block, iface.ns_prefix, iface.name);
+      std::string qname = qual_in_source_mod(alias, iface.export_block, iface.ns_prefix, iface.name, imp.block);
       flat_ifaces_[qname] = mod_flat_ifaces[local];
       flat_ifaces_[qname].name = qname;
       register_sem_iface(qname, flat_ifaces_[qname], "", "");
@@ -2948,7 +3059,7 @@ private:
     // Helper to register external function / method from imported source module
     auto reg_extern_fn = [&](const fn_decl &f, const std::string &local_owner) -> bool {
       if (is_template_fn(f)) {
-        std::string qname = qual_in_source_mod(alias, f.export_block, f.ns_prefix, f.name);
+        std::string qname = qual_in_source_mod(alias, f.export_block, f.ns_prefix, f.name, imp.block);
         generic_overloads_[qname].push_back(&f);
         return true;
       }
@@ -2956,7 +3067,7 @@ private:
       sf.is_extern = true;
       sf.body = nullptr;
       if (local_owner.empty()) {
-        sf.source_name = qual_in_source_mod(alias, f.export_block, f.ns_prefix, f.name);
+        sf.source_name = qual_in_source_mod(alias, f.export_block, f.ns_prefix, f.name, imp.block);
         sf.elf_symbol = make_fn_elf_sym(mast.module_name, f.export_block, f.ns_prefix, "", f.name);
       } else {
         auto qit = mod_class_to_qual.find(local_owner);
@@ -2975,7 +3086,7 @@ private:
       for (const auto &p : f.params) {
         uint32_t pt = resolve_type(p.type.get(), local_owner, &pmap, 0, &mod_types, &mod_usings);
         if (!ok()) return false;
-        sf.params.push_back({p.name, pt, p.is_mut, p.is_copy, p.is_move, p.is_this});
+        sf.params.push_back({p.name, pt, p.is_mut, p.is_copy, p.is_move, p.is_this, p.default_expr.get()});
         pmap[p.name] = pt;
       }
       sf.ret_type_id = resolve_type(f.ret_type.get(), local_owner, &pmap, 0, &mod_types, &mod_usings);
@@ -3367,10 +3478,138 @@ private:
     return false;
   }
 
+  bool has_infer_pattern(const type_expr *te) const {
+    if (!te) return false;
+    if (te->kind == type_expr_kind::infer_type_param) return true;
+    for (const auto &a : te->args) {
+      if (has_infer_pattern(a.get())) return true;
+    }
+    for (const auto &ea : te->expr_args) {
+      if (ea && ea->kind == expr_kind::infer_const_param) return true;
+    }
+    for (const auto &aa : te->app_args) {
+      if (!aa.is_expr && has_infer_pattern(aa.type.get())) return true;
+      if (aa.is_expr && aa.expr_val && aa.expr_val->kind == expr_kind::infer_const_param) return true;
+    }
+    if (te->fn_ret_type && has_infer_pattern(te->fn_ret_type.get())) return true;
+    return false;
+  }
+
+  bool match_type_pattern(const type_expr *pat, uint32_t actual_tid,
+                          std::unordered_map<std::string, uint32_t> &ct_types,
+                          std::unordered_map<std::string, ct_const_val> &ct_consts,
+                          source_loc loc) {
+    if (!pat) return false;
+    if (pat->kind == type_expr_kind::infer_type_param) {
+      auto it = ct_types.find(pat->name);
+      if (it != ct_types.end()) {
+        if (it->second != actual_tid) {
+          fail(loc, "conflicting inferred types for '" + pat->name + "': " +
+                    res_.types[it->second].name + " vs " + res_.types[actual_tid].name);
+          return false;
+        }
+        return true;
+      }
+      ct_types[pat->name] = actual_tid;
+      return true;
+    }
+    const auto &at = res_.types[actual_tid];
+    if (pat->kind == type_expr_kind::view && pat->args.size() == 1) {
+      if (at.kind != sem_type_kind::view_t) return false;
+      if (pat->is_mut && !at.is_mut_view) return false;
+      return match_type_pattern(pat->args[0].get(), at.elem_type_id, ct_types, ct_consts, loc);
+    }
+    if (pat->kind == type_expr_kind::ref_t && pat->args.size() == 1) {
+      if (at.kind == sem_type_kind::ref_t) {
+        if (pat->is_mut && !at.is_mut_ref) return false;
+        return match_type_pattern(pat->args[0].get(), at.elem_type_id, ct_types, ct_consts, loc);
+      }
+      return match_type_pattern(pat->args[0].get(), actual_tid, ct_types, ct_consts, loc);
+    }
+    if (pat->kind == type_expr_kind::array && pat->args.size() == 1 && pat->expr_args.size() == 1) {
+      if (at.kind != sem_type_kind::array_t) return false;
+      if (!match_type_pattern(pat->args[0].get(), at.elem_type_id, ct_types, ct_consts, loc)) return false;
+      const expr *le = pat->expr_args[0].get();
+      if (le && le->kind == expr_kind::infer_const_param) {
+        uint32_t ctid = resolve_type(le->target_type.get(), "", nullptr, 0, nullptr, nullptr, &ct_types, &ct_consts);
+        if (!ok()) return false;
+        int64_t val = static_cast<int64_t>(at.array_len);
+        auto cit = ct_consts.find(le->text);
+        if (cit != ct_consts.end()) {
+          if (cit->second.int_val != val) {
+            fail(loc, "conflicting inferred constant for '" + le->text + "'");
+            return false;
+          }
+          return true;
+        }
+        ct_consts[le->text] = {ctid, val, 0.0, val != 0};
+        return true;
+      }
+      int64_t exp_len = 0;
+      if (!eval_static_int_expr(le, &ct_consts, exp_len)) return false;
+      return static_cast<uint64_t>(exp_len) == at.array_len;
+    }
+    if (pat->kind == type_expr_kind::unique && pat->args.size() == 1) {
+      if (at.kind != sem_type_kind::unique_t) return false;
+      return match_type_pattern(pat->args[0].get(), at.elem_type_id, ct_types, ct_consts, loc);
+    }
+    if (pat->kind == type_expr_kind::shared && pat->args.size() == 1) {
+      if (at.kind != sem_type_kind::shared_t) return false;
+      return match_type_pattern(pat->args[0].get(), at.elem_type_id, ct_types, ct_consts, loc);
+    }
+    if (pat->kind == type_expr_kind::tuple) {
+      if (at.kind != sem_type_kind::tuple_t || at.fields.size() != pat->args.size()) return false;
+      for (size_t i = 0; i < pat->args.size(); ++i) {
+        if (!match_type_pattern(pat->args[i].get(), at.fields[i].type_id, ct_types, ct_consts, loc)) return false;
+      }
+      return true;
+    }
+    if (pat->kind == type_expr_kind::variant) {
+      if (at.kind != sem_type_kind::variant_t || at.variant_alts.size() != pat->args.size()) return false;
+      for (size_t i = 0; i < pat->args.size(); ++i) {
+        if (!match_type_pattern(pat->args[i].get(), at.variant_alts[i], ct_types, ct_consts, loc)) return false;
+      }
+      return true;
+    }
+    if (pat->kind == type_expr_kind::applied) {
+      if (at.kind != sem_type_kind::class_t || at.tmpl_origin_name != pat->name) return false;
+      if (pat->app_args.size() > at.tmpl_origin_is_const.size()) return false;
+      for (size_t i = 0; i < pat->app_args.size(); ++i) {
+        const auto &aa = pat->app_args[i];
+        if (at.tmpl_origin_is_const[i]) {
+          if (!aa.is_expr || !aa.expr_val) return false;
+          if (aa.expr_val->kind == expr_kind::infer_const_param) {
+            uint32_t ctid = resolve_type(aa.expr_val->target_type.get(), "", nullptr, 0, nullptr, nullptr, &ct_types, &ct_consts);
+            if (!ok()) return false;
+            int64_t val = at.tmpl_origin_consts[i];
+            auto cit = ct_consts.find(aa.expr_val->text);
+            if (cit != ct_consts.end()) {
+              if (cit->second.int_val != val) return false;
+            } else {
+              ct_consts[aa.expr_val->text] = {ctid, val, 0.0, val != 0};
+            }
+          } else {
+            int64_t ev = 0;
+            if (!eval_static_int_expr(aa.expr_val.get(), &ct_consts, ev)) return false;
+            if (ev != at.tmpl_origin_consts[i]) return false;
+          }
+        } else {
+          if (aa.is_expr || !aa.type) return false;
+          if (!match_type_pattern(aa.type.get(), at.tmpl_origin_types[i], ct_types, ct_consts, loc)) return false;
+        }
+      }
+      return true;
+    }
+    uint32_t exp_tid = resolve_type(pat, "", nullptr, 0, nullptr, nullptr, &ct_types, &ct_consts);
+    if (!ok()) return false;
+    return types_assignable(actual_tid, exp_tid);
+  }
+
   bool is_template_fn(const fn_decl &f) const {
     for (const auto &p : f.params) {
       if (p.is_type_param || p.is_const || p.is_vaargs || p.is_vatypes) return true;
       if (is_iface_constraint_type(p.type.get())) return true;
+      if (has_infer_pattern(p.type.get())) return true;
     }
     return false;
   }
@@ -3397,6 +3636,7 @@ private:
         ci.param_is_mut.push_back(p.is_mut);
         ci.param_is_copy.push_back(p.is_copy);
         ci.param_is_move.push_back(p.is_move);
+        ci.param_defaults.push_back(p.default_expr);
       }
       if (f.is_defaulted) {
         if (!ci.param_types.empty() || ci.returns_error) {
@@ -3536,7 +3776,7 @@ private:
       uint32_t pt = resolve_type(p.type.get(), owner_class, &pmap, 0, nullptr, nullptr,
                                  &ct_types, &ct_consts);
       if (!ok()) return false;
-      sf.params.push_back({p.name, pt, p.is_mut, p.is_copy, p.is_move, p.is_this});
+      sf.params.push_back({p.name, pt, p.is_mut, p.is_copy, p.is_move, p.is_this, p.default_expr.get()});
       pmap[p.name] = pt;
     }
     sf.ret_type_id = resolve_type(f.ret_type.get(), owner_class, &pmap, 0, nullptr, nullptr,
@@ -3647,7 +3887,7 @@ private:
       for (const auto &p : f.params) {
         uint32_t pt = resolve_type(p.type.get(), cname, &pmap);
         if (!ok()) return false;
-        op.params.push_back({p.name, pt, p.is_mut, p.is_copy, p.is_move, p.is_this});
+        op.params.push_back({p.name, pt, p.is_mut, p.is_copy, p.is_move, p.is_this, p.default_expr.get()});
         pmap[p.name] = pt;
       }
       op.ret_type_id = resolve_type(f.ret_type.get(), cname, &pmap);
@@ -3702,7 +3942,7 @@ private:
     for (const auto &p : f.params) {
       uint32_t pt = resolve_type(p.type.get(), owner_class, &pmap);
       if (!ok()) return false;
-      sf.params.push_back({p.name, pt, p.is_mut, p.is_copy, p.is_move, p.is_this});
+      sf.params.push_back({p.name, pt, p.is_mut, p.is_copy, p.is_move, p.is_this, p.default_expr.get()});
       pmap[p.name] = pt;
     }
     sf.ret_type_id = resolve_type(f.ret_type.get(), owner_class, &pmap);
@@ -5099,7 +5339,52 @@ private:
     return tid_unit_;
   }
 
-  // Multi-pass template function instantiation supporting arbitrary parameter ordering + vaargs/vatypes!
+  struct expanded_call_arg {
+    bool is_spread = false;
+    uint32_t elem_idx = 0;
+    uint32_t spread_field = 0;
+    uint32_t spread_tid = 0;
+    const expr *ast_expr = nullptr;
+  };
+
+  bool expand_call_args(const expr *call_e, std::vector<expanded_call_arg> &out, bool &used_spread) {
+    out.clear();
+    used_spread = false;
+    for (size_t i = 0; i < call_e->elems.size(); ++i) {
+      const expr *ae = call_e->elems[i].get();
+      if (ae->kind == expr_kind::spread) {
+        used_spread = true;
+        expr_info si = check_expr(ae->lhs.get(), UINT32_MAX);
+        if (!ok()) return false;
+        const auto &tt = res_.types[si.type_id];
+        if (tt.kind != sem_type_kind::tuple_t) {
+          fail(ae->loc, "spread '...' requires a tuple expression, got " + tt.name);
+          return false;
+        }
+        record_expr(ae, si);
+        for (size_t fi = 0; fi < tt.fields.size(); ++fi) {
+          out.push_back({true, static_cast<uint32_t>(i), static_cast<uint32_t>(fi),
+                         tt.fields[fi].type_id, ae->lhs.get()});
+        }
+      } else {
+        out.push_back({false, static_cast<uint32_t>(i), 0, 0, ae});
+      }
+    }
+    return true;
+  }
+
+  expr_info check_default_arg_expr(const expr *def_e, uint32_t expected_tid) {
+    auto saved_scopes = std::move(scopes_);
+    scopes_.clear();
+    scopes_.emplace_back();
+    expr_info di = check_expr(def_e, expected_tid);
+    scopes_ = std::move(saved_scopes);
+    return di;
+  }
+
+  // Multi-pass template function instantiation supporting arbitrary parameter ordering,
+  // nested type/const inference (`view(T : type)`, `array(T : type, N : const usize)`),
+  // default parameter values, tuple spread (`...tup`), and vaargs/vatypes!
   bool instantiate_and_check_template_call(const fn_decl &tmpl, const std::string &cname,
                                            const expr *call_expr, uint32_t expected_tid,
                                            expr_info &out_ei) {
@@ -5107,23 +5392,34 @@ private:
       fail(call_expr->loc, "pure function cannot call non-pure template function '" + cname + "'");
       return false;
     }
+    std::vector<expanded_call_arg> eargs;
+    bool used_spread = false;
+    if (!expand_call_args(call_expr, eargs, used_spread)) return false;
+
     int va_idx = -1;
     for (size_t i = 0; i < tmpl.params.size(); ++i) {
       if (tmpl.params[i].is_vaargs || tmpl.params[i].is_vatypes) va_idx = static_cast<int>(i);
     }
+    size_t min_req = tmpl.params.size();
     if (va_idx < 0) {
-      if (call_expr->elems.size() != tmpl.params.size()) {
+      while (min_req > 0 &&
+             (tmpl.params[min_req - 1].default_expr != nullptr ||
+              tmpl.params[min_req - 1].default_type != nullptr)) {
+        min_req--;
+      }
+      if (eargs.size() < min_req || eargs.size() > tmpl.params.size()) {
         fail(call_expr->loc, "wrong argument count calling template '" + cname + "'");
         return false;
       }
     } else {
-      if (call_expr->elems.size() + 1 < tmpl.params.size()) {
+      if (eargs.size() + 1 < tmpl.params.size()) {
         fail(call_expr->loc, "too few arguments calling variadic template '" + cname + "'");
         return false;
       }
     }
 
-    size_t va_cnt = (va_idx >= 0) ? (call_expr->elems.size() - (tmpl.params.size() - 1)) : 0;
+    bool used_default = (va_idx < 0 && eargs.size() < tmpl.params.size());
+    size_t va_cnt = (va_idx >= 0) ? (eargs.size() - (tmpl.params.size() - 1)) : 0;
     std::vector<size_t> arg_start(tmpl.params.size(), 0);
     std::vector<size_t> arg_cnt(tmpl.params.size(), 1);
     size_t pos = 0;
@@ -5139,16 +5435,19 @@ private:
     std::vector<bool> arg_checked(tmpl.params.size(), false);
     std::vector<uint32_t> rt_indices;
     std::vector<bool> rt_is_mut;
+    std::vector<call_arg_source> call_srcs;
+    std::vector<call_arg_source> va_srcs;
     std::string key = (tmpl.ns_prefix.empty() ? tmpl.name : (tmpl.ns_prefix + "::" + tmpl.name)) +
                       "#T" + std::to_string(reinterpret_cast<uintptr_t>(&tmpl)) + "#";
 
     // Pass 1: Bind all `type`, `vatypes`, and `const` parameters regardless of position
     for (size_t i = 0; i < tmpl.params.size(); ++i) {
       const auto &p = tmpl.params[i];
+      bool has_arg = (arg_start[i] < eargs.size());
       if (p.is_vatypes) {
         std::vector<uint32_t> vtids;
         for (size_t k = 0; k < arg_cnt[i]; ++k) {
-          uint32_t tid = resolve_expr_as_type(call_expr->elems[arg_start[i] + k].get());
+          uint32_t tid = resolve_expr_as_type(eargs[arg_start[i] + k].ast_expr);
           if (!ok()) return false;
           vtids.push_back(tid);
         }
@@ -5157,7 +5456,10 @@ private:
         arg_checked[i] = true;
         key += "VT" + std::to_string(tt_tid) + ",";
       } else if (p.is_type_param) {
-        uint32_t tid = resolve_expr_as_type(call_expr->elems[arg_start[i]].get());
+        uint32_t tid = has_arg
+                           ? resolve_expr_as_type(eargs[arg_start[i]].ast_expr)
+                           : resolve_type(p.default_type.get(), "", &param_types, 0, nullptr, nullptr,
+                                          &ct_types, &ct_consts);
         if (!ok()) return false;
         ct_types[p.name] = tid;
         arg_checked[i] = true;
@@ -5168,8 +5470,8 @@ private:
           c_exp = resolve_type(p.type.get(), "", &param_types, 0, nullptr, nullptr, &ct_types, &ct_consts);
           if (!ok()) return false;
         }
-        const expr *ce = call_expr->elems[arg_start[i]].get();
-        expr_info ai = check_expr(ce, c_exp);
+        const expr *ce = has_arg ? eargs[arg_start[i]].ast_expr : p.default_expr.get();
+        expr_info ai = has_arg ? check_expr(ce, c_exp) : check_default_arg_expr(ce, c_exp);
         if (!ok()) return false;
         if (c_exp != UINT32_MAX && ai.type_id != c_exp) {
           fail(ce->loc, "const parameter '" + p.name + "' type mismatch");
@@ -5187,29 +5489,86 @@ private:
       }
     }
 
-    // Pass 2: Deduce concrete types for non-variadic `any` and interface-constrained parameters
+    // Pass 2: Deduce concrete types for nested infer patterns (`view(T : type)`, `array(T : type, N : const usize)`, ...)
+    // and `any` / interface-constrained parameters
     for (size_t i = 0; i < tmpl.params.size(); ++i) {
       const auto &p = tmpl.params[i];
       if (arg_checked[i] || p.is_vaargs) continue;
+      bool has_arg = (arg_start[i] < eargs.size());
+      if (has_infer_pattern(p.type.get())) {
+        if (!has_arg) {
+          fail(call_expr->loc, "cannot omit parameter '" + p.name + "' with nested type inference");
+          return false;
+        }
+        const auto &ea = eargs[arg_start[i]];
+        uint32_t act_tid = 0;
+        if (ea.is_spread) {
+          act_tid = ea.spread_tid;
+        } else {
+          expr_info ai = check_expr(ea.ast_expr, UINT32_MAX);
+          if (!ok()) return false;
+          act_tid = ai.type_id;
+        }
+        if (!match_type_pattern(p.type.get(), act_tid, ct_types, ct_consts, ea.ast_expr->loc)) {
+          if (ok()) {
+            fail(ea.ast_expr->loc, "argument of type '" + res_.types[act_tid].name +
+                                   "' does not match pattern for parameter '" + p.name + "'");
+          }
+          return false;
+        }
+        uint32_t pt = resolve_type(p.type.get(), "", &param_types, 0, nullptr, nullptr, &ct_types, &ct_consts);
+        if (!ok()) return false;
+        if (!ea.is_spread) {
+          if (p.is_mut && !p.is_copy && !check_lvalue_mutable(ea.ast_expr)) return false;
+          sem_param tmp_p{p.name, pt, p.is_mut, p.is_copy, p.is_move, p.is_this, p.default_expr.get()};
+          if (!param_passed_by_ptr(tmp_p, res_.types[pt], false)) {
+            if (!prepare_assignment_coercion(ea.ast_expr, act_tid, pt)) return false;
+          }
+        }
+        param_types[p.name] = pt;
+        arg_checked[i] = true;
+        continue;
+      }
       if (is_iface_constraint_type(p.type.get())) {
         uint32_t hint = UINT32_MAX;
         if (tmpl.ret_type && tmpl.ret_type->kind == type_expr_kind::as_param &&
             tmpl.ret_type->name == p.name) {
           hint = expected_tid;
         }
-        const expr *ae = call_expr->elems[arg_start[i]].get();
-        expr_info ai = check_expr(ae, hint);
-        if (!ok()) return false;
-        if (!type_satisfies_constraint(ai.type_id, p.type.get(), &ct_types, &ct_consts)) {
-          fail(ae->loc,
-               "type '" + res_.types[ai.type_id].name + "' does not satisfy constraint for parameter '" + p.name + "'");
+        uint32_t act_tid = 0;
+        const expr *ae_loc = call_expr;
+        if (has_arg && eargs[arg_start[i]].is_spread) {
+          act_tid = eargs[arg_start[i]].spread_tid;
+          ae_loc = eargs[arg_start[i]].ast_expr;
+        } else {
+          const expr *ae = has_arg ? eargs[arg_start[i]].ast_expr : p.default_expr.get();
+          ae_loc = ae;
+          expr_info ai = has_arg ? check_expr(ae, hint) : check_default_arg_expr(ae, hint);
+          if (!ok()) return false;
+          act_tid = ai.type_id;
+          if (has_arg && p.is_mut && !p.is_copy && !check_lvalue_mutable(ae)) return false;
+          if (has_arg && p.is_move && !check_value_consumed(ae, ai.type_id)) return false;
+        }
+        if (!type_satisfies_constraint(act_tid, p.type.get(), &ct_types, &ct_consts)) {
+          fail(ae_loc->loc,
+               "type '" + res_.types[act_tid].name + "' does not satisfy constraint for parameter '" + p.name + "'");
           return false;
         }
-        if (p.is_mut && !check_lvalue_mutable(ae)) return false;
-        if (p.is_move && !check_value_consumed(ae, ai.type_id)) return false;
-        param_types[p.name] = ai.type_id;
+        param_types[p.name] = act_tid;
         arg_checked[i] = true;
       }
+    }
+
+    // Include inferred ct_types / ct_consts deterministically in specialization key
+    {
+      std::vector<std::string> tnames;
+      for (const auto &[k, _] : ct_types) tnames.push_back(k);
+      std::sort(tnames.begin(), tnames.end());
+      for (const auto &k : tnames) key += "IT:" + k + "=" + std::to_string(ct_types.at(k)) + ",";
+      std::vector<std::string> cnames;
+      for (const auto &[k, _] : ct_consts) cnames.push_back(k);
+      std::sort(cnames.begin(), cnames.end());
+      for (const auto &k : cnames) key += "IC:" + k + "=" + std::to_string(ct_consts.at(k).int_val) + ",";
     }
 
     // Pass 3: Resolve and check remaining runtime parameters (including `vaargs`!)
@@ -5226,24 +5585,39 @@ private:
         }
         std::vector<uint32_t> elem_tids;
         for (size_t k = 0; k < arg_cnt[i]; ++k) {
-          const expr *ae = call_expr->elems[arg_start[i] + k].get();
-          expr_info ai = check_expr(ae, is_constraint ? UINT32_MAX : fixed_pt);
-          if (!ok()) return false;
-          if (is_constraint) {
-            if (!type_satisfies_constraint(ai.type_id, p.type.get(), &ct_types, &ct_consts)) {
-              fail(ae->loc, "vaargs element '" + res_.types[ai.type_id].name +
-                            "' does not satisfy constraint for '" + p.name + "'");
-              return false;
-            }
-            elem_tids.push_back(ai.type_id);
+          const auto &ea = eargs[arg_start[i] + k];
+          uint32_t act_tid = 0;
+          if (ea.is_spread) {
+            act_tid = ea.spread_tid;
           } else {
-            if (!types_assignable(ai.type_id, fixed_pt)) {
-              fail(ae->loc, "vaargs element type mismatch for '" + p.name +
-                            "': expected " + res_.types[fixed_pt].name +
-                            ", got " + res_.types[ai.type_id].name);
+            expr_info ai = check_expr(ea.ast_expr, is_constraint ? UINT32_MAX : fixed_pt);
+            if (!ok()) return false;
+            act_tid = ai.type_id;
+          }
+          uint32_t elem_dst = 0;
+          if (is_constraint) {
+            if (!type_satisfies_constraint(act_tid, p.type.get(), &ct_types, &ct_consts)) {
+              fail(ea.ast_expr->loc, "vaargs element '" + res_.types[act_tid].name +
+                                     "' does not satisfy constraint for '" + p.name + "'");
               return false;
             }
-            elem_tids.push_back(fixed_pt);
+            elem_dst = act_tid;
+          } else {
+            if (!types_assignable(act_tid, fixed_pt)) {
+              fail(ea.ast_expr->loc, "vaargs element type mismatch for '" + p.name +
+                                     "': expected " + res_.types[fixed_pt].name +
+                                     ", got " + res_.types[act_tid].name);
+              return false;
+            }
+            elem_dst = fixed_pt;
+          }
+          elem_tids.push_back(elem_dst);
+          if (ea.is_spread) {
+            va_srcs.push_back({call_arg_source::kind_t::spread_field, ea.elem_idx, ea.spread_field,
+                               act_tid, nullptr, false});
+          } else {
+            va_srcs.push_back({call_arg_source::kind_t::expr_arg, ea.elem_idx, 0,
+                               act_tid, nullptr, false});
           }
         }
         va_tuple_tid = intern_tuple_type(elem_tids);
@@ -5254,17 +5628,31 @@ private:
 
       uint32_t pt = resolve_type(p.type.get(), "", &param_types, 0, nullptr, nullptr, &ct_types, &ct_consts);
       if (!ok()) return false;
-      const expr *ae = call_expr->elems[arg_start[i]].get();
-      expr_info ai = check_expr(ae, pt);
-      if (!ok()) return false;
-      if (!types_assignable(ai.type_id, pt)) {
-        fail(ae->loc,
-             "argument type mismatch for parameter '" + p.name + "' calling '" + cname +
-             "': expected " + res_.types[pt].name + ", got " + res_.types[ai.type_id].name);
-        return false;
+      bool has_arg = (arg_start[i] < eargs.size());
+      if (has_arg && eargs[arg_start[i]].is_spread) {
+        const auto &ea = eargs[arg_start[i]];
+        if (!types_assignable(ea.spread_tid, pt)) {
+          fail(ea.ast_expr->loc,
+               "spread argument type mismatch for parameter '" + p.name + "' calling '" + cname +
+               "': expected " + res_.types[pt].name + ", got " + res_.types[ea.spread_tid].name);
+          return false;
+        }
+      } else {
+        const expr *ae = has_arg ? eargs[arg_start[i]].ast_expr : p.default_expr.get();
+        expr_info ai = has_arg ? check_expr(ae, pt) : check_default_arg_expr(ae, pt);
+        if (!ok()) return false;
+        if (!types_assignable(ai.type_id, pt)) {
+          fail(ae->loc,
+               "argument type mismatch for parameter '" + p.name + "' calling '" + cname +
+               "': expected " + res_.types[pt].name + ", got " + res_.types[ai.type_id].name);
+          return false;
+        }
+        if (has_arg && p.is_mut && !p.is_copy && !check_lvalue_mutable(ae)) return false;
+        sem_param tmp_p{p.name, pt, p.is_mut, p.is_copy, p.is_move, p.is_this, p.default_expr.get()};
+        if (has_arg && !param_passed_by_ptr(tmp_p, res_.types[pt], false)) {
+          if (!prepare_assignment_coercion(ae, ai.type_id, pt)) return false;
+        }
       }
-      if (p.is_mut && !check_lvalue_mutable(ae)) return false;
-      if (p.is_move && !check_value_consumed(ae, ai.type_id)) return false;
       param_types[p.name] = pt;
       arg_checked[i] = true;
     }
@@ -5282,13 +5670,25 @@ private:
         out_ei.va_tuple_tid = va_tuple_tid;
         rt_indices.push_back(UINT32_MAX); // sentinel: packed from va_arg_start..
         rt_is_mut.push_back(false);
+        call_srcs.push_back({call_arg_source::kind_t::va_pack, UINT32_MAX, 0, va_tuple_tid, nullptr, false});
       } else {
-        sem_param tmp_p{p.name, pt, p.is_mut, p.is_copy, p.is_move, p.is_this};
+        sem_param tmp_p{p.name, pt, p.is_mut, p.is_copy, p.is_move, p.is_this, p.default_expr.get()};
         bool by_ptr = param_passed_by_ptr(tmp_p, res_.types[pt], false);
-        rt_indices.push_back(static_cast<uint32_t>(arg_start[i]));
+        bool has_arg = (arg_start[i] < eargs.size());
+        rt_indices.push_back(has_arg ? eargs[arg_start[i]].elem_idx : UINT32_MAX);
         rt_is_mut.push_back(by_ptr);
+        if (!has_arg) {
+          call_srcs.push_back({call_arg_source::kind_t::default_arg, UINT32_MAX, 0, pt, p.default_expr.get(), by_ptr});
+        } else if (eargs[arg_start[i]].is_spread) {
+          const auto &ea = eargs[arg_start[i]];
+          call_srcs.push_back({call_arg_source::kind_t::spread_field, ea.elem_idx, ea.spread_field,
+                               ea.spread_tid, nullptr, by_ptr});
+        } else {
+          call_srcs.push_back({call_arg_source::kind_t::expr_arg, eargs[arg_start[i]].elem_idx, 0,
+                               pt, nullptr, by_ptr});
+        }
       }
-      rt_params.push_back({p.name, pt, p.is_mut, p.is_copy, p.is_move, p.is_this});
+      rt_params.push_back({p.name, pt, p.is_mut, p.is_copy, p.is_move, p.is_this, p.default_expr.get()});
       key += "P" + std::to_string(pt) + ",";
     }
 
@@ -5321,6 +5721,10 @@ private:
     out_ei.resolved_symbol = res_.functions[mono_idx].elf_symbol;
     out_ei.runtime_arg_indices = std::move(rt_indices);
     out_ei.runtime_arg_is_mut = std::move(rt_is_mut);
+    if (used_spread || used_default) {
+      out_ei.call_args = std::move(call_srcs);
+      out_ei.va_pack_elems = std::move(va_srcs);
+    }
     return true;
   }
 
@@ -5370,21 +5774,39 @@ private:
 
   bool probe_concrete_overload(size_t fn_idx, const expr *call_expr, overload_candidate &out_cand) {
     const auto sf = res_.functions[fn_idx];
-    if (call_expr->elems.size() != sf.params.size()) return false;
     std::string saved_err = res_.error;
     auto saved_scopes = scopes_;
+    std::vector<expanded_call_arg> eargs;
+    bool used_spread = false;
+    if (!expand_call_args(call_expr, eargs, used_spread)) {
+      res_.error = std::move(saved_err);
+      scopes_ = std::move(saved_scopes);
+      return false;
+    }
+    size_t min_req = sf.params.size();
+    while (min_req > 0 && sf.params[min_req - 1].default_expr != nullptr) min_req--;
+    if (eargs.size() < min_req || eargs.size() > sf.params.size()) {
+      res_.error = std::move(saved_err);
+      scopes_ = std::move(saved_scopes);
+      return false;
+    }
     overload_candidate cand;
     cand.is_template = false;
     cand.concrete_idx = fn_idx;
-    cand.arg_ranks.resize(call_expr->elems.size());
+    cand.arg_ranks.resize(eargs.size());
     bool viable = true;
-    for (size_t i = 0; i < call_expr->elems.size(); ++i) {
+    for (size_t i = 0; i < eargs.size(); ++i) {
       uint32_t pt = sf.params[i].type_id;
-      const expr *ae = call_expr->elems[i].get();
-      expr_info ai = check_expr(ae, pt);
-      if (!ok() || !types_assignable(ai.type_id, pt)) { viable = false; break; }
-      if (sf.params[i].is_mut && !check_lvalue_mutable(ae)) { viable = false; break; }
-      cand.arg_ranks[i] = {concrete_arg_tier(ae, ai.type_id, pt), ""};
+      if (eargs[i].is_spread) {
+        if (!types_assignable(eargs[i].spread_tid, pt)) { viable = false; break; }
+        cand.arg_ranks[i] = {eargs[i].spread_tid == pt ? 5 : 3, ""};
+      } else {
+        const expr *ae = eargs[i].ast_expr;
+        expr_info ai = check_expr(ae, pt);
+        if (!ok() || !types_assignable(ai.type_id, pt)) { viable = false; break; }
+        if (sf.params[i].is_mut && !sf.params[i].is_copy && !check_lvalue_mutable(ae)) { viable = false; break; }
+        cand.arg_ranks[i] = {concrete_arg_tier(ae, ai.type_id, pt), ""};
+      }
     }
     res_.error = std::move(saved_err);
     scopes_ = std::move(saved_scopes);
@@ -5395,17 +5817,40 @@ private:
 
   bool probe_template_overload(const fn_decl &tmpl, const expr *call_expr,
                                uint32_t expected_tid, overload_candidate &out_cand) {
+    std::string saved_err = res_.error;
+    auto saved_scopes = scopes_;
+    std::vector<expanded_call_arg> eargs;
+    bool used_spread = false;
+    if (!expand_call_args(call_expr, eargs, used_spread)) {
+      res_.error = std::move(saved_err);
+      scopes_ = std::move(saved_scopes);
+      return false;
+    }
     int va_idx = -1;
     for (size_t i = 0; i < tmpl.params.size(); ++i) {
       if (tmpl.params[i].is_vaargs || tmpl.params[i].is_vatypes) va_idx = static_cast<int>(i);
     }
     if (va_idx < 0) {
-      if (call_expr->elems.size() != tmpl.params.size()) return false;
+      size_t min_req = tmpl.params.size();
+      while (min_req > 0 &&
+             (tmpl.params[min_req - 1].default_expr != nullptr ||
+              tmpl.params[min_req - 1].default_type != nullptr)) {
+        min_req--;
+      }
+      if (eargs.size() < min_req || eargs.size() > tmpl.params.size()) {
+        res_.error = std::move(saved_err);
+        scopes_ = std::move(saved_scopes);
+        return false;
+      }
     } else {
-      if (call_expr->elems.size() + 1 < tmpl.params.size()) return false;
+      if (eargs.size() + 1 < tmpl.params.size()) {
+        res_.error = std::move(saved_err);
+        scopes_ = std::move(saved_scopes);
+        return false;
+      }
     }
 
-    size_t va_cnt = (va_idx >= 0) ? (call_expr->elems.size() - (tmpl.params.size() - 1)) : 0;
+    size_t va_cnt = (va_idx >= 0) ? (eargs.size() - (tmpl.params.size() - 1)) : 0;
     std::vector<size_t> arg_start(tmpl.params.size(), 0);
     std::vector<size_t> arg_cnt(tmpl.params.size(), 1);
     size_t pos = 0;
@@ -5415,8 +5860,6 @@ private:
       pos += arg_cnt[i];
     }
 
-    std::string saved_err = res_.error;
-    auto saved_scopes = scopes_;
     std::unordered_map<std::string, uint32_t> ct_types;
     std::unordered_map<std::string, ct_const_val> ct_consts;
     std::unordered_map<std::string, uint32_t> param_types;
@@ -5424,16 +5867,17 @@ private:
     overload_candidate cand;
     cand.is_template = true;
     cand.tmpl = &tmpl;
-    cand.arg_ranks.resize(call_expr->elems.size());
+    cand.arg_ranks.resize(eargs.size());
 
     bool viable = true;
     // Pass 1: type / vatypes / const
     for (size_t i = 0; i < tmpl.params.size() && viable; ++i) {
       const auto &p = tmpl.params[i];
+      bool has_arg = (arg_start[i] < eargs.size());
       if (p.is_vatypes) {
         std::vector<uint32_t> vtids;
         for (size_t k = 0; k < arg_cnt[i]; ++k) {
-          uint32_t tid = resolve_expr_as_type(call_expr->elems[arg_start[i] + k].get());
+          uint32_t tid = resolve_expr_as_type(eargs[arg_start[i] + k].ast_expr);
           if (!ok()) { viable = false; break; }
           vtids.push_back(tid);
           cand.arg_ranks[arg_start[i] + k] = {0, ""};
@@ -5442,19 +5886,22 @@ private:
         ct_types[p.name] = intern_tuple_type(vtids);
         arg_checked[i] = true;
       } else if (p.is_type_param) {
-        uint32_t tid = resolve_expr_as_type(call_expr->elems[arg_start[i]].get());
+        uint32_t tid = has_arg
+                           ? resolve_expr_as_type(eargs[arg_start[i]].ast_expr)
+                           : resolve_type(p.default_type.get(), "", &param_types, 0, nullptr, nullptr,
+                                          &ct_types, &ct_consts);
         if (!ok()) { viable = false; break; }
         ct_types[p.name] = tid;
         arg_checked[i] = true;
-        cand.arg_ranks[arg_start[i]] = {5, ""};
+        if (has_arg) cand.arg_ranks[arg_start[i]] = {5, ""};
       } else if (p.is_const) {
         uint32_t c_exp = UINT32_MAX;
         if (p.type && p.type->kind != type_expr_kind::any_t) {
           c_exp = resolve_type(p.type.get(), "", &param_types, 0, nullptr, nullptr, &ct_types, &ct_consts);
           if (!ok()) { viable = false; break; }
         }
-        const expr *ce = call_expr->elems[arg_start[i]].get();
-        expr_info ai = check_expr(ce, c_exp);
+        const expr *ce = has_arg ? eargs[arg_start[i]].ast_expr : p.default_expr.get();
+        expr_info ai = has_arg ? check_expr(ce, c_exp) : check_default_arg_expr(ce, c_exp);
         if (!ok() || (c_exp != UINT32_MAX && ai.type_id != c_exp) ||
             (!ai.is_const_int && !ai.is_const_float && !ai.is_const_bool)) {
           viable = false;
@@ -5462,40 +5909,76 @@ private:
         }
         ct_consts[p.name] = {ai.type_id, ai.const_int, ai.const_float, ai.const_bool};
         arg_checked[i] = true;
-        cand.arg_ranks[arg_start[i]] = {5, ""};
+        if (has_arg) cand.arg_ranks[arg_start[i]] = {5, ""};
       }
     }
 
-    // Pass 2: interface / number / any constraints
+    // Pass 2: nested infer patterns + interface / number / any constraints
     for (size_t i = 0; i < tmpl.params.size() && viable; ++i) {
       const auto &p = tmpl.params[i];
       if (arg_checked[i] || p.is_vaargs) continue;
+      bool has_arg = (arg_start[i] < eargs.size());
+      if (has_infer_pattern(p.type.get())) {
+        if (!has_arg) { viable = false; break; }
+        uint32_t act_tid = 0;
+        if (eargs[arg_start[i]].is_spread) {
+          act_tid = eargs[arg_start[i]].spread_tid;
+        } else {
+          expr_info ai = check_expr(eargs[arg_start[i]].ast_expr, UINT32_MAX);
+          if (!ok()) { viable = false; break; }
+          act_tid = ai.type_id;
+        }
+        if (!match_type_pattern(p.type.get(), act_tid, ct_types, ct_consts, eargs[arg_start[i]].ast_expr->loc)) {
+          viable = false;
+          break;
+        }
+        uint32_t pt = resolve_type(p.type.get(), "", &param_types, 0, nullptr, nullptr, &ct_types, &ct_consts);
+        if (!ok()) { viable = false; break; }
+        if (!eargs[arg_start[i]].is_spread && p.is_mut && !p.is_copy &&
+            !check_lvalue_mutable(eargs[arg_start[i]].ast_expr)) {
+          viable = false;
+          break;
+        }
+        param_types[p.name] = pt;
+        arg_checked[i] = true;
+        cand.arg_ranks[arg_start[i]] = {4, "", 0};
+        continue;
+      }
       if (is_iface_constraint_type(p.type.get())) {
         uint32_t hint = UINT32_MAX;
         if (tmpl.ret_type && tmpl.ret_type->kind == type_expr_kind::as_param &&
             tmpl.ret_type->name == p.name) {
           hint = expected_tid;
         }
-        const expr *ae = call_expr->elems[arg_start[i]].get();
-        expr_info ai = check_expr(ae, hint);
-        if (!ok() || !type_satisfies_constraint(ai.type_id, p.type.get(), &ct_types, &ct_consts)) {
+        uint32_t act_tid = 0;
+        if (has_arg && eargs[arg_start[i]].is_spread) {
+          act_tid = eargs[arg_start[i]].spread_tid;
+        } else {
+          const expr *ae = has_arg ? eargs[arg_start[i]].ast_expr : p.default_expr.get();
+          expr_info ai = has_arg ? check_expr(ae, hint) : check_default_arg_expr(ae, hint);
+          if (!ok()) { viable = false; break; }
+          act_tid = ai.type_id;
+          if (has_arg && p.is_mut && !p.is_copy && !check_lvalue_mutable(ae)) { viable = false; break; }
+        }
+        if (!type_satisfies_constraint(act_tid, p.type.get(), &ct_types, &ct_consts)) {
           viable = false;
           break;
         }
-        if (p.is_mut && !check_lvalue_mutable(ae)) { viable = false; break; }
-        param_types[p.name] = ai.type_id;
+        param_types[p.name] = act_tid;
         arg_checked[i] = true;
-        if (p.type->kind == type_expr_kind::any_t) {
-          cand.arg_ranks[arg_start[i]] = {1, "", 0};
-        } else if (p.type->kind == type_expr_kind::fn_any_t) {
-          cand.arg_ranks[arg_start[i]] = {1, "", 1};
-        } else if (p.type->kind == type_expr_kind::named && is_numeric_iface_name(p.type->name)) {
-          int sub = (p.type->name == "number") ? 0 : (p.type->name == "integral" ? 1 : 2);
-          cand.arg_ranks[arg_start[i]] = {2, "", sub};
-        } else {
-          std::string iname = resolve_iface_type_name(p.type.get(), &ct_types, &ct_consts);
-          if (!ok()) { viable = false; break; }
-          cand.arg_ranks[arg_start[i]] = {4, iname, 0};
+        if (has_arg) {
+          if (p.type->kind == type_expr_kind::any_t) {
+            cand.arg_ranks[arg_start[i]] = {1, "", 0};
+          } else if (p.type->kind == type_expr_kind::fn_any_t) {
+            cand.arg_ranks[arg_start[i]] = {1, "", 1};
+          } else if (p.type->kind == type_expr_kind::named && is_numeric_iface_name(p.type->name)) {
+            int sub = (p.type->name == "number") ? 0 : (p.type->name == "integral" ? 1 : 2);
+            cand.arg_ranks[arg_start[i]] = {2, "", sub};
+          } else {
+            std::string iname = resolve_iface_type_name(p.type.get(), &ct_types, &ct_consts);
+            if (!ok()) { viable = false; break; }
+            cand.arg_ranks[arg_start[i]] = {4, iname, 0};
+          }
         }
       }
     }
@@ -5513,17 +5996,23 @@ private:
         }
         std::vector<uint32_t> elem_tids;
         for (size_t k = 0; k < arg_cnt[i]; ++k) {
-          const expr *ae = call_expr->elems[arg_start[i] + k].get();
-          expr_info ai = check_expr(ae, is_constraint ? UINT32_MAX : fixed_pt);
-          if (!ok()) { viable = false; break; }
+          const auto &ea = eargs[arg_start[i] + k];
+          uint32_t atid = 0;
+          if (ea.is_spread) {
+            atid = ea.spread_tid;
+          } else {
+            expr_info ai = check_expr(ea.ast_expr, is_constraint ? UINT32_MAX : fixed_pt);
+            if (!ok()) { viable = false; break; }
+            atid = ai.type_id;
+          }
           if (is_constraint) {
-            if (!type_satisfies_constraint(ai.type_id, p.type.get(), &ct_types, &ct_consts)) {
+            if (!type_satisfies_constraint(atid, p.type.get(), &ct_types, &ct_consts)) {
               viable = false;
               break;
             }
-            elem_tids.push_back(ai.type_id);
+            elem_tids.push_back(atid);
           } else {
-            if (!types_assignable(ai.type_id, fixed_pt)) { viable = false; break; }
+            if (!types_assignable(atid, fixed_pt)) { viable = false; break; }
             elem_tids.push_back(fixed_pt);
           }
           cand.arg_ranks[arg_start[i] + k] = {0, ""};
@@ -5535,13 +6024,22 @@ private:
       }
       uint32_t pt = resolve_type(p.type.get(), "", &param_types, 0, nullptr, nullptr, &ct_types, &ct_consts);
       if (!ok()) { viable = false; break; }
-      const expr *ae = call_expr->elems[arg_start[i]].get();
-      expr_info ai = check_expr(ae, pt);
-      if (!ok() || !types_assignable(ai.type_id, pt)) { viable = false; break; }
-      if (p.is_mut && !check_lvalue_mutable(ae)) { viable = false; break; }
+      bool has_arg = (arg_cnt[i] == 1);
+      if (has_arg && eargs[arg_start[i]].is_spread) {
+        if (!types_assignable(eargs[arg_start[i]].spread_tid, pt)) { viable = false; break; }
+        cand.arg_ranks[arg_start[i]] = {eargs[arg_start[i]].spread_tid == pt ? 5 : 3, ""};
+      } else {
+        const expr *ae = has_arg ? eargs[arg_start[i]].ast_expr : p.default_expr.get();
+        if (!ae) { viable = false; break; }
+        expr_info ai = has_arg ? check_expr(ae, pt) : check_default_arg_expr(ae, pt);
+        if (!ok() || !types_assignable(ai.type_id, pt)) { viable = false; break; }
+        if (has_arg && p.is_mut && !p.is_copy && !check_lvalue_mutable(ae)) { viable = false; break; }
+        if (has_arg) {
+          cand.arg_ranks[arg_start[i]] = {concrete_arg_tier(ae, ai.type_id, pt), ""};
+        }
+      }
       param_types[p.name] = pt;
       arg_checked[i] = true;
-      cand.arg_ranks[arg_start[i]] = {concrete_arg_tier(ae, ai.type_id, pt), ""};
     }
 
     res_.error = std::move(saved_err);
@@ -5559,54 +6057,89 @@ private:
       fail(e->loc, "pure function cannot call non-pure function '" + cname + "'");
       return ei;
     }
-    if (e->elems.size() != sf.params.size()) {
+    std::vector<expanded_call_arg> eargs;
+    bool used_spread = false;
+    if (!expand_call_args(e, eargs, used_spread)) return ei;
+    size_t min_req = sf.params.size();
+    while (min_req > 0 && sf.params[min_req - 1].default_expr != nullptr) min_req--;
+    if (eargs.size() < min_req || eargs.size() > sf.params.size()) {
       fail(e->loc, "wrong argument count calling '" + cname + "'");
       return ei;
     }
-    for (size_t i = 0; i < e->elems.size(); ++i) {
+    bool used_default = (eargs.size() < sf.params.size());
+    std::vector<call_arg_source> call_srcs;
+    std::vector<call_borrow_access> acc;
+    for (size_t i = 0; i < sf.params.size(); ++i) {
       uint32_t pt = sf.params[i].type_id;
       bool pmut = sf.params[i].is_mut && !sf.params[i].is_copy;
       bool want_ref_mut = (res_.types[pt].kind == sem_type_kind::ref_t && res_.types[pt].is_mut_ref);
-      bool prev_mlc = in_mut_lvalue_ctx_;
-      if (pmut || want_ref_mut) in_mut_lvalue_ctx_ = true;
-      expr_info ai = check_expr(e->elems[i].get(), pt);
-      in_mut_lvalue_ctx_ = prev_mlc;
-      if (!ok()) return ei;
-      if (!types_assignable(ai.type_id, pt)) {
-        fail(e->elems[i]->loc, "argument " + std::to_string(i) + " type mismatch calling '" +
-                               cname + "': expected " + res_.types[pt].name +
-                               ", got " + res_.types[ai.type_id].name);
-        return ei;
-      }
-      if (pmut && !check_lvalue_mutable(e->elems[i].get())) return ei;
       bool by_ptr = param_passed_by_ptr(sf.params[i], res_.types[pt], sf.is_copy);
-      if (!by_ptr) {
-        if (!prepare_assignment_coercion(e->elems[i].get(), ai.type_id, pt)) return ei;
-      }
-      ei.runtime_arg_indices.push_back(static_cast<uint32_t>(i));
-      ei.runtime_arg_is_mut.push_back(by_ptr);
-    }
-    // Borrow-checker: check conflicts & same-call aliasing across arguments!
-    {
-      std::vector<call_borrow_access> acc;
-      for (size_t i = 0; i < e->elems.size(); ++i) {
-        uint32_t pt = sf.params[i].type_id;
-        bool pmut = (sf.params[i].is_mut && !sf.params[i].is_copy) ||
-                    (res_.types[pt].kind == sem_type_kind::ref_t && res_.types[pt].is_mut_ref) ||
-                    (res_.types[pt].kind == sem_type_kind::runtime_iface_t &&
-                     res_.types[pt].runtime_own == TA_OWN_MUT_BORROW);
-        bool is_b = pmut || ei.runtime_arg_is_mut[i] ||
-                    res_.types[pt].kind == sem_type_kind::ref_t ||
-                    (res_.types[pt].kind == sem_type_kind::runtime_iface_t &&
-                     res_.types[pt].runtime_own == TA_OWN_BORROW);
-        if (!is_b) continue;
-        std::string rvar, rfld;
-        if (extract_direct_lvalue_path(e->elems[i].get(), rvar, rfld)) {
-          if (!check_borrow_conflict(e->elems[i]->loc, rvar, rfld, pmut)) return ei;
-          acc.push_back({rvar, rfld, pmut});
+      if (i < eargs.size()) {
+        const auto &ea = eargs[i];
+        if (ea.is_spread) {
+          if (!types_assignable(ea.spread_tid, pt)) {
+            fail(ea.ast_expr->loc, "argument " + std::to_string(i) + " type mismatch calling '" +
+                                   cname + "': expected " + res_.types[pt].name +
+                                   ", got " + res_.types[ea.spread_tid].name);
+            return ei;
+          }
+          if ((pmut || want_ref_mut) && !check_lvalue_mutable(ea.ast_expr)) return ei;
+          call_srcs.push_back({call_arg_source::kind_t::spread_field, ea.elem_idx, ea.spread_field,
+                               ea.spread_tid, nullptr, by_ptr});
+          ei.runtime_arg_indices.push_back(ea.elem_idx);
+          ei.runtime_arg_is_mut.push_back(by_ptr);
+        } else {
+          bool prev_mlc = in_mut_lvalue_ctx_;
+          if (pmut || want_ref_mut) in_mut_lvalue_ctx_ = true;
+          expr_info ai = check_expr(ea.ast_expr, pt);
+          in_mut_lvalue_ctx_ = prev_mlc;
+          if (!ok()) return ei;
+          if (!types_assignable(ai.type_id, pt)) {
+            fail(ea.ast_expr->loc, "argument " + std::to_string(i) + " type mismatch calling '" +
+                                   cname + "': expected " + res_.types[pt].name +
+                                   ", got " + res_.types[ai.type_id].name);
+            return ei;
+          }
+          if (pmut && !check_lvalue_mutable(ea.ast_expr)) return ei;
+          if (!by_ptr) {
+            if (!prepare_assignment_coercion(ea.ast_expr, ai.type_id, pt)) return ei;
+          }
+          bool is_b = pmut || want_ref_mut || by_ptr ||
+                      res_.types[pt].kind == sem_type_kind::ref_t ||
+                      (res_.types[pt].kind == sem_type_kind::runtime_iface_t &&
+                       (res_.types[pt].runtime_own == TA_OWN_BORROW ||
+                        res_.types[pt].runtime_own == TA_OWN_MUT_BORROW));
+          if (is_b) {
+            bool is_m = pmut || want_ref_mut ||
+                        (res_.types[pt].kind == sem_type_kind::runtime_iface_t &&
+                         res_.types[pt].runtime_own == TA_OWN_MUT_BORROW);
+            std::string rvar, rfld;
+            if (extract_direct_lvalue_path(ea.ast_expr, rvar, rfld)) {
+              if (!check_borrow_conflict(ea.ast_expr->loc, rvar, rfld, is_m)) return ei;
+              acc.push_back({rvar, rfld, is_m});
+            }
+          }
+          call_srcs.push_back({call_arg_source::kind_t::expr_arg, ea.elem_idx, 0,
+                               ai.type_id, nullptr, by_ptr});
+          ei.runtime_arg_indices.push_back(ea.elem_idx);
+          ei.runtime_arg_is_mut.push_back(by_ptr);
         }
+      } else {
+        const expr *def_e = sf.params[i].default_expr;
+        expr_info di = check_default_arg_expr(def_e, pt);
+        if (!ok()) return ei;
+        if (!types_assignable(di.type_id, pt)) {
+          fail(def_e->loc, "default value type mismatch for parameter '" + sf.params[i].name + "'");
+          return ei;
+        }
+        call_srcs.push_back({call_arg_source::kind_t::default_arg, UINT32_MAX, 0, pt, def_e, by_ptr});
+        ei.runtime_arg_indices.push_back(UINT32_MAX);
+        ei.runtime_arg_is_mut.push_back(by_ptr);
       }
-      if (!check_call_aliasing(e->loc, acc)) return ei;
+    }
+    if (!check_call_aliasing(e->loc, acc)) return ei;
+    if (used_spread || used_default) {
+      ei.call_args = std::move(call_srcs);
     }
     ei.type_id = sf.ret_type_id;
     ei.resolved_symbol = sf.elf_symbol;
@@ -6720,6 +7253,16 @@ private:
       scopes_.back()[cname] = vb;
     }
     for (const auto &p : params) {
+      if (p.default_expr) {
+        expr_info di = check_default_arg_expr(p.default_expr, p.type_id);
+        if (!ok()) return false;
+        if (!types_assignable(di.type_id, p.type_id)) {
+          fail(p.default_expr->loc, "default value type mismatch for parameter '" + p.name +
+                                    "': expected " + res_.types[p.type_id].name +
+                                    ", got " + res_.types[di.type_id].name);
+          return false;
+        }
+      }
       bool is_borrow = param_passed_by_ptr(p, res_.types[p.type_id], res_.functions[fn_idx].is_copy);
       if ((p.is_move || p.is_copy) && !check_fn_allows_drop_error(p.type_id, {})) return false;
       var_binding vb = make_var_binding(p.type_id, p.is_mut, is_borrow, /*is_param=*/true);
@@ -7547,14 +8090,26 @@ private:
       }
 
       case stmt_kind::for_range: {
-        expr_info si = check_expr(s->expr1.get(), UINT32_MAX);
-        if (!ok()) return false;
-        if (!is_int_type(res_.types[si.type_id].kind)) {
-          fail(s->expr1->loc, "for range start must be integer");
-          return false;
+        expr_info si{}, ei{};
+        if (s->expr1->kind == expr_kind::int_lit && s->expr2->kind != expr_kind::int_lit) {
+          ei = check_expr(s->expr2.get(), UINT32_MAX);
+          if (!ok()) return false;
+          if (!is_int_type(res_.types[ei.type_id].kind)) {
+            fail(s->expr2->loc, "for range end must be integer");
+            return false;
+          }
+          si = check_expr(s->expr1.get(), ei.type_id);
+          if (!ok()) return false;
+        } else {
+          si = check_expr(s->expr1.get(), UINT32_MAX);
+          if (!ok()) return false;
+          if (!is_int_type(res_.types[si.type_id].kind)) {
+            fail(s->expr1->loc, "for range start must be integer");
+            return false;
+          }
+          ei = check_expr(s->expr2.get(), si.type_id);
+          if (!ok()) return false;
         }
-        expr_info ei = check_expr(s->expr2.get(), si.type_id);
-        if (!ok()) return false;
         if (ei.type_id != si.type_id) {
           fail(s->expr2->loc, "for range bounds must have matching integer types");
           return false;
@@ -8924,7 +9479,7 @@ private:
         bool allow_custom = direct_ctor_ctx_;
         direct_ctor_ctx_ = false;
 
-        // Fixed array construction when expected_tid is array(T, N)
+        // Fixed array construction when expected_tid is array(T, N) (supports `...tup` spread!)
         if (expected_tid != UINT32_MAX && res_.types[expected_tid].kind == sem_type_kind::array_t) {
           const auto &at = res_.types[expected_tid];
           if (e->elems.empty()) {
@@ -8932,19 +9487,39 @@ private:
             ei.is_array_lit = true;
             return record_expr(e, ei);
           }
-          if (e->elems.size() != at.array_len) {
-            fail(e->loc, "array initializer length mismatch: expected " +
-                         std::to_string(at.array_len) + ", got " + std::to_string(e->elems.size()));
-            return ei;
-          }
+          size_t total_elems = 0;
           for (size_t i = 0; i < e->elems.size(); ++i) {
-            expr_info ai = check_expr(e->elems[i].get(), at.elem_type_id);
-            if (!ok()) return ei;
-            if (!types_assignable(ai.type_id, at.elem_type_id)) {
-              fail(e->elems[i]->loc, "array element type mismatch");
-              return ei;
+            if (e->elems[i]->kind == expr_kind::spread) {
+              expr_info si = check_expr(e->elems[i]->lhs.get(), UINT32_MAX);
+              if (!ok()) return ei;
+              const auto &st = res_.types[si.type_id];
+              if (st.kind != sem_type_kind::tuple_t) {
+                fail(e->elems[i]->loc, "spread '...' in array literal requires a tuple, got " + st.name);
+                return ei;
+              }
+              record_expr(e->elems[i].get(), si);
+              for (const auto &f : st.fields) {
+                if (!types_assignable(f.type_id, at.elem_type_id)) {
+                  fail(e->elems[i]->loc, "spread element type mismatch in array literal");
+                  return ei;
+                }
+                total_elems++;
+              }
+            } else {
+              expr_info ai = check_expr(e->elems[i].get(), at.elem_type_id);
+              if (!ok()) return ei;
+              if (!types_assignable(ai.type_id, at.elem_type_id)) {
+                fail(e->elems[i]->loc, "array element type mismatch");
+                return ei;
+              }
+              if (!prepare_assignment_coercion(e->elems[i].get(), ai.type_id, at.elem_type_id)) return ei;
+              total_elems++;
             }
-            if (!prepare_assignment_coercion(e->elems[i].get(), ai.type_id, at.elem_type_id)) return ei;
+          }
+          if (total_elems != at.array_len) {
+            fail(e->loc, "array initializer length mismatch: expected " +
+                         std::to_string(at.array_len) + ", got " + std::to_string(total_elems));
+            return ei;
           }
           ei.type_id = expected_tid;
           ei.is_array_lit = true;
@@ -8998,21 +9573,42 @@ private:
         }
         std::vector<uint32_t> elem_tids;
         std::set<std::string> seen_names;
+        size_t out_idx = 0;
         for (size_t i = 0; i < e->elems.size(); ++i) {
+          if (e->elems[i]->kind == expr_kind::spread) {
+            if (has_named) {
+              fail(e->elems[i]->loc, "spread '...' cannot be mixed with named tuple elements");
+              return ei;
+            }
+            expr_info si = check_expr(e->elems[i]->lhs.get(), UINT32_MAX);
+            if (!ok()) return ei;
+            const auto &st = res_.types[si.type_id];
+            if (st.kind != sem_type_kind::tuple_t) {
+              fail(e->elems[i]->loc, "spread '...' requires a tuple expression, got " + st.name);
+              return ei;
+            }
+            record_expr(e->elems[i].get(), si);
+            for (const auto &f : st.fields) {
+              elem_tids.push_back(f.type_id);
+              out_idx++;
+            }
+            continue;
+          }
           if (has_named && !seen_names.insert(e->elem_names[i]).second) {
             fail(e->elems[i]->loc, "duplicate field name '" + e->elem_names[i] + "' in named tuple");
             return ei;
           }
           uint32_t sub_exp = UINT32_MAX;
           if (expected_tid != UINT32_MAX && res_.types[expected_tid].kind == sem_type_kind::tuple_t &&
-              i < res_.types[expected_tid].fields.size()) {
-            sub_exp = res_.types[expected_tid].fields[i].type_id;
+              out_idx < res_.types[expected_tid].fields.size()) {
+            sub_exp = res_.types[expected_tid].fields[out_idx].type_id;
           }
           expr_info ai = check_expr(e->elems[i].get(), sub_exp);
           if (!ok()) return ei;
           uint32_t dst_tid = (sub_exp != UINT32_MAX) ? sub_exp : ai.type_id;
           if (!prepare_assignment_coercion(e->elems[i].get(), ai.type_id, dst_tid)) return ei;
           elem_tids.push_back(dst_tid);
+          out_idx++;
         }
         ei.type_id = has_named ? intern_named_tuple_type(elem_tids, e->elem_names)
                                : intern_tuple_type(elem_tids);
@@ -10232,39 +10828,78 @@ private:
               macc.push_back({rvar, rfld, sm.params[0].is_mut});
             }
           }
-          if (e->elems.size() != sm.params.size() - 1) {
+          std::vector<expanded_call_arg> eargs;
+          bool used_spread = false;
+          if (!expand_call_args(e, eargs, used_spread)) return ei;
+          size_t n_params = sm.params.size() - 1;
+          size_t min_req = n_params;
+          while (min_req > 0 && sm.params[min_req].default_expr != nullptr) min_req--;
+          if (eargs.size() < min_req || eargs.size() > n_params) {
             fail(e->loc, "wrong argument count calling '" + mkey + "'");
             return ei;
           }
-          for (size_t i = 0; i < e->elems.size(); ++i) {
+          bool used_default = (eargs.size() < n_params);
+          std::vector<call_arg_source> call_srcs;
+          for (size_t i = 0; i < n_params; ++i) {
             uint32_t pt = sm.params[i + 1].type_id;
             bool pmut = sm.params[i + 1].is_mut && !sm.params[i + 1].is_copy;
             bool want_rm = (res_.types[pt].kind == sem_type_kind::ref_t && res_.types[pt].is_mut_ref);
-            bool prev_mlc = in_mut_lvalue_ctx_;
-            if (pmut || want_rm) in_mut_lvalue_ctx_ = true;
-            expr_info ai = check_expr(e->elems[i].get(), pt);
-            in_mut_lvalue_ctx_ = prev_mlc;
-            if (!ok()) return ei;
-            if (!types_assignable(ai.type_id, pt)) {
-              fail(e->elems[i]->loc, "argument type mismatch calling '" + mkey + "'");
-              return ei;
-            }
-            if (pmut && !check_lvalue_mutable(e->elems[i].get())) return ei;
             bool by_ptr = param_passed_by_ptr(sm.params[i + 1], res_.types[pt], sm.is_copy);
-            if (!by_ptr) {
-              if (!prepare_assignment_coercion(e->elems[i].get(), ai.type_id, pt)) return ei;
-            }
-            if (pmut || want_rm || by_ptr || res_.types[pt].kind == sem_type_kind::ref_t) {
-              std::string avar, afld;
-              if (extract_direct_lvalue_path(e->elems[i].get(), avar, afld)) {
-                if (!check_borrow_conflict(e->elems[i]->loc, avar, afld, pmut || want_rm)) return ei;
-                macc.push_back({avar, afld, pmut || want_rm});
+            if (i < eargs.size()) {
+              const auto &ea = eargs[i];
+              if (ea.is_spread) {
+                if (!types_assignable(ea.spread_tid, pt)) {
+                  fail(ea.ast_expr->loc, "argument type mismatch calling '" + mkey + "'");
+                  return ei;
+                }
+                if ((pmut || want_rm) && !check_lvalue_mutable(ea.ast_expr)) return ei;
+                call_srcs.push_back({call_arg_source::kind_t::spread_field, ea.elem_idx, ea.spread_field,
+                                     ea.spread_tid, nullptr, by_ptr});
+                ei.runtime_arg_indices.push_back(ea.elem_idx);
+                ei.runtime_arg_is_mut.push_back(by_ptr);
+              } else {
+                bool prev_mlc = in_mut_lvalue_ctx_;
+                if (pmut || want_rm) in_mut_lvalue_ctx_ = true;
+                expr_info ai = check_expr(ea.ast_expr, pt);
+                in_mut_lvalue_ctx_ = prev_mlc;
+                if (!ok()) return ei;
+                if (!types_assignable(ai.type_id, pt)) {
+                  fail(ea.ast_expr->loc, "argument type mismatch calling '" + mkey + "'");
+                  return ei;
+                }
+                if (pmut && !check_lvalue_mutable(ea.ast_expr)) return ei;
+                if (!by_ptr) {
+                  if (!prepare_assignment_coercion(ea.ast_expr, ai.type_id, pt)) return ei;
+                }
+                if (pmut || want_rm || by_ptr || res_.types[pt].kind == sem_type_kind::ref_t) {
+                  std::string avar, afld;
+                  if (extract_direct_lvalue_path(ea.ast_expr, avar, afld)) {
+                    if (!check_borrow_conflict(ea.ast_expr->loc, avar, afld, pmut || want_rm)) return ei;
+                    macc.push_back({avar, afld, pmut || want_rm});
+                  }
+                }
+                call_srcs.push_back({call_arg_source::kind_t::expr_arg, ea.elem_idx, 0,
+                                     ai.type_id, nullptr, by_ptr});
+                ei.runtime_arg_indices.push_back(ea.elem_idx);
+                ei.runtime_arg_is_mut.push_back(by_ptr);
               }
+            } else {
+              const expr *def_e = sm.params[i + 1].default_expr;
+              expr_info di = check_default_arg_expr(def_e, pt);
+              if (!ok()) return ei;
+              if (!types_assignable(di.type_id, pt)) {
+                fail(def_e->loc, "default value type mismatch calling '" + mkey + "'");
+                return ei;
+              }
+              call_srcs.push_back({call_arg_source::kind_t::default_arg, UINT32_MAX, 0, pt, def_e, by_ptr});
+              ei.runtime_arg_indices.push_back(UINT32_MAX);
+              ei.runtime_arg_is_mut.push_back(by_ptr);
             }
-            ei.runtime_arg_indices.push_back(static_cast<uint32_t>(i));
-            ei.runtime_arg_is_mut.push_back(by_ptr);
           }
           if (!check_call_aliasing(e->loc, macc)) return ei;
+          if (used_spread || used_default) {
+            ei.call_args = std::move(call_srcs);
+          }
           ei.type_id = sm.ret_type_id;
           ei.is_method_call = true;
           ei.resolved_symbol = sm.elf_symbol;
@@ -10899,6 +11534,10 @@ private:
         }
         return record_expr(e, ei);
       }
+
+      case expr_kind::spread:
+        fail(e->loc, "spread '...expr' is only valid inside function calls or tuple/array literals");
+        return ei;
 
       default:
         fail(e->loc, "unsupported expression in v0");

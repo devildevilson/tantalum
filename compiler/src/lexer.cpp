@@ -185,6 +185,7 @@ const char *token_kind_name(token_kind k) {
     case token_kind::dot: return "'.'";
     case token_kind::dot_dot: return "'..'";
     case token_kind::dot_dot_eq: return "'..='";
+    case token_kind::dot_dot_dot: return "'...'";
     case token_kind::eq: return "'='";
     case token_kind::eq_eq: return "'=='";
     case token_kind::bang: return "'!'";
@@ -563,6 +564,7 @@ lex_result lex_source(const std::string &src) {
     char n1 = peek(1);
     char n2 = peek(2);
 
+    if (c == '.' && n1 == '.' && n2 == '.') { push_tok(token_kind::dot_dot_dot, "...", 3); continue; }
     if (c == '.' && n1 == '.' && n2 == '=') { push_tok(token_kind::dot_dot_eq, "..=", 3); continue; }
     if (c == '.' && n1 == '.') { push_tok(token_kind::dot_dot, "..", 2); continue; }
     if (c == ':' && n1 == ':') { push_tok(token_kind::colon_colon, "::", 2); continue; }

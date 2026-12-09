@@ -10,8 +10,10 @@
 #include <elf.h>
 #include <llvm-c/Analysis.h>
 #include <llvm-c/Core.h>
+#include <llvm-c/Error.h>
 #include <llvm-c/Target.h>
 #include <llvm-c/TargetMachine.h>
+#include <llvm-c/Transforms/PassBuilder.h>
 
 #include <algorithm>
 #include <cstring>
@@ -141,14 +143,6 @@ public:
     }
     if (ver_err) LLVMDisposeMessage(ver_err);
 
-    if (opts_.emit_llvm_ir) {
-      char *ir_txt = LLVMPrintModuleToString(mod_);
-      if (ir_txt) {
-        out.llvm_ir = ir_txt;
-        LLVMDisposeMessage(ir_txt);
-      }
-    }
-
     // Emit PIC ELF64 .o into memory buffer
     LLVMTargetRef target = nullptr;
     char *t_err = nullptr;
@@ -160,9 +154,14 @@ public:
     }
     if (t_err) LLVMDisposeMessage(t_err);
 
+    LLVMCodeGenOptLevel cg_opt = LLVMCodeGenLevelDefault;
+    if (opts_.opt_level == "O0") cg_opt = LLVMCodeGenLevelNone;
+    else if (opts_.opt_level == "O1") cg_opt = LLVMCodeGenLevelLess;
+    else if (opts_.opt_level == "O3") cg_opt = LLVMCodeGenLevelAggressive;
+
     LLVMTargetMachineRef tm = LLVMCreateTargetMachine(
         target, triple, "x86-64", "",
-        LLVMCodeGenLevelDefault, LLVMRelocPIC, LLVMCodeModelDefault);
+        cg_opt, LLVMRelocPIC, LLVMCodeModelDefault);
     if (!tm) {
       out.error = "failed to create LLVM target machine";
       cleanup();
@@ -171,6 +170,30 @@ public:
 
     LLVMTargetDataRef dl = LLVMCreateTargetDataLayout(tm);
     LLVMSetModuleDataLayout(mod_, dl);
+
+    if (!opts_.opt_level.empty() && opts_.opt_level != "O0") {
+      std::string passes = "default<" + opts_.opt_level + ">";
+      LLVMPassBuilderOptionsRef pbo = LLVMCreatePassBuilderOptions();
+      LLVMErrorRef perr = LLVMRunPasses(mod_, passes.c_str(), tm, pbo);
+      LLVMDisposePassBuilderOptions(pbo);
+      if (perr) {
+        char *msg = LLVMGetErrorMessage(perr);
+        out.error = std::string("LLVM optimization passes failed: ") + (msg ? msg : "");
+        if (msg) LLVMDisposeErrorMessage(msg);
+        LLVMDisposeTargetData(dl);
+        LLVMDisposeTargetMachine(tm);
+        cleanup();
+        return out;
+      }
+    }
+
+    if (opts_.emit_llvm_ir) {
+      char *ir_txt = LLVMPrintModuleToString(mod_);
+      if (ir_txt) {
+        out.llvm_ir = ir_txt;
+        LLVMDisposeMessage(ir_txt);
+      }
+    }
 
     LLVMMemoryBufferRef obj_buf = nullptr;
     char *emit_err = nullptr;
@@ -3589,14 +3612,47 @@ private:
         }
         const auto &dt = sema_.types[ei.type_id];
         LLVMValueRef agg = LLVMGetUndef(lty);
+        unsigned out_idx = 0;
         for (size_t i = 0; i < e->elems.size(); ++i) {
-          uint32_t exp_etid = (dt.kind == sem_type_kind::array_t)
-                                  ? dt.elem_type_id
-                                  : (i < dt.fields.size() ? dt.fields[i].type_id
-                                                          : cur_einfo_->at(e->elems[i].get()).type_id);
-          LLVMValueRef ev = emit_expr_coerced(e->elems[i].get(), exp_etid);
-          if (!ev) return nullptr;
-          agg = LLVMBuildInsertValue(builder_, agg, ev, static_cast<unsigned>(i), "ins");
+          if (e->elems[i]->kind == expr_kind::spread) {
+            const expr *tup_e = e->elems[i]->lhs.get();
+            uint32_t tup_tid = cur_einfo_->at(tup_e).type_id;
+            const auto &st = sema_.types[tup_tid];
+            uint32_t ltid = 0;
+            LLVMValueRef lptr = emit_lvalue_ptr(tup_e, ltid);
+            LLVMValueRef rval = nullptr;
+            if (!lptr) {
+              rval = emit_expr(tup_e);
+              if (!rval) return nullptr;
+            }
+            for (size_t j = 0; j < st.fields.size(); ++j) {
+              uint32_t ftid = st.fields[j].type_id;
+              uint32_t exp_etid = (dt.kind == sem_type_kind::array_t)
+                                      ? dt.elem_type_id
+                                      : (out_idx < dt.fields.size() ? dt.fields[out_idx].type_id : ftid);
+              LLVMValueRef fv = nullptr;
+              if (lptr) {
+                LLVMValueRef fp = LLVMBuildStructGEP2(builder_, llvm_types_[tup_tid], lptr,
+                                                      static_cast<unsigned>(j), "sp.p");
+                fv = emit_load_or_copy(fp, ftid);
+              } else {
+                fv = LLVMBuildExtractValue(builder_, rval, static_cast<unsigned>(j), "sp.e");
+              }
+              if (!fv) return nullptr;
+              fv = maybe_deref_ref(fv, ftid);
+              if (sema_.types[ftid].kind == sem_type_kind::ref_t) ftid = sema_.types[ftid].elem_type_id;
+              fv = maybe_wrap_variant(fv, ftid, exp_etid);
+              agg = LLVMBuildInsertValue(builder_, agg, fv, out_idx++, "ins");
+            }
+          } else {
+            uint32_t exp_etid = (dt.kind == sem_type_kind::array_t)
+                                    ? dt.elem_type_id
+                                    : (out_idx < dt.fields.size() ? dt.fields[out_idx].type_id
+                                                                  : cur_einfo_->at(e->elems[i].get()).type_id);
+            LLVMValueRef ev = emit_expr_coerced(e->elems[i].get(), exp_etid);
+            if (!ev) return nullptr;
+            agg = LLVMBuildInsertValue(builder_, agg, ev, out_idx++, "ins");
+          }
         }
         return agg;
       }
@@ -4586,44 +4642,190 @@ private:
         }
         const sem_fn *callee_sem = fn_by_sym_.count(ei.resolved_symbol) ? fn_by_sym_.at(ei.resolved_symbol) : nullptr;
         size_t p_offset = ei.is_method_call ? 1u : 0u;
-        for (size_t k = 0; k < ei.runtime_arg_indices.size(); ++k) {
-          uint32_t aidx = ei.runtime_arg_indices[k];
-          if (aidx == UINT32_MAX && k == ei.va_param_slot) {
-            // Pack variadic `vaargs` arguments into tuple `va_tuple_tid`
-            const auto &vtup = sema_.types[ei.va_tuple_tid];
-            LLVMValueRef pack = (ei.va_arg_count == 0)
-                                    ? LLVMConstNull(llvm_types_[ei.va_tuple_tid])
-                                    : LLVMGetUndef(llvm_types_[ei.va_tuple_tid]);
-            for (uint32_t j = 0; j < ei.va_arg_count; ++j) {
-              const expr *ae = e->elems[ei.va_arg_start + j].get();
-              LLVMValueRef av = emit_expr(ae);
-              if (!av) return nullptr;
-              av = maybe_wrap_variant(av, cur_einfo_->at(ae).type_id, vtup.fields[j].type_id);
-              pack = LLVMBuildInsertValue(builder_, pack, av, j, "va.ins");
-            }
-            args.push_back(pack);
-            continue;
-          }
-          bool pass_mut = (k < ei.runtime_arg_is_mut.size()) && ei.runtime_arg_is_mut[k];
-          uint32_t exp_pt = (callee_sem && (p_offset + k) < callee_sem->params.size())
-                                ? callee_sem->params[p_offset + k].type_id
-                                : cur_einfo_->at(e->elems[aidx].get()).type_id;
-          if (pass_mut) {
+        if (!ei.call_args.empty()) {
+          struct spread_eval_entry {
+            uint32_t tup_tid = 0;
+            LLVMValueRef lval_ptr = nullptr;
+            LLVMValueRef rval = nullptr;
+          };
+          std::unordered_map<uint32_t, spread_eval_entry> spread_cache;
+          auto get_spread_entry = [&](uint32_t elem_idx) -> spread_eval_entry * {
+            auto it = spread_cache.find(elem_idx);
+            if (it != spread_cache.end()) return &it->second;
+            const expr *tup_e = e->elems[elem_idx]->lhs.get();
+            spread_eval_entry ent{};
+            ent.tup_tid = cur_einfo_->at(tup_e).type_id;
             uint32_t ltid = 0;
-            LLVMValueRef aptr = emit_lvalue_ptr(e->elems[aidx].get(), ltid);
-            if (!aptr || ltid != exp_pt) {
-              // Rvalue or coerced value passed to immutable borrow parameter: spill to temp alloca & drop after call
+            ent.lval_ptr = emit_lvalue_ptr(tup_e, ltid);
+            if (!ent.lval_ptr) {
+              ent.rval = emit_expr(tup_e);
+              if (!ent.rval) return nullptr;
+              if (sema_.types[ent.tup_tid].needs_drop) {
+                ent.lval_ptr = create_entry_alloca(ent.tup_tid, "tmp_spread");
+                LLVMBuildStore(builder_, ent.rval, ent.lval_ptr);
+                temp_drops.push_back({ent.lval_ptr, ent.tup_tid});
+              }
+            }
+            auto [ins_it, _] = spread_cache.emplace(elem_idx, ent);
+            return &ins_it->second;
+          };
+
+          auto emit_spread_field_val = [&](const call_arg_source &ca, uint32_t exp_pt, bool by_ptr) -> LLVMValueRef {
+            auto *ent = get_spread_entry(ca.elem_idx);
+            if (!ent) return nullptr;
+            uint32_t ftid = sema_.types[ent->tup_tid].fields[ca.spread_field].type_id;
+            if (by_ptr) {
+              if (ent->lval_ptr && ftid == exp_pt) {
+                return LLVMBuildStructGEP2(builder_, llvm_types_[ent->tup_tid], ent->lval_ptr,
+                                           ca.spread_field, "sp.p");
+              }
+              LLVMValueRef fv = nullptr;
+              if (ent->lval_ptr) {
+                LLVMValueRef fp = LLVMBuildStructGEP2(builder_, llvm_types_[ent->tup_tid], ent->lval_ptr,
+                                                      ca.spread_field, "sp.p");
+                fv = emit_load_or_copy(fp, ftid);
+              } else {
+                fv = LLVMBuildExtractValue(builder_, ent->rval, ca.spread_field, "sp.v");
+              }
+              if (!fv) return nullptr;
+              uint32_t cur_tid = ftid;
+              if (sema_.types[cur_tid].kind == sem_type_kind::ref_t && sema_.types[exp_pt].kind != sem_type_kind::ref_t) {
+                fv = maybe_deref_ref(fv, cur_tid);
+                cur_tid = sema_.types[cur_tid].elem_type_id;
+              }
+              fv = maybe_wrap_variant(fv, cur_tid, exp_pt);
+              LLVMValueRef tmp = create_entry_alloca(exp_pt, "tmp_sp_arg");
+              LLVMBuildStore(builder_, fv, tmp);
+              if (sema_.types[exp_pt].needs_drop) temp_drops.push_back({tmp, exp_pt});
+              return tmp;
+            }
+            LLVMValueRef fv = nullptr;
+            if (ent->lval_ptr) {
+              LLVMValueRef fp = LLVMBuildStructGEP2(builder_, llvm_types_[ent->tup_tid], ent->lval_ptr,
+                                                    ca.spread_field, "sp.p");
+              fv = emit_load_or_copy(fp, ftid);
+            } else {
+              fv = LLVMBuildExtractValue(builder_, ent->rval, ca.spread_field, "sp.v");
+            }
+            if (!fv) return nullptr;
+            uint32_t cur_tid = ftid;
+            if (sema_.types[cur_tid].kind == sem_type_kind::ref_t && sema_.types[exp_pt].kind != sem_type_kind::ref_t) {
+              fv = maybe_deref_ref(fv, cur_tid);
+              cur_tid = sema_.types[cur_tid].elem_type_id;
+            }
+            return maybe_wrap_variant(fv, cur_tid, exp_pt);
+          };
+
+          for (size_t k = 0; k < ei.call_args.size(); ++k) {
+            const auto &ca = ei.call_args[k];
+            uint32_t exp_pt = (callee_sem && (p_offset + k) < callee_sem->params.size())
+                                  ? callee_sem->params[p_offset + k].type_id
+                                  : ca.field_tid;
+            if (ca.kind == call_arg_source::kind_t::va_pack) {
+              const auto &vtup = sema_.types[ei.va_tuple_tid];
+              LLVMValueRef pack = ei.va_pack_elems.empty()
+                                      ? LLVMConstNull(llvm_types_[ei.va_tuple_tid])
+                                      : LLVMGetUndef(llvm_types_[ei.va_tuple_tid]);
+              for (uint32_t j = 0; j < ei.va_pack_elems.size(); ++j) {
+                const auto &ve = ei.va_pack_elems[j];
+                uint32_t vftid = vtup.fields[j].type_id;
+                LLVMValueRef vv = nullptr;
+                if (ve.kind == call_arg_source::kind_t::spread_field) {
+                  vv = emit_spread_field_val(ve, vftid, false);
+                } else {
+                  vv = emit_expr_coerced(e->elems[ve.elem_idx].get(), vftid);
+                }
+                if (!vv) return nullptr;
+                pack = LLVMBuildInsertValue(builder_, pack, vv, j, "va.ins");
+              }
+              args.push_back(pack);
+              continue;
+            }
+            if (ca.kind == call_arg_source::kind_t::spread_field) {
+              LLVMValueRef av = emit_spread_field_val(ca, exp_pt, ca.by_ptr);
+              if (!av) return nullptr;
+              args.push_back(av);
+              continue;
+            }
+            const expr *src_e = (ca.kind == call_arg_source::kind_t::default_arg)
+                                    ? ca.def_expr
+                                    : e->elems[ca.elem_idx].get();
+            const auto *saved_einfo = cur_einfo_;
+            if (ca.kind == call_arg_source::kind_t::default_arg) {
+              auto ceit = sema_.fn_expr_info.find(ei.resolved_symbol);
+              if (ceit != sema_.fn_expr_info.end() && ceit->second.count(ca.def_expr)) {
+                cur_einfo_ = &ceit->second;
+              }
+            }
+            if (ca.by_ptr) {
+              uint32_t ltid = 0;
+              LLVMValueRef aptr = (ca.kind == call_arg_source::kind_t::expr_arg)
+                                      ? emit_lvalue_ptr(src_e, ltid)
+                                      : nullptr;
+              if (!aptr || ltid != exp_pt) {
+                LLVMValueRef av = emit_expr_coerced(src_e, exp_pt);
+                cur_einfo_ = saved_einfo;
+                if (!av) return nullptr;
+                aptr = create_entry_alloca(exp_pt, "tmp_arg");
+                LLVMBuildStore(builder_, av, aptr);
+                if (sema_.types[exp_pt].needs_drop) temp_drops.push_back({aptr, exp_pt});
+              } else {
+                cur_einfo_ = saved_einfo;
+              }
+              args.push_back(aptr);
+            } else {
+              LLVMValueRef av = emit_expr_coerced(src_e, exp_pt);
+              cur_einfo_ = saved_einfo;
+              if (!av) return nullptr;
+              args.push_back(av);
+            }
+          }
+          // Ensure any 0-field spread expressions still execute once
+          for (uint32_t idx = 0; idx < e->elems.size(); ++idx) {
+            if (e->elems[idx]->kind == expr_kind::spread && !spread_cache.count(idx)) {
+              if (!get_spread_entry(idx)) return nullptr;
+            }
+          }
+        } else {
+          for (size_t k = 0; k < ei.runtime_arg_indices.size(); ++k) {
+            uint32_t aidx = ei.runtime_arg_indices[k];
+            if (aidx == UINT32_MAX && k == ei.va_param_slot) {
+              // Pack variadic `vaargs` arguments into tuple `va_tuple_tid`
+              const auto &vtup = sema_.types[ei.va_tuple_tid];
+              LLVMValueRef pack = (ei.va_arg_count == 0)
+                                      ? LLVMConstNull(llvm_types_[ei.va_tuple_tid])
+                                      : LLVMGetUndef(llvm_types_[ei.va_tuple_tid]);
+              for (uint32_t j = 0; j < ei.va_arg_count; ++j) {
+                const expr *ae = e->elems[ei.va_arg_start + j].get();
+                LLVMValueRef av = emit_expr(ae);
+                if (!av) return nullptr;
+                av = maybe_wrap_variant(av, cur_einfo_->at(ae).type_id, vtup.fields[j].type_id);
+                pack = LLVMBuildInsertValue(builder_, pack, av, j, "va.ins");
+              }
+              args.push_back(pack);
+              continue;
+            }
+            bool pass_mut = (k < ei.runtime_arg_is_mut.size()) && ei.runtime_arg_is_mut[k];
+            uint32_t exp_pt = (callee_sem && (p_offset + k) < callee_sem->params.size())
+                                  ? callee_sem->params[p_offset + k].type_id
+                                  : cur_einfo_->at(e->elems[aidx].get()).type_id;
+            if (pass_mut) {
+              uint32_t ltid = 0;
+              LLVMValueRef aptr = emit_lvalue_ptr(e->elems[aidx].get(), ltid);
+              if (!aptr || ltid != exp_pt) {
+                // Rvalue or coerced value passed to immutable borrow parameter: spill to temp alloca & drop after call
+                LLVMValueRef av = emit_expr_coerced(e->elems[aidx].get(), exp_pt);
+                if (!av) return nullptr;
+                aptr = create_entry_alloca(exp_pt, "tmp_arg");
+                LLVMBuildStore(builder_, av, aptr);
+                if (sema_.types[exp_pt].needs_drop) temp_drops.push_back({aptr, exp_pt});
+              }
+              args.push_back(aptr);
+            } else {
               LLVMValueRef av = emit_expr_coerced(e->elems[aidx].get(), exp_pt);
               if (!av) return nullptr;
-              aptr = create_entry_alloca(exp_pt, "tmp_arg");
-              LLVMBuildStore(builder_, av, aptr);
-              if (sema_.types[exp_pt].needs_drop) temp_drops.push_back({aptr, exp_pt});
+              args.push_back(av);
             }
-            args.push_back(aptr);
-          } else {
-            LLVMValueRef av = emit_expr_coerced(e->elems[aidx].get(), exp_pt);
-            if (!av) return nullptr;
-            args.push_back(av);
           }
         }
 

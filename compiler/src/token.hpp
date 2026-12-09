@@ -94,6 +94,7 @@ enum class token_kind {
   dot,        // .
   dot_dot,    // ..
   dot_dot_eq, // ..=
+  dot_dot_dot,// ...
   eq,         // =
   eq_eq,      // ==
   bang,       // !

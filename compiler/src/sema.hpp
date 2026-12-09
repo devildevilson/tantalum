@@ -67,6 +67,7 @@ struct sem_ctor_info {
   std::vector<bool> param_is_mut;
   std::vector<bool> param_is_copy;
   std::vector<bool> param_is_move;
+  std::vector<const expr *> param_defaults;
   bool returns_error = false;
   bool is_deleted = false;
 };
@@ -78,6 +79,10 @@ struct sem_type {
   bool has_explicit_abi = false;
   std::string export_block;
   std::string export_name;
+  std::string tmpl_origin_name; // for instantiated template classes (enables nested pattern inference!)
+  std::vector<uint32_t> tmpl_origin_types; // type args (UINT32_MAX when slot is a const arg)
+  std::vector<int64_t> tmpl_origin_consts; // const args
+  std::vector<bool> tmpl_origin_is_const;  // true if slot k was a const arg
   uint32_t size = 0;
   uint32_t align = 1;
   uint32_t elem_type_id = 0;   // view_t, array_t, ref_t, unique_t, shared_t
@@ -136,6 +141,7 @@ struct sem_param {
   bool is_copy = false;
   bool is_move = false;
   bool is_this = false;
+  const expr *default_expr = nullptr;
 };
 
 struct sem_fn {
@@ -289,6 +295,15 @@ struct sem_module_const {
   std::vector<sem_const_elem> array_elems;
 };
 
+struct call_arg_source {
+  enum class kind_t { expr_arg, spread_field, default_arg, va_pack } kind = kind_t::expr_arg;
+  uint32_t elem_idx = 0;          // index into call->elems
+  uint32_t spread_field = 0;      // field index inside call->elems[elem_idx]->lhs
+  uint32_t field_tid = 0;         // concrete type of spread field / default
+  const expr *def_expr = nullptr; // for default_arg
+  bool by_ptr = false;
+};
+
 struct expr_info {
   uint32_t type_id = 0;
   bool is_const_int = false;
@@ -357,6 +372,10 @@ struct expr_info {
   uint32_t va_arg_start = 0;
   uint32_t va_arg_count = 0;
   uint32_t va_tuple_tid = 0;
+  // Unified call argument sources when call uses `...spread` or default parameter values
+  std::vector<call_arg_source> call_args;
+  // Expanded `vaargs` elements when variadic call also uses `...spread`
+  std::vector<call_arg_source> va_pack_elems;
 };
 
 struct const_for_iter {

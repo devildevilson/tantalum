@@ -9,6 +9,7 @@
 #include "sema.hpp"
 #include "tavl.hpp"
 
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
 #include <set>
@@ -25,6 +26,74 @@ bool read_file_bytes(const std::filesystem::path &p, std::vector<uint8_t> &out) 
   out.resize(static_cast<size_t>(sz));
   ifs.seekg(0, std::ios::beg);
   return sz == 0 || static_cast<bool>(ifs.read(reinterpret_cast<char *>(out.data()), sz));
+}
+
+void merge_module_ast(module_ast &dst, module_ast &&src) {
+  auto append_vec = [](auto &a, auto &&b) {
+    a.reserve(a.size() + b.size());
+    for (auto &el : b) a.push_back(std::move(el));
+  };
+  append_vec(dst.imports, std::move(src.imports));
+  append_vec(dst.usings, std::move(src.usings));
+  append_vec(dst.errors, std::move(src.errors));
+  append_vec(dst.consts, std::move(src.consts));
+  append_vec(dst.enums, std::move(src.enums));
+  append_vec(dst.interfaces, std::move(src.interfaces));
+  append_vec(dst.classes, std::move(src.classes));
+  append_vec(dst.impls, std::move(src.impls));
+  append_vec(dst.functions, std::move(src.functions));
+  append_vec(dst.tests, std::move(src.tests));
+  append_vec(dst.reexports, std::move(src.reexports));
+  append_vec(dst.top_if_consts, std::move(src.top_if_consts));
+}
+
+bool load_source_module_from_dir(const std::filesystem::path &dir,
+                                 const std::string &expected_name,
+                                 module_ast &out_mod,
+                                 std::string &out_err) {
+  namespace fs = std::filesystem;
+  if (!fs::is_directory(dir)) return false;
+  std::vector<fs::path> ta_files;
+  for (const auto &entry : fs::directory_iterator(dir)) {
+    if (entry.is_regular_file() && entry.path().extension() == ".ta") {
+      ta_files.push_back(entry.path());
+    }
+  }
+  if (ta_files.empty()) return false;
+  std::sort(ta_files.begin(), ta_files.end());
+
+  bool first = true;
+  for (const auto &fp : ta_files) {
+    std::vector<uint8_t> raw;
+    if (!read_file_bytes(fp, raw)) {
+      out_err = "cannot read source module file '" + fp.string() + "'";
+      return false;
+    }
+    std::string msrc(reinterpret_cast<const char *>(raw.data()), raw.size());
+    auto mlex = lex_source(msrc);
+    if (!mlex.ok()) {
+      out_err = "lex error in '" + fp.string() + "': " + mlex.error;
+      return false;
+    }
+    auto mparsed = parse_tokens(mlex.tokens);
+    if (!mparsed.ok()) {
+      out_err = "parse error in '" + fp.string() + "': " + mparsed.error;
+      return false;
+    }
+    if (first) {
+      out_mod = std::move(mparsed.mod);
+      if (out_mod.module_name == "main") out_mod.module_name = expected_name;
+      first = false;
+    } else {
+      if (mparsed.mod.module_name != out_mod.module_name && mparsed.mod.module_name != "main") {
+        out_err = "module name mismatch in '" + fp.string() + "': expected '" +
+                  out_mod.module_name + "', got '" + mparsed.mod.module_name + "'";
+        return false;
+      }
+      merge_module_ast(out_mod, std::move(mparsed.mod));
+    }
+  }
+  return true;
 }
 
 } // namespace
@@ -44,7 +113,27 @@ compile_output compile_source(const std::string &source, const compile_options &
     return out;
   }
 
-  // Resolve imported .taexp contracts and imported source modules (explicit opts + search_paths)
+  // Multi-file module compilation: lex, parse, and merge all extra `.ta` files of the same module
+  for (const auto &[efname, esrc] : opts.extra_sources) {
+    auto elex = lex_source(esrc);
+    if (!elex.ok()) {
+      out.error = "lex error in '" + efname + "': " + elex.error;
+      return out;
+    }
+    auto eparsed = parse_tokens(elex.tokens);
+    if (!eparsed.ok()) {
+      out.error = "parse error in '" + efname + "': " + eparsed.error;
+      return out;
+    }
+    if (eparsed.mod.module_name != parsed.mod.module_name) {
+      out.error = "module name mismatch in multi-file build ('" + efname + "'): expected '" +
+                  parsed.mod.module_name + "', got '" + eparsed.mod.module_name + "'";
+      return out;
+    }
+    merge_module_ast(parsed.mod, std::move(eparsed.mod));
+  }
+
+  // Resolve imported .taexp contracts and imported source modules (explicit opts + sys_roots + search_paths)
   std::vector<imported_export_input> resolved_exps = opts.library_exports;
   std::vector<resolved_source_module> resolved_mods;
 
@@ -109,18 +198,106 @@ compile_output compile_source(const std::string &source, const compile_options &
   };
   collect_imports(collect_imports, parsed.mod);
 
+  // Ordered search roots: system roots first, then user/package search_paths
+  std::vector<std::string> roots;
+  roots.reserve(opts.sys_roots.size() + opts.search_paths.size());
+  for (const auto &r : opts.sys_roots) roots.push_back(r);
+  for (const auto &r : opts.search_paths) roots.push_back(r);
+
   for (const import_decl *imp_ptr : all_imports) {
     const auto &imp = *imp_ptr;
-    if (imp.is_source_mod) {
-      bool already = false;
+    auto has_exp = [&](const std::string &blk) {
+      for (const auto &re : resolved_exps) {
+        if (re.lib_name == imp.primary && (blk.empty() || re.block_name == blk)) return true;
+      }
+      return false;
+    };
+    auto has_mod = [&]() {
       for (const auto &rm : resolved_mods) {
-        if (rm.mod_name == imp.primary || rm.ast.module_name == imp.primary) {
-          already = true;
-          break;
+        if (rm.mod_name == imp.primary || rm.ast.module_name == imp.primary) return true;
+      }
+      return false;
+    };
+
+    if (imp.is_logical_path) {
+      std::string want_blk = imp.block.empty() ? "v1" : imp.block;
+      if (has_exp(imp.block) || has_mod()) continue;
+
+      bool found_any = false;
+      for (const auto &dir : roots) {
+        std::filesystem::path base = std::filesystem::path(dir) / imp.primary;
+        // 1. Library `.taexp` contract (unless explicitly `import mod`)
+        if (!imp.is_source_mod) {
+          std::vector<std::filesystem::path> exp_cands = {
+            base / (want_blk + ".taexp"),
+            std::filesystem::path(dir) / (imp.primary + "." + want_blk + ".taexp")
+          };
+          if (imp.block.empty()) {
+            exp_cands.push_back(std::filesystem::path(dir) / (imp.primary + ".taexp"));
+          }
+          for (const auto &cand : exp_cands) {
+            std::vector<uint8_t> raw;
+            if (read_file_bytes(cand, raw)) {
+              resolved_exps.push_back({imp.primary, want_blk, std::move(raw)});
+              found_any = true;
+              break;
+            }
+          }
+          if (found_any) break;
+        }
+        // 2. Multi-file source module directory `<root>/<family>/<name>/*.ta`
+        {
+          module_ast dir_mod;
+          std::string derr;
+          if (load_source_module_from_dir(base, imp.primary, dir_mod, derr)) {
+            resolved_mods.push_back({imp.primary, std::move(dir_mod)});
+            found_any = true;
+            break;
+          }
+          if (!derr.empty()) {
+            out.error = derr;
+            return out;
+          }
+        }
+        // 3. Single-file source module `<root>/<family>/<name>.ta`
+        {
+          std::filesystem::path cand = std::filesystem::path(dir) / (imp.primary + ".ta");
+          std::vector<uint8_t> raw;
+          if (read_file_bytes(cand, raw)) {
+            std::string msrc(reinterpret_cast<const char *>(raw.data()), raw.size());
+            auto mlex = lex_source(msrc);
+            if (!mlex.ok()) {
+              out.error = "lex error in '" + cand.string() + "': " + mlex.error;
+              return out;
+            }
+            auto mparsed = parse_tokens(mlex.tokens);
+            if (!mparsed.ok()) {
+              out.error = "parse error in '" + cand.string() + "': " + mparsed.error;
+              return out;
+            }
+            resolved_mods.push_back({imp.primary, std::move(mparsed.mod)});
+            found_any = true;
+            break;
+          }
         }
       }
-      if (!already) {
-        for (const auto &dir : opts.search_paths) {
+      continue;
+    }
+
+    if (imp.is_source_mod) {
+      if (!has_mod()) {
+        for (const auto &dir : roots) {
+          std::filesystem::path base = std::filesystem::path(dir) / imp.primary;
+          module_ast dir_mod;
+          std::string derr;
+          if (load_source_module_from_dir(base, imp.primary, dir_mod, derr)) {
+            resolved_mods.push_back({imp.primary, std::move(dir_mod)});
+            break;
+          }
+          if (!derr.empty()) {
+            out.error = derr;
+            return out;
+          }
           std::filesystem::path cand = std::filesystem::path(dir) / (imp.primary + ".ta");
           std::vector<uint8_t> raw;
           if (read_file_bytes(cand, raw)) {
@@ -141,15 +318,8 @@ compile_output compile_source(const std::string &source, const compile_options &
         }
       }
     } else {
-      bool already = false;
-      for (const auto &re : resolved_exps) {
-        if (re.lib_name == imp.primary && re.block_name == imp.block) {
-          already = true;
-          break;
-        }
-      }
-      if (!already) {
-        for (const auto &dir : opts.search_paths) {
+      if (!has_exp(imp.block)) {
+        for (const auto &dir : roots) {
           std::filesystem::path cand =
               std::filesystem::path(dir) / (imp.primary + "." + imp.block + ".taexp");
           std::vector<uint8_t> raw;

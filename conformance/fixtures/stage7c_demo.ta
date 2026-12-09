@@ -1,0 +1,236 @@
+// SPDX-FileCopyrightText: 2026 Tantalum Project Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+module stage7c_demo
+
+// =========================================================================
+// 1. Nested template type & const inference
+// =========================================================================
+
+class my_box(T : type = i32) {
+  val : T
+}
+
+class ring(T : type, N : const usize = 4) {
+  data : array(T, N)
+  len  : usize = 0
+
+  fn cap(this : self) : usize {
+    return N
+  }
+}
+
+class pair_t(T : type, U : type = T) {
+  first  : T
+  second : U
+}
+
+fn first_elem(v : view(T : type)) : T {
+  return v[0]
+}
+
+fn copy_slice(dst : view(mut T : type), src : view(T)) : usize {
+  n : mut usize = dst.len
+  if src.len < n {
+    n = src.len
+  }
+  for i := 0..n {
+    dst[i] = src[i]
+  }
+  return n
+}
+
+fn sum_arr(a : array(T : type, N : const usize)) : T {
+  acc : mut T = {}
+  for i := 0..N {
+    acc = acc + a[i]
+  }
+  return acc
+}
+
+fn arr_len(a : array(T : type, N : const usize)) : usize {
+  return N
+}
+
+fn unbox(b : my_box(T : type)) : T {
+  return b.val
+}
+
+fn ring_capacity(r : ring(T : type, N : const usize)) : usize {
+  return N
+}
+
+fn peek_ref(r : ref T : type) : T {
+  return r
+}
+
+fn inc_ref(r : ref mut T : type, delta : T) {
+  r = r + delta
+}
+
+// =========================================================================
+// 2. Tuple spread (...tup) in calls, vaargs, forward, and literals
+// =========================================================================
+
+fn add3(a : i32, b : i32, c : i32) : i32 {
+  return a + b * 10 + c * 100
+}
+
+fn add4(a : i32, b : i32, c : i32, d : i32) : i32 {
+  return a + b * 10 + c * 100 + d * 1000
+}
+
+fn forward_add3(a : i32, b : i32, c : i32) : i32 {
+  return add3(...args)
+}
+
+fn sum_va(xs : vaargs i32) : i32 {
+  acc : mut i32 = 0
+  for const v := xs {
+    acc = acc + v
+  }
+  return acc
+}
+
+fn make_pair_once(counter : mut i32) : {i32, i32} {
+  counter = counter + 1
+  return {3, 4}
+}
+
+fn bump_both(a : mut i32, b : mut i32) {
+  a = a + 10
+  b = b + 20
+}
+
+// =========================================================================
+// 3. Default parameter values (functions, overloads, methods, templates)
+// =========================================================================
+
+DEFAULT_PORT : const i32 = 8080
+
+fn connect_score(base : i32, port : i32 = DEFAULT_PORT, tls : bool = true) : i32 {
+  bonus := tls ? 1 : 0
+  return base * 100000 + port * 10 + bonus
+}
+
+class builder {
+  seed : i32 = 1
+
+  fn compute(this : self, a : i32, scale : i32 = 10, bias : i32 = 5) : i32 {
+    return this.seed + a * scale + bias
+  }
+}
+
+fn scale_val(x : integral, factor : as x = 2) : as x {
+  return x * factor
+}
+
+fn add_or_default(x : any, y : as x = {}) : as x {
+  return x + y
+}
+
+fn overload_def(a : i32, b : i32 = 7) : i32 {
+  return a + b
+}
+
+fn overload_def(a : f64) : f64 {
+  return a * 2.0
+}
+
+// =========================================================================
+// 4. Tests
+// =========================================================================
+
+test "nested template inference for view, array, class and ref" {
+  a : array(i32, 3) = {10, 20, 30}
+  assert(first_elem(a.view()) == 10)
+  assert(sum_arr(a) == 60)
+  assert(arr_len(a) == 3)
+
+  f : array(f64, 2) = {1.5, 2.5}
+  assert(first_elem(f.view()) == 1.5)
+  assert(sum_arr(f) == 4.0)
+
+  dst : mut array(i32, 3) = {0, 0, 0}
+  copied := copy_slice(dst.view_mut(), a.view())
+  assert(copied == 3)
+  assert(dst[0] == 10 && dst[1] == 20 && dst[2] == 30)
+
+  b1 : my_box(i64) = {val := 999}
+  assert(unbox(b1) == 999)
+
+  r4 : ring(i32) = {}
+  r8 : ring(i32, 8) = {}
+  assert(r4.cap() == 4)
+  assert(ring_capacity(r4) == 4)
+  assert(ring_capacity(r8) == 8)
+
+  x : mut i32 = 41
+  rx : ref = x
+  assert(peek_ref(rx) == 41)
+  rm : ref mut = x
+  inc_ref(rm, 1)
+  assert(x == 42)
+}
+
+test "default template args on classes" {
+  bdef : my_box() = {val := 77}
+  assert(bdef.val == 77)
+  assert(unbox(bdef) == 77)
+
+  p_same : pair_t(i32) = {first := 3, second := 4}
+  assert(p_same.first + p_same.second == 7)
+
+  p_diff : pair_t(i32, f64) = {first := 5, second := 2.5}
+  assert(p_diff.first == 5 && p_diff.second == 2.5)
+}
+
+test "tuple spread in calls, vaargs, forward, and literals" {
+  p1 := {2, 3}
+  p2 := {4, 5}
+  assert(add3(1, ...p1) == 321)
+  assert(add4(...p1, ...p2) == 5432)
+  assert(forward_add3(7, 8, 9) == 987)
+
+  // Spread into variadic vaargs
+  assert(sum_va(1, ...p1, 10, ...p2) == 1 + 2 + 3 + 10 + 4 + 5)
+
+  // Spread inside tuple and array literals
+  t := {0, ...p1, 9}
+  assert(t[0] == 0 && t[1] == 2 && t[2] == 3 && t[3] == 9)
+
+  arr : array(i32, 4) = {0, ...p1, 9}
+  assert(arr[0] == 0 && arr[1] == 2 && arr[2] == 3 && arr[3] == 9)
+
+  // Single-evaluation guarantee for rvalue spread
+  calls : mut i32 = 0
+  res := add3(1, ...make_pair_once(calls))
+  assert(calls == 1)
+  assert(res == 431)
+
+  // Spread from mutable lvalue tuple passes fields by pointer (mut works!)
+  mp : mut {i32, i32} = {1, 2}
+  bump_both(...mp)
+  assert(mp[0] == 11 && mp[1] == 22)
+}
+
+test "default parameter values in functions, methods, templates, overloads" {
+  assert(connect_score(1) == 180801)
+  assert(connect_score(1, 443) == 104431)
+  assert(connect_score(1, 80, false) == 100800)
+
+  b : builder = {seed := 3}
+  assert(b.compute(2) == 3 + 20 + 5)
+  assert(b.compute(2, 100) == 3 + 200 + 5)
+  assert(b.compute(2, 100, 7) == 3 + 200 + 7)
+
+  assert(scale_val(21) == 42)
+  assert(scale_val(21, 3) == 63)
+  assert(scale_val(i64(21)) == i64(42))
+  assert(add_or_default(2.5) == 2.5)
+  assert(add_or_default(2.5, 1.5) == 4.0)
+
+  assert(overload_def(5) == 12)
+  assert(overload_def(5, 10) == 15)
+  assert(overload_def(3.5) == 7.0)
+}

@@ -1056,7 +1056,8 @@ int cmd_pkg_pack(int argc, char **argv) {
 
 #ifdef TA_HAS_COMPILER
 int cmd_compile(int argc, char **argv) {
-    std::string in_path, out_path;
+    std::vector<std::string> in_paths;
+    std::string out_path;
     ta_comp::compile_options opts;
     std::vector<std::pair<std::string, std::string>> emit_exps; // (block_name, out_path)
 
@@ -1064,9 +1065,14 @@ int cmd_compile(int argc, char **argv) {
         std::string_view arg = argv[i];
         if ((arg == "-o" || arg == "--out") && i + 1 < argc) out_path = argv[++i];
         else if (arg == "--emit-llvm") opts.emit_llvm_ir = true;
+        else if (arg == "-O0" || arg == "-O1" || arg == "-O2" || arg == "-O3" ||
+                 arg == "-Os" || arg == "-Oz") {
+            opts.opt_level = std::string(arg.substr(1));
+        }
         else if (arg == "--target" && i + 1 < argc) opts.target_triplet = argv[++i];
         else if (arg == "--tests") opts.include_tests = true;
-        else if (arg == "-I" && i + 1 < argc) opts.search_paths.emplace_back(argv[++i]);
+        else if (arg == "--sys-root" && i + 1 < argc) opts.sys_roots.emplace_back(argv[++i]);
+        else if ((arg == "-I" || arg == "--pkg-dir") && i + 1 < argc) opts.search_paths.emplace_back(argv[++i]);
         else if (arg == "--dep" && i + 1 < argc) opts.dep_libs.emplace_back(argv[++i]);
         else if (arg == "--define" && i + 1 < argc) opts.defines.emplace_back(argv[++i]);
         else if (arg == "--define-file" && i + 1 < argc) opts.define_files.emplace_back(argv[++i]);
@@ -1080,17 +1086,18 @@ int cmd_compile(int argc, char **argv) {
             }
         }
         else if (arg == "--import-exp" && i + 1 < argc) {
-            // Format: <lib>::<block>=<path.taexp>
+            // Format: <lib>[::<block>]=<path.taexp> (supports `<family>/<name>::<block>=...`)
             std::string spec = argv[++i];
             auto eq = spec.find('=');
-            auto cc = spec.find("::");
-            if (eq == std::string::npos || cc == std::string::npos || cc > eq) {
-                std::cerr << "error: --import-exp format is <lib>::<block>=<path.taexp>\n";
+            if (eq == std::string::npos) {
+                std::cerr << "error: --import-exp format is <lib>[::<block>]=<path.taexp>\n";
                 return 1;
             }
-            std::string lib = spec.substr(0, cc);
-            std::string blk = spec.substr(cc + 2, eq - (cc + 2));
+            std::string lhs = spec.substr(0, eq);
             std::string fpath = spec.substr(eq + 1);
+            auto cc = lhs.rfind("::");
+            std::string lib = (cc == std::string::npos) ? lhs : lhs.substr(0, cc);
+            std::string blk = (cc == std::string::npos) ? "v1" : lhs.substr(cc + 2);
             std::vector<uint8_t> raw;
             if (!read_file_bytes(fpath, raw)) {
                 std::cerr << "error: cannot read --import-exp file: " << fpath << "\n";
@@ -1116,23 +1123,33 @@ int cmd_compile(int argc, char **argv) {
             std::string msrc(reinterpret_cast<const char *>(raw.data()), raw.size());
             opts.source_modules.push_back({std::move(mname), std::move(msrc)});
         }
-        else if (in_path.empty() && !arg.starts_with("-")) in_path = std::string(arg);
+        else if (!arg.starts_with("-")) in_paths.emplace_back(arg);
         else {
             std::cerr << "error: unexpected argument in compile: " << arg << "\n";
             return 1;
         }
     }
-    if (in_path.empty() || out_path.empty()) {
-        std::cerr << "error: compile requires <in.ta> and -o <out.taobj>\n";
+    if (in_paths.empty() || out_path.empty()) {
+        std::cerr << "error: compile requires <in.ta>... and -o <out.taobj>\n";
         return 1;
     }
 
+    const std::string &in_path = in_paths[0];
     std::vector<uint8_t> src_bytes;
     if (!read_file_bytes(in_path, src_bytes)) {
         std::cerr << "error: cannot read source file: " << in_path << "\n";
         return 1;
     }
     std::string src(reinterpret_cast<const char *>(src_bytes.data()), src_bytes.size());
+    for (size_t k = 1; k < in_paths.size(); ++k) {
+        std::vector<uint8_t> eb;
+        if (!read_file_bytes(in_paths[k], eb)) {
+            std::cerr << "error: cannot read source file: " << in_paths[k] << "\n";
+            return 1;
+        }
+        opts.extra_sources.emplace_back(
+            in_paths[k], std::string(reinterpret_cast<const char *>(eb.data()), eb.size()));
+    }
 
     opts.source_name = in_path;
     auto res = ta_comp::compile_source(src, opts);
@@ -1177,12 +1194,24 @@ int cmd_test(int argc, char **argv) {
         std::cerr << "error: test requires <in.ta>\n";
         return 1;
     }
-    std::string in_path;
+    std::vector<std::string> in_paths;
+    std::vector<std::string> link_inputs;
+    std::vector<std::string> link_extra_args;
     ta_comp::compile_options opts;
     opts.include_tests = true;
     for (int i = 2; i < argc; ++i) {
         std::string_view arg = argv[i];
-        if (arg == "-I" && i + 1 < argc) opts.search_paths.emplace_back(argv[++i]);
+        if (arg == "--sys-root" && i + 1 < argc) opts.sys_roots.emplace_back(argv[++i]);
+        else if ((arg == "-I" || arg == "--pkg-dir") && i + 1 < argc) opts.search_paths.emplace_back(argv[++i]);
+        else if ((arg == "--link" || arg == "--link-obj") && i + 1 < argc) link_inputs.emplace_back(argv[++i]);
+        else if ((arg == "--provider-exp" || arg == "--bind") && i + 1 < argc) {
+            link_extra_args.emplace_back(arg);
+            link_extra_args.emplace_back(argv[++i]);
+        }
+        else if (arg == "-O0" || arg == "-O1" || arg == "-O2" || arg == "-O3" ||
+                 arg == "-Os" || arg == "-Oz") {
+            opts.opt_level = std::string(arg.substr(1));
+        }
         else if (arg == "--target" && i + 1 < argc) opts.target_triplet = argv[++i];
         else if (arg == "--define" && i + 1 < argc) opts.defines.emplace_back(argv[++i]);
         else if (arg == "--define-file" && i + 1 < argc) opts.define_files.emplace_back(argv[++i]);
@@ -1201,22 +1230,32 @@ int cmd_test(int argc, char **argv) {
             opts.source_modules.push_back(
                 {spec.substr(0, eq), std::string(reinterpret_cast<const char *>(raw.data()), raw.size())});
         }
-        else if (in_path.empty() && !arg.starts_with("-")) in_path = std::string(arg);
+        else if (!arg.starts_with("-")) in_paths.emplace_back(arg);
         else {
             std::cerr << "error: unexpected argument in test: " << arg << "\n";
             return 1;
         }
     }
-    if (in_path.empty()) {
-        std::cerr << "error: test requires <in.ta>\n";
+    if (in_paths.empty()) {
+        std::cerr << "error: test requires <in.ta>...\n";
         return 1;
     }
+    const std::string &in_path = in_paths[0];
     std::vector<uint8_t> src_bytes;
     if (!read_file_bytes(in_path, src_bytes)) {
         std::cerr << "error: cannot read source file: " << in_path << "\n";
         return 1;
     }
     std::string src(reinterpret_cast<const char *>(src_bytes.data()), src_bytes.size());
+    for (size_t k = 1; k < in_paths.size(); ++k) {
+        std::vector<uint8_t> eb;
+        if (!read_file_bytes(in_paths[k], eb)) {
+            std::cerr << "error: cannot read source file: " << in_paths[k] << "\n";
+            return 1;
+        }
+        opts.extra_sources.emplace_back(
+            in_paths[k], std::string(reinterpret_cast<const char *>(eb.data()), eb.size()));
+    }
 
     opts.source_name = in_path;
     auto res = ta_comp::compile_source(src, opts);
@@ -1239,11 +1278,23 @@ int cmd_test(int argc, char **argv) {
         return 1;
     }
 
-    // Link tests.taobj -> tests.tadyn using our own ta link!
+    // Link tests.taobj (+ any --link inputs) -> tests.tadyn using our own ta link!
     std::vector<std::string> largs = {
-        "ta", "link", "--in", obj_path, "--out", dyn_path,
-        "--id", "ta.test." + res.module_name, "--export-name", "ta_test"
+        "ta", "link", "--in", obj_path
     };
+    for (const auto &li : link_inputs) {
+        largs.push_back("--in");
+        largs.push_back(li);
+    }
+    for (const auto &ea : link_extra_args) {
+        largs.push_back(ea);
+    }
+    largs.push_back("--out");
+    largs.push_back(dyn_path);
+    largs.push_back("--id");
+    largs.push_back("ta.test." + res.module_name);
+    largs.push_back("--export-name");
+    largs.push_back("ta_test");
     std::vector<char *> largv;
     for (auto &a : largs) largv.push_back(a.data());
     if (ta_tools::cmd_link(static_cast<int>(largv.size()), largv.data()) != 0) {

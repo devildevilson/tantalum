@@ -301,5 +301,20 @@ if(TA_BUILD_TOOLS)
           $<TARGET_FILE:ta>
           "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/stage7b_demo.ta"
       )
+
+      add_executable(test_stage7c
+        test_stage7c.cpp
+      )
+      target_link_libraries(test_stage7c PRIVATE ta_compiler ta_runtime)
+      target_compile_features(test_stage7c PRIVATE cxx_std_20)
+      target_compile_options(test_stage7c PRIVATE -Wall -Wextra -Wpedantic -Werror)
+      add_dependencies(test_stage7c ta)
+
+      add_test(
+        NAME conformance_stage7c
+        COMMAND test_stage7c
+          $<TARGET_FILE:ta>
+          "${CMAKE_CURRENT_SOURCE_DIR}/fixtures"
+      )
     endif()
 endif()

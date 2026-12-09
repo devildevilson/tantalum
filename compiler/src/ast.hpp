@@ -42,8 +42,9 @@ enum class type_expr_kind {
   meta_type_t,  // f.type, m.ret_type, (meta foo).ret_type
   flags_t,      // flags(E)
   ternary_t,    // cond ? A : B in type position
-  fn_any_t,     // fn (any callable interface constraint)
-  fn_iface_t    // fn(P...) : R | pure fn(P...) : R
+  fn_any_t,         // fn (any callable interface constraint)
+  fn_iface_t,       // fn(P...) : R | pure fn(P...) : R
+  infer_type_param  // T : type nested inside view(T : type), array(T : type, ...), my_box(T : type), etc.
 };
 
 struct type_arg {
@@ -85,9 +86,11 @@ enum class expr_kind {
   type_ctor,  // explicit MyClass{...} construction
   meta_expr,  // meta T / meta fn / meta(X)
   lambda,     // fn [captures](params) : R { body }
-  call,       // f(a, b) or i64(x)
-  field,      // x.f or x.0
-  index       // x[i]
+  call,             // f(a, b) or i64(x)
+  field,            // x.f or x.0
+  index,            // x[i]
+  spread,           // ...tup in call args or tuple literal
+  infer_const_param // N : const usize nested inside array(T : type, N : const usize) / ring(T, N : const usize)
 };
 
 struct expr {
@@ -185,6 +188,8 @@ struct param_decl {
   bool is_vatypes = false;
   bool is_this = false;
   type_ptr type;
+  expr_ptr default_expr; // optional default value `port : u16 = 8080` / `N : const usize = 16`
+  type_ptr default_type; // optional default type `T : type = i32`
 };
 
 struct field_decl {
@@ -263,10 +268,11 @@ struct using_decl {
 
 struct import_decl {
   source_loc loc;
-  bool is_source_mod = false; // `import mod foo` vs `import lib::v1`
-  std::string primary;        // lib or mod name
-  std::string block;          // v1 (for library import)
-  std::string alias;          // optional `as alias`
+  bool is_source_mod = false;   // `import mod foo` vs `import lib::v1`
+  bool is_logical_path = false; // `import <family>/<name>[::<ns_or_export>] [as alias]`
+  std::string primary;          // lib, mod, or logical `<family>/<name>`
+  std::string block;            // optional export block or namespace after `::`
+  std::string alias;            // explicit `as alias` or default last segment
 };
 
 struct enum_variant_decl {
