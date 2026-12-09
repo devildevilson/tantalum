@@ -171,7 +171,7 @@ void test_negative_ctor_and_copy_rules() {
         "  x : i32\n"
         "  ctor(v : i32) : error { x = v; return error(0) }\n"
         "}\n"
-        "fn f() : i32 { a : fobj = 5; return a.x }\n",
+        "fn f() : i32 { a : fobj = {5}; return a.x }\n",
         opts);
     CHECK_TRUE(!r.ok());
     CHECK_TRUE(r.error.find("variant") != std::string::npos);

@@ -25,12 +25,15 @@ struct imported_module_input {
 struct compile_options {
   std::string target_triplet = "linux-x86_64-v1";
   std::string compiler_id = "ta-llvm23-v0";
+  std::string source_name = "<input>";
   bool include_tests = false;
   bool emit_llvm_ir = false;
   std::vector<imported_export_input> library_exports;
   std::vector<imported_module_input> source_modules;
   std::vector<std::string> search_paths;
   std::vector<std::string> dep_libs;
+  std::vector<std::string> defines;      // --define key=tavl_val
+  std::vector<std::string> define_files; // --define-file path.tavl
 };
 
 struct compiled_test_entry {

@@ -90,7 +90,7 @@ fn mixed_order(b : as a, k : const i32, a : any, T : type, fallback : T) : T {
 }
 
 // 5. Generic `mut` swap
-fn swap(T : type, a : mut T, b : mut T) {
+fn swap_vals(T : type, a : mut T, b : mut T) {
   tmp := a
   a = b
   b = tmp
@@ -104,14 +104,14 @@ fn read_getter(T : type, g : getter(T)) : T {
 // 7. Template functions over `view(T)` and `view(mut T)`
 fn sum_view(T : type, v : view(T)) : T {
   acc : mut T = {}
-  for x in v {
+  for x := v {
     acc += x
   }
   return acc
 }
 
 fn fill_view(T : type, v : view(mut T), val : T) {
-  for i in usize(0)..v.len {
+  for i := usize(0)..v.len {
     v[i] = val
   }
 }
@@ -122,7 +122,7 @@ export v1 {
   }
 
   fn double_in_place(v : view(mut i32)) {
-    for i in usize(0)..v.len {
+    for i := usize(0)..v.len {
       v[i] = v[i] * 2
     }
   }
@@ -152,7 +152,7 @@ test "type param, const param, arbitrary order, and mut swap" {
 
   x : mut = 11
   y : mut = 22
-  swap(i32, x, y)
+  swap_vals(i32, x, y)
   assert(x == 22 && y == 11)
 }
 
@@ -193,12 +193,12 @@ test "homogeneous tuple view, view_mut, slice, string view, and unsafe_view" {
   assert(s.len == usize(8))
   assert(s[0] == u8(116)) // 't'
 
-  // Explicit unsafe_view / unsafe_view_mut + sizeof / alignof
-  assert(sizeof(i32) == usize(4))
-  assert(alignof(i64) == usize(8))
-  raw_ro := unsafe_view(i32, mv.ptr, mv.len)
+  // Explicit ta::unsafe_view / ta::unsafe_view_mut + ta::sizeof / ta::alignof
+  assert(ta::sizeof(i32) == usize(4))
+  assert(ta::alignof(i64) == usize(8))
+  raw_ro := ta::unsafe_view(i32, mv.ptr, mv.len)
   assert(sum_view(i32, raw_ro) == 15)
-  raw_rw := unsafe_view_mut(i32, mv.ptr, mv.len)
+  raw_rw := ta::unsafe_view_mut(i32, mv.ptr, mv.len)
   raw_rw[0] = 100
   assert(nums[0] == 100)
 }

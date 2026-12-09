@@ -139,7 +139,7 @@ export v1 abi(std) {
     c1 : my_class = {}         // ctor() -> a=4, b=2 -> 402
     c2 : my_class = {3, 7}     // all-fields positional -> a=3, b=7 -> 307
     c3 : my_class = {b := 9}   // named tuple + default a=4 -> 409
-    c4 : my_class = 5          // direct single-arg ctor(5) -> a=4, b=9 -> 409
+    c4 : my_class = {5}        // direct single-arg ctor(5) -> a=4, b=9 -> 409
     c5 := my_class{10}         // explicit T{10} -> a=4, b=14 -> 414
     c6 := my_class{b := 8, a := 6} // named out-of-order -> 608
 

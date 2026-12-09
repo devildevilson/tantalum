@@ -36,6 +36,8 @@ enum class token_kind {
   kw_ctor,
   kw_dtor,
   kw_copy,
+  kw_swap,
+  kw_default,
   kw_delete,
   kw_class,
   kw_interface,
@@ -46,6 +48,9 @@ enum class token_kind {
   kw_const,
   kw_any,
   kw_type,
+  kw_meta,
+  kw_enum,
+  kw_pure,
   kw_vaargs,
   kw_vatypes,
   kw_match,
@@ -61,7 +66,6 @@ enum class token_kind {
   kw_else,
   kw_while,
   kw_for,
-  kw_in,
   kw_do,
   kw_with,
   kw_return,
@@ -91,6 +95,8 @@ enum class token_kind {
   eq_eq,      // ==
   bang,       // !
   bang_eq,    // !=
+  tilde,      // ~
+  question,   // ?
   lt,         // <
   lt_eq,      // <=
   gt,         // >
@@ -104,10 +110,13 @@ enum class token_kind {
   slash,      // /
   percent,    // %
   amp,        // &
+  amp_eq,     // &=
   amp_amp,    // &&
   pipe,       // |
+  pipe_eq,    // |=
   pipe_pipe,  // ||
   caret,      // ^
+  caret_eq,   // ^=
   shl,        // <<
   shr         // >>
 };

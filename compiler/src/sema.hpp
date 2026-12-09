@@ -5,6 +5,7 @@
 #define TA_COMPILER_SEMA_HPP
 
 #include "ast.hpp"
+#include "tavl.hpp"
 #include "ta_compiler/compiler.hpp"
 
 #include <array>
@@ -31,7 +32,9 @@ enum class sem_type_kind {
   variant_t,
   unique_t,
   shared_t,
-  runtime_iface_t
+  runtime_iface_t,
+  enum_t,
+  flags_t
 };
 
 struct ct_const_val {
@@ -41,11 +44,18 @@ struct ct_const_val {
   bool bool_val = false;
 };
 
+struct sem_enum_variant {
+  std::string name;
+  int64_t value = 0;
+  bool is_composite_mask = false;
+};
+
 struct sem_field {
   std::string name;
   uint32_t type_id = 0;
   uint32_t offset = 0;
   bool is_mut = false;
+  bool is_ref_capture = false;        // hidden pointer to outer local of type `type_id`
   const expr *default_expr = nullptr; // optional default value `a : i32 = 4`
 };
 
@@ -79,17 +89,33 @@ struct sem_type {
   uint32_t shared_block_align = 8;    // shared_t: total heap block alignment
   uint32_t runtime_iface_idx = 0;     // runtime_iface_t: index into sema_result::ifaces
   uint8_t runtime_own = 0;            // runtime_iface_t: ta_runtime_iface_ownership_t
+  uint32_t underlying_tid = 0;        // enum_t / flags_t underlying integer type
+  bool is_flags_enum = false;         // enum_t declared as `enum flags`
+  uint64_t all_flags_mask = 0;        // enum_t / flags_t union of all valid flag bits
+  std::vector<sem_enum_variant> enum_variants;
   std::string dtor_symbol;            // class_t custom dtor ELF symbol
   bool dtor_returns_error = false;    // class_t custom dtor returns `error`
   std::vector<sem_ctor_info> ctors;   // class_t custom constructors
   bool default_ctor_deleted = false;
+  bool default_ctor_defaulted = false;
   bool has_custom_default_ctor = false;
   std::string default_ctor_symbol;
   bool default_ctor_returns_error = false;
+  bool dtor_defaulted = false;
   bool copy_deleted = false;
+  bool copy_defaulted = false;
   std::string copy_symbol;
   bool move_deleted = false;
+  bool move_defaulted = false;
   std::string move_symbol;
+  bool swap_deleted = false;
+  bool swap_defaulted = false;
+  std::string swap_symbol;
+  bool is_named_tuple = false;
+  bool is_fn_functor = false;         // zero-sized unique functor for top-level fn
+  std::string fn_functor_symbol;      // underlying ELF symbol for direct static call
+  bool is_lambda_class = false;       // synthesized functor class for lambda / stateful fn
+  bool has_ref_capture = false;       // contains [&x] capture -> cannot escape scope
   bool can_default_construct = true;
   bool needs_drop = false;            // transitive RAII drop needed
   bool drop_has_error = false;        // transitive drop_effect == error
@@ -121,6 +147,10 @@ struct sem_fn {
   bool is_ctor = false;
   bool is_copy = false;
   bool is_move = false;
+  bool is_swap = false;
+  bool is_pure = false;
+  bool is_fn_thunk = false;           // forwarding operator() thunk for zero-sized fn functor
+  std::string thunk_target_sym;
   uint32_t ctor_class_tid = 0;
   std::vector<bool> ctor_field_auto_default; // fields pre-initialized from default_expr before ctor body
   bool is_extern = false;
@@ -142,6 +172,13 @@ struct sem_error_def {
   std::string slot_symbol;
 };
 
+struct sem_link_id_req {
+  std::string domain_key;
+  std::string entity_key;
+  std::string slot_symbol;
+  bool is_domain_count = false;
+};
+
 struct sem_import_req {
   std::string alias;
   std::string block;
@@ -154,6 +191,7 @@ struct sem_import_req {
 struct sem_iface_method {
   std::string name;
   bool receiver_mut = false;
+  bool is_pure = false;
   std::vector<uint32_t> param_types;
   std::vector<bool> param_is_mut;
   std::vector<bool> param_is_move;
@@ -189,7 +227,37 @@ enum class expr_builtin_op {
   shared_clone,       // s.clone()
   shared_strong_count,// s.strong_count()
   sizeof_op,
-  alignof_op
+  alignof_op,
+  swap_op,
+  class_to_tuple,
+  link_id_slot,
+  meta_field_get,
+  meta_field_set,
+  str_eq,
+  str_ne,
+  enum_name_op,
+  enum_from_name_op,
+  construct_op,
+  destroy_op,
+  view_as_op,
+  view_as_mut_op
+};
+
+struct lambda_cap_init {
+  uint32_t field_idx = 0;
+  uint32_t tid = 0;
+  bool is_ref = false;
+  bool is_move = false;
+  bool use_default = false;
+  std::string outer_var;
+  const expr *init_expr = nullptr;
+};
+
+struct sem_global_functor {
+  std::string source_name;
+  std::string global_sym;
+  uint32_t class_tid = 0;
+  bool is_mut = false;
 };
 
 struct expr_info {
@@ -200,6 +268,11 @@ struct expr_info {
   double const_float = 0.0;
   bool is_const_bool = false;
   bool const_bool = false;
+  bool is_const_str = false;
+  std::string const_str;
+  const tavl_value *tavl_val = nullptr;
+  int ternary_const_taken = 0; // 0=runtime, 1=const then, 2=const else
+  uint32_t enum_tid = 0;       // enum type for enum_name / enum_from_name / flags
   bool is_scalar_cast = false;
   bool is_assert = false;
   bool is_method_call = false;
@@ -211,12 +284,19 @@ struct expr_info {
   uint32_t ctor_class_tid = 0;
   std::vector<uint32_t> field_arg_indices; // per-field arg index into e->elems (UINT32_MAX = default)
   bool is_const_field = false; // e.g. arr.len / tup.len / Ts.len
+  bool is_tuple_const_index = false; // e.g. tup[0] with compile-time constant index
   bool is_error_slot = false;  // global u32 error slot in .ta.error_slots
   bool is_fn_args_tuple = false; // built-in `args` tuple
   bool is_runtime_variant_is = false; // `v is T` on variant
   bool is_smart_deref = false; // auto-deref through unique T / shared T
   bool is_runtime_field = false; // dynamic field access through runtime I
   bool is_runtime_method = false; // dynamic method call through runtime I
+  bool is_functor_call = false;  // receiver is e->lhs directly (not e->lhs->lhs)
+  bool is_direct_fn_call = false; // static call on zero-sized fn functor (no `this` passed)
+  bool is_global_functor = false; // identifier referring to top-level stateful functor global
+  bool is_ref_capture_field = false; // implicit this.field holding ptr to outer local
+  bool is_lambda_ctor = false;    // lambda construction
+  std::vector<lambda_cap_init> lambda_caps;
   uint32_t runtime_iface_idx = 0; // iface index for runtime field/method
   bool uses_with_alloc = false; // make_unique / make_shared bound to `with allocator = impl`
   uint32_t with_alloc_tid = 0;
@@ -249,14 +329,14 @@ struct match_arm_info {
   bool is_else = false;
   uint32_t alt_index = 0;
   uint32_t arm_tid = 0;
+  int64_t enum_val = 0;
 };
 
 struct stmt_info {
   uint32_t var_type_id = 0;
-  bool var_direct_ctor = false;
-  bool var_ctor_returns_error = false;
-  uint32_t var_ctor_class_tid = 0;
-  std::string var_ctor_sym;
+  bool is_ct_only = false; // compile-time only binding (e.g. `m := meta T`)
+  bool var_tuple_to_class = false;
+  std::vector<uint32_t> var_tuple_field_map; // per-class-field index in src tuple (UINT32_MAX = default)
   bool is_ctor_first_init = false;
   uint32_t ctor_init_field_idx = UINT32_MAX;
   std::vector<uint32_t> destr_type_ids;
@@ -269,15 +349,18 @@ struct stmt_info {
   bool has_else_narrow = false;
   uint32_t narrow_else_tid = 0;
   uint32_t narrow_else_alt = 0;
-  // `match v { T0 { ... } T1 { ... } }`
+  // `match v { T0 { ... } T1 { ... } }` or `match e { E::A { ... } ... }`
   uint32_t match_src_tid = 0;
   std::string match_var;
+  bool is_enum_match = false;
   std::vector<match_arm_info> match_arms;
   // `for x in ...` and `for const x in ...`
   uint32_t iter_src_tid = 0;
   uint32_t iter_elem_tid = 0;
   bool is_const_for_type_tuple = false;
   std::vector<const_for_iter> const_for_iters;
+  // `stmt_kind::local_fn`
+  std::vector<lambda_cap_init> local_fn_caps;
 };
 
 struct sema_result {
@@ -286,7 +369,9 @@ struct sema_result {
   std::vector<sem_iface> ifaces;
   std::vector<sem_witness> witnesses;
   std::vector<sem_fn> functions;
+  std::vector<sem_global_functor> global_functors;
   std::vector<sem_error_def> errors;
+  std::vector<sem_link_id_req> link_id_reqs;
   std::vector<sem_import_req> import_reqs;
   std::string alloc_fn_sym;
   std::string free_fn_sym;
@@ -307,6 +392,8 @@ struct resolved_source_module {
 
 struct sema_context {
   std::string target_triplet = "linux-x86_64-v1";
+  std::string source_name = "<input>";
+  const tavl_value *build_config = nullptr;
   const std::vector<imported_export_input> *library_exports = nullptr;
   const std::vector<resolved_source_module> *source_modules = nullptr;
 };

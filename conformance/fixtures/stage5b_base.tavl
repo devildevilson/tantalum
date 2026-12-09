@@ -1,0 +1,14 @@
+// SPDX-FileCopyrightText: 2026 Tantalum Project Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+// Base TAVL configuration for Stage 5B conformance tests
+debug = false
+threads = 4
+mask = 0xFF
+net = {
+  port = 8080
+  tls = true
+  host = "localhost"
+}
+sizes = [16, 32, 64]
+coords = (10, 20.5)

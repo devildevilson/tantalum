@@ -27,6 +27,8 @@ bool triggers_asi(token_kind k) {
     case token_kind::kw_any:
     case token_kind::kw_type:
     case token_kind::kw_vatypes:
+    case token_kind::kw_default:
+    case token_kind::kw_delete:
     case token_kind::rparen:
     case token_kind::rbrace:
     case token_kind::rbracket:
@@ -50,6 +52,8 @@ const std::unordered_map<std::string, token_kind> &keyword_map() {
     {"ctor", token_kind::kw_ctor},
     {"dtor", token_kind::kw_dtor},
     {"copy", token_kind::kw_copy},
+    {"swap", token_kind::kw_swap},
+    {"default", token_kind::kw_default},
     {"delete", token_kind::kw_delete},
     {"class", token_kind::kw_class},
     {"interface", token_kind::kw_interface},
@@ -60,6 +64,9 @@ const std::unordered_map<std::string, token_kind> &keyword_map() {
     {"const", token_kind::kw_const},
     {"any", token_kind::kw_any},
     {"type", token_kind::kw_type},
+    {"meta", token_kind::kw_meta},
+    {"enum", token_kind::kw_enum},
+    {"pure", token_kind::kw_pure},
     {"vaargs", token_kind::kw_vaargs},
     {"vatypes", token_kind::kw_vatypes},
     {"match", token_kind::kw_match},
@@ -75,7 +82,6 @@ const std::unordered_map<std::string, token_kind> &keyword_map() {
     {"else", token_kind::kw_else},
     {"while", token_kind::kw_while},
     {"for", token_kind::kw_for},
-    {"in", token_kind::kw_in},
     {"do", token_kind::kw_do},
     {"with", token_kind::kw_with},
     {"return", token_kind::kw_return},
@@ -120,6 +126,8 @@ const char *token_kind_name(token_kind k) {
     case token_kind::kw_ctor: return "'ctor'";
     case token_kind::kw_dtor: return "'dtor'";
     case token_kind::kw_copy: return "'copy'";
+    case token_kind::kw_swap: return "'swap'";
+    case token_kind::kw_default: return "'default'";
     case token_kind::kw_delete: return "'delete'";
     case token_kind::kw_class: return "'class'";
     case token_kind::kw_interface: return "'interface'";
@@ -130,6 +138,9 @@ const char *token_kind_name(token_kind k) {
     case token_kind::kw_const: return "'const'";
     case token_kind::kw_any: return "'any'";
     case token_kind::kw_type: return "'type'";
+    case token_kind::kw_meta: return "'meta'";
+    case token_kind::kw_enum: return "'enum'";
+    case token_kind::kw_pure: return "'pure'";
     case token_kind::kw_vaargs: return "'vaargs'";
     case token_kind::kw_vatypes: return "'vatypes'";
     case token_kind::kw_match: return "'match'";
@@ -145,7 +156,6 @@ const char *token_kind_name(token_kind k) {
     case token_kind::kw_else: return "'else'";
     case token_kind::kw_while: return "'while'";
     case token_kind::kw_for: return "'for'";
-    case token_kind::kw_in: return "'in'";
     case token_kind::kw_do: return "'do'";
     case token_kind::kw_with: return "'with'";
     case token_kind::kw_return: return "'return'";
@@ -173,6 +183,8 @@ const char *token_kind_name(token_kind k) {
     case token_kind::eq_eq: return "'=='";
     case token_kind::bang: return "'!'";
     case token_kind::bang_eq: return "'!='";
+    case token_kind::tilde: return "'~'";
+    case token_kind::question: return "'?'";
     case token_kind::lt: return "'<'";
     case token_kind::lt_eq: return "'<='";
     case token_kind::gt: return "'>'";
@@ -186,10 +198,13 @@ const char *token_kind_name(token_kind k) {
     case token_kind::slash: return "'/'";
     case token_kind::percent: return "'%'";
     case token_kind::amp: return "'&'";
+    case token_kind::amp_eq: return "'&='";
     case token_kind::amp_amp: return "'&&'";
     case token_kind::pipe: return "'|'";
+    case token_kind::pipe_eq: return "'|='";
     case token_kind::pipe_pipe: return "'||'";
     case token_kind::caret: return "'^'";
+    case token_kind::caret_eq: return "'^='";
     case token_kind::shl: return "'<<'";
     case token_kind::shr: return "'>>'";
   }
@@ -383,6 +398,9 @@ lex_result lex_source(const std::string &src) {
     if (c == '+' && n1 == '=') { push_tok(token_kind::plus_eq, "+=", 2); continue; }
     if (c == '-' && n1 == '=') { push_tok(token_kind::minus_eq, "-=", 2); continue; }
     if (c == '*' && n1 == '=') { push_tok(token_kind::star_eq, "*=", 2); continue; }
+    if (c == '&' && n1 == '=') { push_tok(token_kind::amp_eq, "&=", 2); continue; }
+    if (c == '|' && n1 == '=') { push_tok(token_kind::pipe_eq, "|=", 2); continue; }
+    if (c == '^' && n1 == '=') { push_tok(token_kind::caret_eq, "^=", 2); continue; }
     if (c == '&' && n1 == '&') { push_tok(token_kind::amp_amp, "&&", 2); continue; }
     if (c == '|' && n1 == '|') { push_tok(token_kind::pipe_pipe, "||", 2); continue; }
 
@@ -399,6 +417,8 @@ lex_result lex_source(const std::string &src) {
       case '.': push_tok(token_kind::dot, ".", 1); break;
       case '=': push_tok(token_kind::eq, "=", 1); break;
       case '!': push_tok(token_kind::bang, "!", 1); break;
+      case '~': push_tok(token_kind::tilde, "~", 1); break;
+      case '?': push_tok(token_kind::question, "?", 1); break;
       case '<': push_tok(token_kind::lt, "<", 1); break;
       case '>': push_tok(token_kind::gt, ">", 1); break;
       case '+': push_tok(token_kind::plus, "+", 1); break;

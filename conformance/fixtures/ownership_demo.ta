@@ -147,7 +147,7 @@ export v1 abi(std) {
     if log[0] != 3 || log[1] != 2 || log[2] != 1 { return -2 }
 
     // Part B: loop with continue (drops inner 10) and break (drops inner 20)
-    for i in 0..3 {
+    for i := 0..3 {
       g_loop : trace_guard = {10 + i, lv, pv}
       if i == 0 {
         continue

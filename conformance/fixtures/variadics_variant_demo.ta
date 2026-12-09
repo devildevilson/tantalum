@@ -14,11 +14,11 @@ fn pair_type_counts(A : type, B : type) : usize {
   return A.len + B.len
 }
 
-// 2. Variadic types `Ts : vatypes` + `for const T in Ts`
+// 2. Variadic types `Ts : vatypes` + `for const T := Ts`
 fn sum_sizeof(Ts : vatypes) : usize {
   total : mut usize = 0
-  for const T in Ts {
-    total += sizeof(T)
+  for const T := Ts {
+    total += ta::sizeof(T)
   }
   return total
 }
@@ -35,7 +35,7 @@ class dyn_slot(Ts : vatypes) {
 // 4. Typed `vaargs i32` (forms homogeneous tuple -> supports `for const` and `.view()`)
 fn sum_i32s(xs : vaargs i32) : i32 {
   acc : mut = 0
-  for const x in xs {
+  for const x := xs {
     acc += x
   }
   return acc
@@ -44,7 +44,7 @@ fn sum_i32s(xs : vaargs i32) : i32 {
 // 5. Heterogeneous `vaargs any` + `for const` + `if const ... is ...`
 fn sum_only_ints(xs : vaargs any) : i64 {
   acc : mut i64 = 0
-  for const x in xs {
+  for const x := xs {
     if const x is i32 {
       acc += i64(x)
     } else if const x is i64 {
@@ -59,7 +59,7 @@ fn sum_via_args(a : i32, b : f64, c : i64) : i64 {
   assert(args.len == usize(3))
   assert(args.0 == a)
   acc : mut i64 = 0
-  for const x in args {
+  for const x := args {
     if const x is i32 {
       acc += i64(x)
     } else if const x is i64 {

@@ -208,5 +208,68 @@ if(TA_BUILD_TOOLS)
           $<TARGET_FILE:ta>
           "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/ctor_defaults_demo.ta"
       )
+
+      add_executable(test_stage5a
+        test_stage5a.cpp
+      )
+      target_link_libraries(test_stage5a PRIVATE ta_compiler ta_runtime)
+      target_compile_features(test_stage5a PRIVATE cxx_std_20)
+      target_compile_options(test_stage5a PRIVATE -Wall -Wextra -Wpedantic -Werror)
+      add_dependencies(test_stage5a ta)
+
+      add_test(
+        NAME conformance_stage5a
+        COMMAND test_stage5a
+          $<TARGET_FILE:ta>
+          "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/stage5a_demo.ta"
+      )
+
+      add_executable(test_stage5b
+        test_stage5b.cpp
+      )
+      target_link_libraries(test_stage5b PRIVATE ta_compiler ta_runtime)
+      target_compile_features(test_stage5b PRIVATE cxx_std_20)
+      target_compile_options(test_stage5b PRIVATE -Wall -Wextra -Wpedantic -Werror)
+      add_dependencies(test_stage5b ta)
+
+      add_test(
+        NAME conformance_stage5b
+        COMMAND test_stage5b
+          $<TARGET_FILE:ta>
+          "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/stage5b_demo.ta"
+          "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/stage5b_base.tavl"
+      )
+
+      add_executable(test_stage6a
+        test_stage6a.cpp
+      )
+      target_link_libraries(test_stage6a PRIVATE ta_compiler ta_runtime)
+      target_compile_features(test_stage6a PRIVATE cxx_std_20)
+      target_compile_options(test_stage6a PRIVATE -Wall -Wextra -Wpedantic -Werror)
+      add_dependencies(test_stage6a ta budget_alloc_obj)
+
+      add_test(
+        NAME conformance_stage6a
+        COMMAND test_stage6a
+          $<TARGET_FILE:ta>
+          $<TARGET_OBJECTS:budget_alloc_obj>
+          "${CMAKE_CURRENT_SOURCE_DIR}/fixtures"
+      )
+
+      add_executable(test_stage6b
+        test_stage6b.cpp
+      )
+      target_link_libraries(test_stage6b PRIVATE ta_compiler ta_runtime)
+      target_compile_features(test_stage6b PRIVATE cxx_std_20)
+      target_compile_options(test_stage6b PRIVATE -Wall -Wextra -Wpedantic -Werror)
+      add_dependencies(test_stage6b ta budget_alloc_obj)
+
+      add_test(
+        NAME conformance_stage6b
+        COMMAND test_stage6b
+          $<TARGET_FILE:ta>
+          $<TARGET_OBJECTS:budget_alloc_obj>
+          "${CMAKE_CURRENT_SOURCE_DIR}/fixtures"
+      )
     endif()
 endif()

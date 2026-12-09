@@ -1,0 +1,331 @@
+// SPDX-FileCopyrightText: 2026 Tantalum Project Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+module stage5a_demo
+
+// ---- 1. `= default`, `swap(o)`, recursive memberwise copy/move/swap ----
+
+class tracked {
+  val : mut i32 = 1
+  ev : view(mut i32) // [copies, moves, swaps, drops]
+
+  ctor(v : i32, e : view(mut i32)) {
+    val = v
+    ev = e
+  }
+
+  copy(o) {
+    val = o.val + 10
+    ev = o.ev
+    ev[0] += 1
+  }
+
+  move(o) {
+    val = o.val + 100
+    ev = o.ev
+    ev[1] += 1
+  }
+
+  swap(o) {
+    tmp := val
+    val = o.val
+    o.val = tmp
+    ev[2] += 1
+  }
+
+  dtor() {
+    ev[3] += 1
+  }
+}
+
+class wrapper {
+  tag : mut i32 = 7
+  inner : mut tracked
+
+  ctor(t : i32, v : i32, e : view(mut i32)) {
+    tag = t
+    inner = tracked{v, e}
+  }
+
+  copy = default
+  move = default
+  swap = default
+  dtor = default
+}
+
+class defaulted_box {
+  a : i32 = 4
+  b : i32 = 9
+
+  ctor() = default
+  ctor(v : i32) {
+    b = v * 2
+  }
+  dtor = default
+}
+
+// ---- 2. Interfaces & Function Overloading ----
+
+interface base_i {
+  id : i32
+  fn rank(this : self) : i32 {
+    return this.id
+  }
+}
+
+interface sub_i : base_i {
+  extra : i32
+}
+
+class c_base : base_i {
+  id : i32 = 10
+}
+
+class c_sub : sub_i {
+  id : i32 = 20
+  extra : i32 = 5
+}
+
+class c_exact : sub_i {
+  id : i32 = 30
+  extra : i32 = 6
+}
+
+fn tag_of(x : i32) : i32 { return 100 + x }
+fn tag_of(x : i64) : i32 { return 200 + i32(x) }
+fn tag_of(x : f64) : i32 { return 300 + i32(x) }
+fn tag_of(x : defaulted_box) : i32 { return 400 + x.a + x.b }
+
+fn combine(a : i32) : i32 { return a * 2 }
+fn combine(a : i32, b : i32) : i32 { return a * 10 + b }
+
+fn score(x : c_exact) : i32 { return 1000 + x.id }
+fn score(x : sub_i) : i32 { return 2000 + x.id + x.extra }
+fn score(x : base_i) : i32 { return 3000 + x.id }
+fn score(x : number) : i32 { return 4000 + i32(x) }
+fn score(x : any) : i32 { _ := x; return 5000 }
+
+// ---- 3. Class <-> Tuple & Type-Tuple helpers ----
+
+class point2d {
+  x : i32 = 1
+  y : f64 = 2.5
+}
+
+fn first_type_size(Ts : vatypes) : usize {
+  return ta::sizeof(Ts[0])
+}
+
+fn second_type_size(Ts : vatypes) : usize {
+  return ta::sizeof(Ts[1])
+}
+
+fn make_zero_of_first(Ts : vatypes) : Ts[0] {
+  z : Ts[0] = {}
+  return z
+}
+
+fn sum_field_sizes(T : type) : usize {
+  total : mut usize = 0
+  for const F := ta::tuple(T) {
+    total += ta::sizeof(F)
+  }
+  return total
+}
+
+// ---- Tests ----
+
+test "defaulted ops, swap, and recursive memberwise copy/move/swap" {
+  // ctor() = default coexists with custom ctor(v)
+  d0 : defaulted_box = {}
+  d1 : defaulted_box = {5}
+  d2 := defaulted_box{8}
+  assert(d0.a == 4 && d0.b == 9)
+  assert(d1.a == 4 && d1.b == 10)
+  assert(d2.a == 4 && d2.b == 16)
+
+  // Global swap on scalars, tuples, and arrays
+  sx : mut = 11
+  sy : mut = 22
+  swap(sx, sy)
+  assert(sx == 22 && sy == 11)
+
+  t1 : mut = {1, 2.5}
+  t2 : mut = {9, 7.5}
+  swap(t1, t2)
+  assert(t1[0] == 9 && t2[0] == 1 && t1[1] == 7.5 && t2[1] == 2.5)
+
+  arr1 : mut array(i32, 2) = {10, 20}
+  arr2 : mut array(i32, 2) = {30, 40}
+  swap(arr1, arr2)
+  assert(arr1[0] == 30 && arr1[1] == 40 && arr2[0] == 10 && arr2[1] == 20)
+
+  // Recursive copy/move/swap on `wrapper` with `= default`!
+  ev_arr : mut array(i32, 4) = {0, 0, 0, 0}
+  ev := ev_arr.view_mut()
+  do {
+    w1 : mut wrapper = {1, 5, ev}
+    w2 : mut wrapper = {2, 9, ev}
+
+    // swap(w1, w2) swaps `tag` AND calls `tracked::swap`!
+    swap(w1, w2)
+    assert(w1.tag == 2 && w1.inner.val == 9)
+    assert(w2.tag == 1 && w2.inner.val == 5)
+    assert(ev[2] == 1)
+
+    // copy = default calls `tracked::copy`!
+    w3 := w1
+    assert(w3.tag == 2 && w3.inner.val == 19)
+    assert(ev[0] == 1)
+
+    // move = default calls `tracked::move` and suppresses w3's dtor!
+    w4 := move w3
+    assert(w4.tag == 2 && w4.inner.val == 119)
+    assert(ev[1] == 1)
+  }
+  // 3 live wrappers dropped (w1, w2, w4; w3 was moved)
+  assert(ev[3] == 3)
+}
+
+test "for := and for : mut = loops plus freed 'in' identifier" {
+  // `in` is now a normal identifier!
+  in := 7
+  assert(in == 7)
+
+  acc : mut = 0
+  for i := 1..=5 {
+    acc += i
+  }
+  assert(acc == 15)
+
+  // Mutable range loop variable
+  mut_sum : mut = 0
+  for i : mut = 0..3 {
+    i += 10
+    mut_sum += i
+  }
+  assert(mut_sum == 33)
+
+  // In-place mutation via `for x : mut = arr` and `for x : mut = mv`
+  nums : mut array(i32, 4) = {1, 2, 3, 4}
+  for x : mut = nums {
+    x *= 2
+  }
+  assert(nums[0] == 2 && nums[1] == 4 && nums[2] == 6 && nums[3] == 8)
+
+  mv := nums.view_mut()
+  for x : mut = mv {
+    x += 1
+  }
+  assert(nums[0] == 3 && nums[1] == 5 && nums[2] == 7 && nums[3] == 9)
+
+  // Heterogeneous mutable tuple in-place mutation via `for const x : mut = tup`
+  ht : mut = {10, 2.5}
+  for const el : mut = ht {
+    if const el is i32 {
+      el += 5
+    } else if const el is f64 {
+      el += 1.5
+    }
+  }
+  assert(ht[0] == 15 && ht[1] == 4.0)
+}
+
+test "ta:: namespace, ta::sizeof, ta::typeof, ta::tuple, and tuple indexing" {
+  // ta::sizeof & ta::alignof work on BOTH types and expressions
+  a := 42
+  b := 3.5
+  assert(ta::sizeof(i32) == usize(4))
+  assert(ta::sizeof(a) == usize(4))
+  assert(ta::sizeof(a + 1) == usize(4))
+  assert(ta::alignof(f64) == usize(8))
+  assert(ta::alignof(b) == usize(8))
+
+  // ta::typeof(expr) in type position & `if const ... is ...`
+  c : ta::typeof(a + 10) = 99
+  d : ta::typeof(b) = 1.25
+  assert(c == 99 && d == 1.25)
+  assert(ta::sizeof(ta::typeof(b)) == usize(8))
+
+  is_i32 : mut = false
+  if const ta::typeof(a + 1) is i32 {
+    is_i32 = true
+  }
+  assert(is_i32)
+
+  // Heterogeneous tuple indexing `tup[0]`, `tup[1]` + mutable write
+  tup : mut = {1, 0.5, true}
+  v0 := tup[0]
+  v1 := tup[1]
+  v2 := tup[2]
+  assert(v0 == 1 && v1 == 0.5 && v2)
+  tup[0] = 77
+  assert(tup[0] == 77)
+
+  // Type-tuple indexing `Ts[0]`, `Ts[1]`
+  assert(first_type_size(u8, i64) == usize(1))
+  assert(second_type_size(u8, i64) == usize(8))
+  z64 := make_zero_of_first(i64, u8)
+  assert(z64 == i64(0))
+
+  // Class <-> Tuple via `ta::tuple(obj)` and `ta::tuple(T)`
+  p : point2d = {10, 4.5}
+  pt : ta::tuple(point2d) = ta::tuple(p)
+  assert(pt.x == 10 && pt.y == 4.5)
+  assert(pt.0 == 10 && pt.1 == 4.5)
+  assert(pt[0] == 10 && pt[1] == 4.5)
+  assert(ta::tuple(point2d).len == usize(2))
+  assert(ta::sizeof(ta::tuple(point2d)[0]) == usize(4))
+  assert(ta::sizeof(ta::tuple(point2d)[1]) == usize(8))
+  assert(sum_field_sizes(point2d) == usize(12))
+
+  // Named tuple -> Class (out-of-order and partial with defaults!)
+  nt := {y := 9.5, x := 33}
+  p2 : point2d = nt
+  assert(p2.x == 33 && p2.y == 9.5)
+
+  nt_partial := {x := 55}
+  p3 : point2d = nt_partial
+  assert(p3.x == 55 && p3.y == 2.5)
+
+  // Positional tuple -> Class
+  pos_t := {7, 8.25}
+  p4 : point2d = pos_t
+  assert(p4.x == 7 && p4.y == 8.25)
+
+  // Round-trip class -> tuple -> class
+  p5 : point2d = ta::tuple(p2)
+  assert(p5.x == 33 && p5.y == 9.5)
+
+  // ta::unsafe_view / ta::unsafe_view_mut
+  buf : mut array(i32, 3) = {5, 6, 7}
+  mv := buf.view_mut()
+  ro := ta::unsafe_view(i32, mv.ptr, mv.len)
+  assert(ro[2] == 7)
+  rw := ta::unsafe_view_mut(i32, mv.ptr, mv.len)
+  rw[2] = 70
+  assert(buf[2] == 70)
+}
+
+test "function overloading by concrete types, arity, and nominal interfaces" {
+  // Concrete type overloading + default literal preference
+  assert(tag_of(5) == 105)
+  assert(tag_of(i64(5)) == 205)
+  assert(tag_of(2.0) == 302)
+  assert(tag_of(defaulted_box{}) == 413)
+
+  // Arity overloading
+  assert(combine(6) == 12)
+  assert(combine(6, 7) == 67)
+
+  // Specificity hierarchy: exact concrete > derived iface > base iface > number > any
+  ex : c_exact = {}
+  sb : c_sub = {}
+  bs : c_base = {}
+  assert(score(ex) == 1030)
+  assert(score(sb) == 2025)
+  assert(score(bs) == 3010)
+  assert(score(42) == 4042)
+  assert(score(3.0) == 4003)
+  assert(score(true) == 5000)
+}

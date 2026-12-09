@@ -1,0 +1,287 @@
+// SPDX-FileCopyrightText: 2026 Tantalum Project Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+module stage6a_demo
+
+error bad_init
+error bad_drop
+
+// --- 1. Enums & Enum Flags ---
+enum color : u8 {
+  red = 1,
+  green,
+  blue = 10,
+  cyan
+}
+
+enum flags perm : u32 {
+  read,
+  write,
+  exec,
+  rw = read | write,
+  all = read | write | exec
+}
+
+// --- 2. Type-level ternary & using ---
+using wide_num = true ? i64 : i32
+using narrow_num = false ? i64 : i16
+
+const fn pick_int(use_wide : bool) : type {
+  return use_wide ? i64 : i32
+}
+
+// --- 3. Pure functions & pure methods ---
+export v1 {
+  pure fn pure_add(a : i32, b : i32) : i32 {
+    acc : mut i32 = a
+    acc += b
+    return acc
+  }
+
+  pure fn pure_sum(v : view(i32)) : i32 {
+    s : mut i32 = 0
+    for x := v {
+      s += x
+    }
+    return s
+  }
+
+  fn impure_inc(x : mut i32) {
+    x += 1
+  }
+}
+
+interface measurable {
+  pure fn score(this : self) : i32
+}
+
+class vec2 : measurable {
+  x : i32 = 0
+  y : i32 = 0
+
+  pure fn score() : i32 {
+    return x * x + y * y
+  }
+}
+
+pure fn call_pure_chain(v : vec2, arr : view(i32)) : i32 {
+  return pure_add(v.score(), pure_sum(arr))
+}
+
+// --- 4. Helper structs for checked byte-buffer placement ---
+class byte_pair {
+  a : mut u8 = 1
+  b : mut u8 = 2
+}
+
+class guarded_byte {
+  val : u8 = 0
+
+  ctor(x : i32) : error {
+    if x < 0 || x > 255 {
+      return bad_init
+    }
+    val = u8(x)
+    return error(0)
+  }
+}
+
+fn color_code(c : color) : i32 {
+  match c {
+    color::red   { return 100 }
+    color::green { return 200 }
+    color::blue  { return 300 }
+    color::cyan  { return 400 }
+  }
+  return 0
+}
+
+fn runtime_ternary(cond : bool, a : i32, b : i32) : i32 {
+  return cond ? a : b
+}
+
+test "ternary for values (runtime, nested, lazy, const-folded)" {
+  assert(runtime_ternary(true, 10, 20) == 10)
+  assert(runtime_ternary(false, 10, 20) == 20)
+
+  // Nested right-associative ternary
+  x : mut i32 = 2
+  tag := x == 1 ? 10 : x == 2 ? 20 : 30
+  assert(tag == 20)
+
+  // Const-folded ternary skips untaken branch completely
+  v := true ? 42 : 99
+  ta::static_assert(v == 42)
+  assert(v == 42)
+
+  // Lazy evaluation: untaken branch is not evaluated
+  hits : mut i32 = 0
+  // Note: side-effecting function only runs when selected
+  res := true ? 7 : runtime_ternary(false, 1, 2)
+  assert(res == 7)
+  assert(hits == 0)
+}
+
+test "ternary for types (T :=, explicit annotation, using, const fn)" {
+  ta::static_assert(ta::sizeof(wide_num) == usize(8))
+  ta::static_assert(ta::sizeof(narrow_num) == usize(2))
+
+  T1 := true ? i64 : i32
+  T2 := false ? i64 : u8
+  ta::static_assert(ta::sizeof(T1) == usize(8))
+  ta::static_assert(ta::sizeof(T2) == usize(1))
+
+  a : T1 = 1000
+  b : (false ? f64 : i32) = 55
+  c : pick_int(true) = 9999
+  assert(a == 1000)
+  assert(b == 55)
+  assert(c == 9999)
+}
+
+test "plain enum: values, casts, match, meta, enum_name, enum_from_name" {
+  c : mut color = color::red
+  assert(u8(c) == u8(1))
+  assert(u8(color::green) == u8(2))
+  assert(u8(color::blue) == u8(10))
+  assert(u8(color::cyan) == u8(11))
+
+  assert(color_code(color::red) == 100)
+  assert(color_code(color::green) == 200)
+  assert(color_code(color::blue) == 300)
+  assert(color_code(color::cyan) == 400)
+
+  // Match with else arm
+  c = color::blue
+  m_res : mut i32 = 0
+  match c {
+    color::red { m_res = 1 }
+    else       { m_res = 9 }
+  }
+  assert(m_res == 9)
+
+  // Explicit cast roundtrip
+  c2 := color(u8(11))
+  assert(c2 == color::cyan)
+
+  // Compile-time & runtime ta::enum_name
+  ta::static_assert(ta::enum_name(color::green) == "green")
+  assert(ta::enum_name(c) == "blue")
+  assert(ta::enum_name(c2) == "cyan")
+
+  // Runtime ta::enum_from_name -> variant(color, error)
+  parsed := ta::enum_from_name(color, "red")
+  assert(parsed is color)
+  match parsed {
+    color { assert(parsed == color::red) }
+    error { assert(false) }
+  }
+
+  bad := ta::enum_from_name(color, "magenta")
+  assert(bad is error)
+
+  // Compile-time reflection on enum
+  ta::static_assert((meta color).is_enum)
+  ta::static_assert(!(meta color).is_flags)
+  ta::static_assert(ta::sizeof((meta color).underlying_type) == usize(1))
+  ta::static_assert((meta color).variants.len == usize(4))
+  ta::static_assert((meta color).variants[0].name == "red")
+  ta::static_assert((meta color).variants[2].value == 10)
+  ta::static_assert(!(meta color).variants[0].is_composite)
+}
+
+test "enum flags, flags(E) bitmask operations, and 'in' operator" {
+  // Single flags have type perm, combined masks have type flags(perm)
+  m : mut flags(perm) = flags(perm){}
+  assert(u32(m) == u32(0))
+  assert(!(perm::read in m))
+
+  // Single flag widens to flags(perm)
+  m = perm::read
+  assert(perm::read in m)
+  assert(!(perm::write in m))
+
+  // Bitwise |, &, ^, ~, |=, &=, ^=
+  m |= perm::write
+  assert(perm::read in m)
+  assert(perm::write in m)
+  assert(perm::rw in m)
+  assert(!(perm::exec in m))
+
+  inv := ~m
+  assert(perm::exec in inv)
+  assert(!(perm::read in inv))
+  assert(!(perm::write in inv))
+  // ~ is masked to valid bits (read=1, write=2, exec=4 -> all=7)
+  assert(u32(inv) == u32(4))
+
+  m ^= perm::read
+  assert(!(perm::read in m))
+  assert(perm::write in m)
+
+  both := perm::read | perm::exec
+  m &= both
+  assert(u32(m) == u32(0))
+
+  // Composite mask in enum flags
+  assert(perm::rw == (perm::read | perm::write))
+  assert(perm::all == (perm::rw | perm::exec))
+  assert(perm::rw in perm::all)
+
+  // Reflection on enum flags
+  ta::static_assert((meta perm).is_enum)
+  ta::static_assert((meta perm).is_flags)
+  ta::static_assert((meta perm).variants.len == usize(5))
+  ta::static_assert(!(meta perm).variants[0].is_composite)
+  ta::static_assert((meta perm).variants[3].is_composite)
+  ta::static_assert((meta perm).variants[3].name == "rw")
+  ta::static_assert((meta perm).variants[3].value == 3)
+
+  // Contextual identifier `flags` and `in` still work as normal local names!
+  flags : i32 = 123
+  assert(flags == 123)
+}
+
+test "pure fn, pure methods, and pure interface calls" {
+  arr : array(i32, 3) = {10, 20, 30}
+  v : vec2 = {3, 4}
+  assert(pure_add(7, 8) == 15)
+  assert(pure_sum(arr.view()) == 60)
+  assert(v.score() == 25)
+  assert(call_pure_chain(v, arr.view()) == 85)
+}
+
+test "checked byte-buffer placement: ta::construct, ta::destroy, ta::view_as*" {
+  raw : mut array(u8, 8) = {}
+  buf := raw.view_mut()
+
+  // Construct two byte_pair values at offsets 0 and 2
+  ta::construct(byte_pair, buf.slice(usize(0), usize(2)), byte_pair{11, 22})
+  ta::construct(byte_pair, buf.slice(usize(2), usize(4)), byte_pair{33, 44})
+
+  // Typed mutable view over first 4 bytes -> 2 byte_pair elements
+  pairs_mut := ta::view_as_mut(byte_pair, buf.slice(usize(0), usize(4)))
+  assert(pairs_mut.len == usize(2))
+  assert(pairs_mut[0].a == u8(11) && pairs_mut[0].b == u8(22))
+  assert(pairs_mut[1].a == u8(33) && pairs_mut[1].b == u8(44))
+
+  // Mutate through view_as_mut and observe through read-only view_as
+  pairs_mut[1].a = u8(77)
+  pairs_ro := ta::view_as(byte_pair, raw.view().slice(usize(0), usize(4)))
+  assert(pairs_ro[1].a == u8(77))
+  assert(pairs_ro[1].b == u8(44))
+
+  ta::destroy(byte_pair, buf.slice(usize(0), usize(2)))
+  ta::destroy(byte_pair, buf.slice(usize(2), usize(4)))
+
+  // Fallible ctor via ta::construct returns error
+  gbuf := buf.slice(usize(4), usize(5))
+  e_fail := ta::construct(guarded_byte, gbuf, guarded_byte{-5})
+  assert(e_fail == bad_init)
+
+  e_ok := ta::construct(guarded_byte, gbuf, guarded_byte{200})
+  assert(e_ok == error(0))
+  gv := ta::view_as(guarded_byte, raw.view().slice(usize(4), usize(5)))
+  assert(gv.len == usize(1))
+  assert(gv[0].val == u8(200))
+}

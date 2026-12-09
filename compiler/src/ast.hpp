@@ -16,6 +16,7 @@ namespace ta_comp {
 struct type_expr;
 struct expr;
 struct stmt;
+struct fn_decl;
 
 using type_ptr = std::unique_ptr<type_expr>;
 using expr_ptr = std::unique_ptr<expr>;
@@ -34,7 +35,14 @@ enum class type_expr_kind {
   variant,    // variant(T, error)
   unique,       // unique T
   shared,       // shared T
-  runtime_iface // runtime I | runtime mut I
+  runtime_iface,// runtime I | runtime mut I
+  typeof_t,     // ta::typeof(expr)
+  index_t,      // Ts[i]
+  meta_type_t,  // f.type, m.ret_type, (meta foo).ret_type
+  flags_t,      // flags(E)
+  ternary_t,    // cond ? A : B in type position
+  fn_any_t,     // fn (any callable interface constraint)
+  fn_iface_t    // fn(P...) : R | pure fn(P...) : R
 };
 
 struct type_arg {
@@ -47,8 +55,11 @@ struct type_expr {
   type_expr_kind kind = type_expr_kind::named;
   source_loc loc;
   std::string name;              // named / as_param target / applied template name
-  bool is_mut = false;           // view(mut T)
-  std::vector<type_ptr> args;    // tuple elems / view elem / array elem / variant alts / unique inner
+  bool is_mut = false;           // view(mut T) / runtime mut I
+  bool is_pure = false;          // pure fn(...) : R
+  std::vector<type_ptr> args;    // tuple elems / view elem / array elem / variant alts / unique inner / fn params
+  std::vector<bool> fn_param_is_mut; // for fn_iface_t parameter mutability
+  type_ptr fn_ret_type;          // for fn_iface_t return type (nullptr => unit)
   std::vector<expr_ptr> expr_args; // array length expr
   std::vector<type_arg> app_args;  // applied template args (types or const exprs)
 };
@@ -64,9 +75,13 @@ enum class expr_kind {
   unary,      // -e, !e
   move_expr,  // move x
   binary,     // a + b, a == b, ...
+  in_op,      // flag in mask
+  ternary,    // cond ? then_e : else_e
   is_type,    // a is f64, a is number, T is my_iface
   type_value, // view(mut i32), array(i32, 4), etc. passed as `type` argument
   type_ctor,  // explicit MyClass{...} construction
+  meta_expr,  // meta T / meta fn / meta(X)
+  lambda,     // fn [captures](params) : R { body }
   call,       // f(a, b) or i64(x)
   field,      // x.f or x.0
   index       // x[i]
@@ -82,13 +97,16 @@ struct expr {
   token_kind op = token_kind::eof;
   expr_ptr lhs;
   expr_ptr rhs;
+  expr_ptr else_expr;        // for ternary
   type_ptr target_type;      // for is_type / type_value / type_ctor
   std::vector<expr_ptr> elems; // tuple_lit / call args / type_ctor args
   std::vector<std::string> elem_names; // optional named tuple elements `{b := 10}`
+  std::shared_ptr<fn_decl> lambda_fn;  // for expr_kind::lambda
 };
 
 enum class stmt_kind {
   var_decl,      // a := expr | a : mut = expr | a : T = expr | a : mut T = expr
+  local_fn,      // fn counter [mut n : i32 = 0] () : i32 { ... }
   tuple_destr,   // {a, b} := expr
   assign,        // lhs = rhs (or +=, -=, *=)
   expr_stmt,
@@ -127,6 +145,25 @@ struct stmt {
   std::vector<stmt_ptr> body;
   std::vector<stmt_ptr> else_body;
   std::vector<match_arm> match_arms;
+  std::shared_ptr<fn_decl> local_fn_decl; // for stmt_kind::local_fn
+};
+
+enum class capture_kind {
+  by_val,      // [x] or [mut x]
+  by_move,     // [move x]
+  by_ref,      // [&x]
+  init_field,  // [n := expr] | [mut n := expr] | [n : T = expr] | [mut n : T = expr]
+  default_val, // [=]
+  default_ref  // [&]
+};
+
+struct capture_decl {
+  source_loc loc;
+  capture_kind kind = capture_kind::by_val;
+  std::string name;
+  bool is_mut = false;
+  type_ptr type;
+  expr_ptr init;
 };
 
 struct param_decl {
@@ -157,6 +194,7 @@ struct fn_decl {
   std::string export_block;  // non-empty if exported (e.g. "v1")
   std::string export_abi;    // e.g. "std", "C"
   std::string ns_prefix;     // namespace prefix if inside namespace
+  std::vector<capture_decl> captures; // optional `[...]` captures on stateful fn / lambda
   std::vector<param_decl> params;
   type_ptr ret_type;         // nullptr => unit
   std::vector<stmt_ptr> body;
@@ -165,7 +203,11 @@ struct fn_decl {
   bool is_ctor = false;
   bool is_copy = false;
   bool is_move = false;
+  bool is_swap = false;
+  bool is_const_fn = false;
+  bool is_pure = false;
   bool is_deleted = false;
+  bool is_defaulted = false;
 };
 
 struct interface_decl {
@@ -217,6 +259,22 @@ struct import_decl {
   std::string alias;          // optional `as alias`
 };
 
+struct enum_variant_decl {
+  source_loc loc;
+  std::string name;
+  expr_ptr value_expr; // optional explicit value
+};
+
+struct enum_decl {
+  source_loc loc;
+  std::string name;
+  std::string ns_prefix;
+  std::string export_block;
+  bool is_flags = false;
+  type_ptr underlying_type; // optional `: u8` / `: u32`
+  std::vector<enum_variant_decl> variants;
+};
+
 struct error_decl {
   source_loc loc;
   std::string path; // e.g. "oom" or "parse::eof"
@@ -235,6 +293,7 @@ struct module_ast {
   std::vector<import_decl> imports;
   std::vector<using_decl> usings;
   std::vector<error_decl> errors;
+  std::vector<enum_decl> enums;
   std::vector<interface_decl> interfaces;
   std::vector<class_decl> classes;
   std::vector<impl_decl> impls;
@@ -248,6 +307,15 @@ struct module_ast {
     std::string target_name;
   };
   std::vector<reexport> reexports;
+
+  // Top-level `if const <cond> { ... } else { ... }`
+  struct top_if_const {
+    source_loc loc;
+    expr_ptr cond;
+    std::unique_ptr<module_ast> then_mod;
+    std::unique_ptr<module_ast> else_mod;
+  };
+  std::vector<top_if_const> top_if_consts;
 };
 
 } // namespace ta_comp

@@ -7,9 +7,11 @@
 #include "lexer.hpp"
 #include "parser.hpp"
 #include "sema.hpp"
+#include "tavl.hpp"
 
 #include <filesystem>
 #include <fstream>
+#include <set>
 
 namespace ta_comp {
 
@@ -60,7 +62,55 @@ compile_output compile_source(const std::string &source, const compile_options &
     resolved_mods.push_back({sm.mod_name, std::move(mparsed.mod)});
   }
 
-  for (const auto &imp : parsed.mod.imports) {
+  // Build `ta::build` TAVL configuration from compiler defaults + --define-file + --define
+  tavl_value build_cfg = tavl_value::make_object();
+  build_cfg.fields.push_back({"target", tavl_value::make_str(opts.target_triplet)});
+  const std::set<std::string> reserved_build_keys = {"target"};
+
+  for (const auto &df_path : opts.define_files) {
+    std::vector<uint8_t> raw;
+    if (!read_file_bytes(df_path, raw)) {
+      out.error = "cannot read --define-file: " + df_path;
+      return out;
+    }
+    std::string df_src(reinterpret_cast<const char *>(raw.data()), raw.size());
+    tavl_value doc;
+    std::string terr;
+    if (!parse_tavl_document(df_src, doc, terr)) {
+      out.error = "error in --define-file '" + df_path + "': " + terr;
+      return out;
+    }
+    if (!merge_tavl_objects(build_cfg, doc, reserved_build_keys, terr)) {
+      out.error = "error merging --define-file '" + df_path + "': " + terr;
+      return out;
+    }
+  }
+  for (const auto &def_arg : opts.defines) {
+    tavl_value doc;
+    std::string terr;
+    if (!parse_tavl_document(def_arg, doc, terr)) {
+      out.error = "error in --define '" + def_arg + "': " + terr;
+      return out;
+    }
+    if (!merge_tavl_objects(build_cfg, doc, reserved_build_keys, terr)) {
+      out.error = "error merging --define '" + def_arg + "': " + terr;
+      return out;
+    }
+  }
+
+  // Collect all import declarations recursively (including inside top-level `if const`)
+  std::vector<const import_decl *> all_imports;
+  auto collect_imports = [&](auto &self, const module_ast &m) -> void {
+    for (const auto &imp : m.imports) all_imports.push_back(&imp);
+    for (const auto &tic : m.top_if_consts) {
+      if (tic.then_mod) self(self, *tic.then_mod);
+      if (tic.else_mod) self(self, *tic.else_mod);
+    }
+  };
+  collect_imports(collect_imports, parsed.mod);
+
+  for (const import_decl *imp_ptr : all_imports) {
+    const auto &imp = *imp_ptr;
     if (imp.is_source_mod) {
       bool already = false;
       for (const auto &rm : resolved_mods) {
@@ -114,6 +164,8 @@ compile_output compile_source(const std::string &source, const compile_options &
 
   sema_context sctx;
   sctx.target_triplet = opts.target_triplet;
+  sctx.source_name = opts.source_name;
+  sctx.build_config = &build_cfg;
   sctx.library_exports = &resolved_exps;
   sctx.source_modules = &resolved_mods;
 

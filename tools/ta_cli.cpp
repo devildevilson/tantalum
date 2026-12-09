@@ -1068,6 +1068,8 @@ int cmd_compile(int argc, char **argv) {
         else if (arg == "--tests") opts.include_tests = true;
         else if (arg == "-I" && i + 1 < argc) opts.search_paths.emplace_back(argv[++i]);
         else if (arg == "--dep" && i + 1 < argc) opts.dep_libs.emplace_back(argv[++i]);
+        else if (arg == "--define" && i + 1 < argc) opts.defines.emplace_back(argv[++i]);
+        else if (arg == "--define-file" && i + 1 < argc) opts.define_files.emplace_back(argv[++i]);
         else if (arg == "--emit-exp" && i + 1 < argc) {
             std::string spec = argv[++i];
             auto eq = spec.find('=');
@@ -1132,6 +1134,7 @@ int cmd_compile(int argc, char **argv) {
     }
     std::string src(reinterpret_cast<const char *>(src_bytes.data()), src_bytes.size());
 
+    opts.source_name = in_path;
     auto res = ta_comp::compile_source(src, opts);
     if (!res.ok()) {
         std::cerr << in_path << ":" << res.error << "\n";
@@ -1180,6 +1183,9 @@ int cmd_test(int argc, char **argv) {
     for (int i = 2; i < argc; ++i) {
         std::string_view arg = argv[i];
         if (arg == "-I" && i + 1 < argc) opts.search_paths.emplace_back(argv[++i]);
+        else if (arg == "--target" && i + 1 < argc) opts.target_triplet = argv[++i];
+        else if (arg == "--define" && i + 1 < argc) opts.defines.emplace_back(argv[++i]);
+        else if (arg == "--define-file" && i + 1 < argc) opts.define_files.emplace_back(argv[++i]);
         else if (arg == "--import-mod" && i + 1 < argc) {
             std::string spec = argv[++i];
             auto eq = spec.find('=');
@@ -1212,6 +1218,7 @@ int cmd_test(int argc, char **argv) {
     }
     std::string src(reinterpret_cast<const char *>(src_bytes.data()), src_bytes.size());
 
+    opts.source_name = in_path;
     auto res = ta_comp::compile_source(src, opts);
     if (!res.ok()) {
         std::cerr << in_path << ":" << res.error << "\n";

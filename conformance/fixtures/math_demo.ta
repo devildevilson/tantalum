@@ -57,7 +57,7 @@ fn sum_point(p : point) : i32 {
 export v1 abi(std) {
   fn compute_series(n : i32) : word {
     acc : mut word = 0
-    for i in 1..=n {
+    for i := 1..=n {
       acc += i64(i)
     }
     return acc
@@ -80,7 +80,7 @@ test "constant folding and variables" {
   assert(c == 14)
 
   acc : mut = 0
-  for i in 0..5 {
+  for i := 0..5 {
     acc += i
   }
   assert(acc == 10)

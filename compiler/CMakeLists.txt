@@ -25,6 +25,7 @@ separate_arguments(LLVM_LDFLAGS_LIST UNIX_COMMAND "${LLVM_LDFLAGS}")
 add_library(ta_compiler STATIC
   src/lexer.cpp
   src/parser.cpp
+  src/tavl.cpp
   src/sema.cpp
   src/codegen_llvm.cpp
   src/compiler.cpp

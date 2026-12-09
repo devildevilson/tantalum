@@ -1,0 +1,244 @@
+// SPDX-FileCopyrightText: 2026 Tantalum Project Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+module stage5b_demo
+
+// ---- 1. Top-level `if const` over `ta::build` ----
+
+if const ta::build.target == "linux-x86_64-v1" {
+  fn platform_id() : i32 {
+    return 101
+  }
+} else {
+  // Dead branch: never evaluated, even with nonexistent import or compile_error!
+  import nonexistent_platform_lib::v99
+  fn platform_id() : i32 {
+    ta::compile_error("unreachable target")
+    return 999
+  }
+}
+
+if const ta::build.debug {
+  fn build_mode() : view(u8) { return "debug" }
+} else {
+  fn build_mode() : view(u8) { return "release" }
+}
+
+// ---- 2. `const fn` (type-returning and value-returning) ----
+
+const fn choose_type(flag : bool, A : type, B : type) : type {
+  if flag {
+    return A
+  } else {
+    return B
+  }
+}
+
+const fn fib(n : i64) : i64 {
+  if n <= 1 {
+    return n
+  }
+  a : mut i64 = 0
+  b : mut i64 = 1
+  for i := 2..=n {
+    _ := i
+    nxt := a + b
+    a = b
+    b = nxt
+  }
+  return b
+}
+
+// ---- 3. Classes & functions for unified `meta` reflection ----
+
+class record {
+  x : mut i32 = 10
+  scale : mut f64 = 2.5
+  y : mut i32 = 30
+
+  fn weighted(this : self, k : i32) : i32 {
+    return (this.x + this.y) * k
+  }
+
+  fn bump(this : mut self, delta : i32) {
+    this.x += delta
+    this.y += delta
+  }
+}
+
+fn sample_add(lhs : i32, rhs : i64) : i64 {
+  return i64(lhs) + rhs
+}
+
+// Generic reflection helpers using `meta obj` + `for const f := ...` + `f.get` / `f.set`
+fn sum_i32_fields(obj : any) : i32 {
+  total : mut i32 = 0
+  for const f := (meta obj).fields {
+    if const f.type is i32 {
+      total += f.get(obj)
+    }
+  }
+  return total
+}
+
+fn add_to_all_i32_fields(obj : mut any, delta : i32) {
+  for const f := (meta obj).fields {
+    if const f.type is i32 {
+      cur := f.get(obj)
+      f.set(obj, cur + delta)
+    }
+  }
+}
+
+// ---- Tests ----
+
+test "ta::build TAVL layering, deep merge, iteration, and top-level if const" {
+  // Compile-time string comparison & top-level if const
+  ta::static_assert(ta::build.target == "linux-x86_64-v1", "expected linux-x86_64-v1")
+  ta::static_assert(ta::build.debug == true, "CLI --define debug=true should override file")
+  ta::static_assert(ta::build.threads == 8, "CLI --define threads=8 should override file")
+  ta::static_assert(ta::build.mask == 255, "hex 0xFF from TAVL")
+  ta::static_assert(ta::build.net.port == 8080, "deep merge preserves port")
+  ta::static_assert(ta::build.net.tls == false, "deep merge overrides tls")
+  ta::static_assert(ta::build.net.host == "localhost", "deep merge preserves host")
+  ta::static_assert(ta::build.sha == "abc123", "CLI --define adds new key")
+  ta::static_assert(ta::build.sizes[1] == 32, "TAVL array indexing")
+  ta::static_assert(ta::build.coords[0] == 10, "TAVL tuple indexing")
+
+  assert(platform_id() == 101)
+  assert(build_mode() == "debug")
+  assert(ta::build.coords[1] == 20.5)
+
+  // Reflect over `ta::build` fields at compile time!
+  saw_target : mut = false
+  saw_threads : mut = false
+  field_count : mut usize = 0
+  for const bf := (meta ta::build).fields {
+    field_count += usize(1)
+    if const bf.name == "target" {
+      saw_target = (bf.get(ta::build) == "linux-x86_64-v1")
+    } else if const bf.name == "threads" {
+      saw_threads = (bf.value == 8)
+    }
+  }
+  assert(saw_target && saw_threads && field_count >= usize(7))
+}
+
+test "ta:: diagnostics, source location, runtime string eq, and link_id/link_count" {
+  // Dead branch compile_error never triggers
+  if const false {
+    ta::compile_error("this must never fire")
+  }
+
+  ta::static_assert(ta::module_name == "stage5b_demo", "module_name check")
+  assert(ta::line > u32(100))
+  assert(ta::file.len > usize(0))
+  assert(ta::fn_name == "ta:: diagnostics, source location, runtime string eq, and link_id/link_count")
+
+  // Runtime view(u8) == and != comparison
+  s1 : mut view(u8) = "hello"
+  s2 : mut view(u8) = "hello"
+  s3 : mut view(u8) = "world"
+  assert(s1 == s2)
+  assert(s1 != s3)
+  s1 = "world"
+  assert(s1 == s3 && s1 != s2)
+
+  // Linker domain IDs (patched by `ta link` into .taobj -> .tadyn!)
+  id_pos_1 := ta::link_id("ecs.comp", "pos")
+  id_vel   := ta::link_id("ecs.comp", "vel")
+  id_pos_2 := ta::link_id("ecs.comp", "pos")
+  ecs_cnt  := ta::link_count("ecs.comp")
+  assert(id_pos_1 == id_pos_2)
+  assert(id_pos_1 != id_vel)
+  assert(ecs_cnt == u64(2))
+  assert(id_pos_1 < ecs_cnt && id_vel < ecs_cnt)
+
+  id_main := ta::link_id("render.pass", "main")
+  assert(id_main == u64(0))
+  assert(ta::link_count("render.pass") == u64(1))
+}
+
+test "const fn for types and compile-time values" {
+  ta::static_assert(fib(10) == 55, "fib(10) == 55")
+  ta::static_assert(ta::sizeof(choose_type(true, i32, f64)) == usize(4))
+  ta::static_assert(ta::sizeof(choose_type(false, i32, f64)) == usize(8))
+
+  // Use `const fn` returning `type` in variable declarations and `if const ... is ...`
+  v1 : choose_type(true, i32, f64) = 42
+  v2 : choose_type(false, i32, f64) = 3.25
+  assert(v1 == 42 && v2 == 3.25)
+
+  picked_f64 : mut = false
+  if const choose_type(false, i32, f64) is f64 {
+    picked_f64 = true
+  }
+  assert(picked_f64)
+
+  // Use `const fn` returning int in fixed array length!
+  arr : array(i32, fib(6)) = {1, 1, 2, 3, 5, 8, 13, 21}
+  assert(arr.len == usize(8) && arr[7] == 21)
+  assert(fib(12) == 144)
+}
+
+test "unified meta reflection for classes, fields, methods, and functions" {
+  m := meta record
+  ta::static_assert(m.name == "record")
+  ta::static_assert(m.is_class && !m.is_fn && m.is_copyable && m.is_swappable)
+  ta::static_assert(m.fields.len == usize(3))
+  ta::static_assert(m.methods.len == usize(2))
+  ta::static_assert(m.fields[0].name == "x" && m.fields[0].offset == usize(0))
+  ta::static_assert(m.fields[1].name == "scale" && m.fields[1].offset == usize(8))
+  ta::static_assert(m.fields[2].name == "y" && m.fields[2].offset == usize(16))
+  ta::static_assert(m.fields[0].is_mut && m.fields[0].has_default)
+
+  // Generic get/set reflection on class instance
+  r : mut record = {}
+  assert(sum_i32_fields(r) == 40)
+  add_to_all_i32_fields(r, 5)
+  assert(r.x == 15 && r.y == 35 && r.scale == 2.5)
+  assert(sum_i32_fields(r) == 50)
+
+  // Field type in type position: `tmp : f.type = ...`
+  f0 := (meta record).fields[0]
+  tmp : f0.type = 77
+  assert(tmp == 77)
+
+  // Method reflection on `record`
+  mut_meths : mut i32 = 0
+  seen_weighted : mut = false
+  for const mm := (meta record).methods {
+    if const mm.is_mut {
+      mut_meths += 1
+    }
+    if const mm.name == "weighted" {
+      ta::static_assert(mm.ret_type is i32)
+      ta::static_assert(mm.params.len == usize(1))
+      ta::static_assert(mm.params[0].name == "k")
+      ta::static_assert(mm.params[0].type is i32)
+      seen_weighted = true
+    }
+  }
+  assert(mut_meths == 1 && seen_weighted)
+
+  // Unified functor reflection on free function `meta sample_add`
+  fm := meta sample_add
+  ta::static_assert(fm.name == "sample_add")
+  ta::static_assert(fm.is_fn && !fm.is_class)
+  ta::static_assert(fm.ret_type is i64)
+  ta::static_assert(fm.params.len == usize(2))
+  ta::static_assert(fm.params[0].name == "lhs" && fm.params[0].type is i32)
+  ta::static_assert(fm.params[1].name == "rhs" && fm.params[1].type is i64)
+  ta::static_assert(fm.methods.len == usize(1) && fm.methods[0].name == "operator()")
+
+  // Iterate function parameters via `for const p := (meta sample_add).params`
+  param_bytes : mut usize = 0
+  for const p := (meta sample_add).params {
+    param_bytes += ta::sizeof(p.type)
+  }
+  assert(param_bytes == usize(12))
+
+  // Use `(meta sample_add).ret_type` directly in type position!
+  ret_v : (meta sample_add).ret_type = sample_add(10, i64(20))
+  assert(ret_v == i64(30))
+}

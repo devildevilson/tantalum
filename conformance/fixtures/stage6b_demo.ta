@@ -1,0 +1,255 @@
+// SPDX-FileCopyrightText: 2026 Tantalum Project Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+module stage6b_demo
+
+using int_op = fn(i32) : i32
+
+pure fn inc(x : i32) : i32 {
+  return x + 1
+}
+
+pure fn dec(x : i32) : i32 {
+  return x - 1
+}
+
+fn const_five() : i32 {
+  return 5
+}
+
+// Top-level stateful functor (replaces C++ function-local static with inspectable field)
+fn global_seq [mut seq : i32 = 10] () : i32 {
+  seq += 1
+  return seq
+}
+
+// Plain functor class
+class adder {
+  base : i32 = 0
+  fn operator()(x : i32) : i32 {
+    return base + x
+  }
+}
+
+// Shorthand functor class `from fn(...) : R`
+class scaler from fn(x : i32) : i32 {
+  factor : i32 = 2
+  fn operator()(x : i32) : i32 {
+    return x * factor
+  }
+}
+
+// Mutable stateful functor class
+class accum {
+  total : mut i32 = 0
+  fn operator()(x : i32) : i32 {
+    total += x
+    return total
+  }
+}
+
+// Move-only resource with dtor for testing `[move r]` capture ownership
+class token_guard {
+  val : i32 = 0
+  drops : view(mut i32)
+
+  dtor() {
+    drops[0] = drops[0] + 1
+  }
+}
+
+// Static zero-overhead callable templates
+fn apply_any(f : fn, x : i32) : i32 {
+  return f(x)
+}
+
+fn apply_typed(f : fn(i32) : i32, x : i32) : i32 {
+  return f(x)
+}
+
+fn apply_alias(f : int_op, x : i32) : i32 {
+  return f(x)
+}
+
+pure fn apply_pure(f : pure fn(i32) : i32, x : i32) : i32 {
+  return f(x)
+}
+
+fn apply_generic(T : type, f : fn(T) : T, x : T) : T {
+  return f(x)
+}
+
+fn run_mut_twice(f : mut fn(i32) : i32, a : i32, b : i32) : i32 {
+  _ := f(a)
+  return f(b)
+}
+
+// Dynamic runtime callable dispatch
+fn eval_runtime(cb : runtime fn(i32) : i32, x : i32) : i32 {
+  return cb(x)
+}
+
+fn tick_runtime_mut(cb : runtime mut fn() : i32) : i32 {
+  return cb() + cb()
+}
+
+// Struct holding a runtime callback field
+class cb_holder {
+  cb : runtime fn(i32) : i32
+}
+
+// Helper for re-entrant local stateful functor test
+fn make_sum_with_local_counter(n : i32) : i32 {
+  fn counter [mut c : i32 = 0] () : i32 {
+    c += 1
+    return c
+  }
+  acc : mut i32 = 0
+  for i := 0..n {
+    acc += counter()
+  }
+  assert(counter.c == n)
+  return acc
+}
+
+test "functions as zero-sized unnamed functors & static templates" {
+  // Zero-sized and distinct concrete types
+  ta::static_assert(ta::sizeof(inc) == usize(0))
+  ta::static_assert(ta::sizeof(dec) == usize(0))
+  ta::static_assert(!(inc is ta::typeof(dec)))
+
+  f := inc
+  assert(f(9) == 10)
+  assert(apply_any(inc, 41) == 42)
+  assert(apply_any(dec, 41) == 40)
+  assert(apply_typed(inc, 10) == 11)
+  assert(apply_alias(dec, 10) == 9)
+  assert(apply_pure(inc, 99) == 100)
+  assert(apply_generic(i32, inc, 7) == 8)
+}
+
+test "class functors, 'from fn' shorthand, and mutable operator()" {
+  a : adder = {10}
+  s : scaler = {3}
+  assert(a(5) == 15)
+  assert(s(7) == 21)
+  assert(apply_typed(a, 5) == 15)
+  assert(apply_typed(s, 7) == 21)
+
+  acc : mut accum = {0}
+  assert(acc(4) == 4)
+  assert(acc(6) == 10)
+  assert(run_mut_twice(acc, 5, 7) == 22)
+  assert(acc.total == 22)
+}
+
+test "lambdas with value, init, [=], [&], pure, and first-class capture fields" {
+  // Empty capture & immediately invoked lambda
+  id := fn (x : i32) : i32 { return x }
+  assert(id(12) == 12)
+  assert((fn [](x : i32) : i32 { return x * 2 })(21) == 42)
+
+  // Explicit value capture + first-class field + meta reflection
+  k : i32 = 7
+  add_k := fn [k](x : i32) : i32 { return x + k }
+  assert(add_k(5) == 12)
+  assert(add_k.k == 7)
+  ta::static_assert((meta add_k).fields.len == usize(1))
+  ta::static_assert((meta add_k).fields[0].name == "k")
+  assert((meta add_k).fields[0].get(add_k) == 7)
+
+  // Mutable init capture
+  step : mut = fn [mut n := 0](d : i32) : i32 {
+    n += d
+    return n
+  }
+  assert(step(3) == 3)
+  assert(step(4) == 7)
+  assert(step.n == 7)
+
+  // Auto-capture by value [=]
+  p : i32 = 3
+  q : i32 = 5
+  lin := fn [=](x : i32) : i32 { return x * p + q }
+  assert(lin(4) == 17)
+  assert(lin.p == 3 && lin.q == 5)
+
+  // Explicit & auto reference capture [&x] and [&]
+  total : mut i32 = 0
+  bias : i32 = 10
+  push_ref := fn [&total, bias](x : i32) {
+    total += x + bias
+  }
+  push_ref(1)
+  push_ref(2)
+  assert(total == 23)
+
+  push_all_ref := fn [&](x : i32) {
+    total += x + bias
+  }
+  push_all_ref(7)
+  assert(total == 40)
+
+  // Pure lambda passed to pure template
+  pl := pure fn [k](x : i32) : i32 { return x + k }
+  assert(apply_pure(pl, 33) == 40)
+}
+
+test "move capture [move r] transfers ownership and runs dtor at lambda drop" {
+  drops : mut array(i32, 1) = {0}
+  do {
+    g : token_guard = {55, drops.view_mut()}
+    read_g := fn [move g]() : i32 {
+      return g.val
+    }
+    assert(drops[0] == 0)
+    assert(read_g() == 55)
+    assert(drops[0] == 0)
+  }
+  assert(drops[0] == 1)
+}
+
+test "local and top-level stateful functors (fn counter [...])" {
+  // Local stateful functor is re-entrant per invocation
+  assert(make_sum_with_local_counter(4) == 10)
+  assert(make_sum_with_local_counter(3) == 6)
+
+  // Top-level stateful functor persists across calls and exposes field
+  global_seq.seq = 10
+  assert(global_seq() == 11)
+  assert(global_seq() == 12)
+  assert(global_seq.seq == 12)
+  assert(tick_runtime_mut(global_seq) == 27) // 13 + 14
+  assert(global_seq.seq == 14)
+}
+
+test "runtime fn(...) : R and runtime mut fn(...) : R dynamic erasure" {
+  a : adder = {10}
+  s : scaler = {3}
+  k : i32 = 100
+  lam := fn [k](x : i32) : i32 { return x + k }
+
+  // Heterogeneous zero-allocation runtime callbacks in an array
+  cbs : array(runtime fn(i32) : i32, 4) = {inc, a, s, lam}
+  sum : mut i32 = 0
+  for cb := cbs {
+    sum += cb(5)
+  }
+  // 6 + 15 + 15 + 105 = 141
+  assert(sum == 141)
+
+  // Single runtime fn parameter and callable struct field
+  assert(eval_runtime(inc, 5) == 6)
+  assert(eval_runtime(lam, 5) == 105)
+  h : cb_holder = {s}
+  assert(h.cb(8) == 24)
+
+  // runtime mut fn() accepts both mutable local functor and immutable function
+  fn local_cnt [mut n : i32 = 0] () : i32 {
+    n += 1
+    return n
+  }
+  assert(tick_runtime_mut(local_cnt) == 3) // 1 + 2
+  assert(local_cnt.n == 2)
+  assert(tick_runtime_mut(const_five) == 10) // 5 + 5
+}
