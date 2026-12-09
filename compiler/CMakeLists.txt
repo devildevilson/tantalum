@@ -5,19 +5,33 @@ find_program(LLVM_CONFIG_EXE llvm-config REQUIRED)
 
 execute_process(
   COMMAND ${LLVM_CONFIG_EXE} --includedir
+  RESULT_VARIABLE LLVM_INC_RC
   OUTPUT_VARIABLE LLVM_INCLUDE_DIR
   OUTPUT_STRIP_TRAILING_WHITESPACE
 )
+if(NOT LLVM_INC_RC EQUAL 0 OR "${LLVM_INCLUDE_DIR}" STREQUAL "")
+  message(FATAL_ERROR "llvm-config --includedir failed (rc=${LLVM_INC_RC})")
+endif()
+
 execute_process(
   COMMAND ${LLVM_CONFIG_EXE} --link-shared --libs
+  RESULT_VARIABLE LLVM_LIBS_RC
   OUTPUT_VARIABLE LLVM_SHARED_LIBS
   OUTPUT_STRIP_TRAILING_WHITESPACE
 )
+if(NOT LLVM_LIBS_RC EQUAL 0 OR "${LLVM_SHARED_LIBS}" STREQUAL "")
+  message(FATAL_ERROR "llvm-config --link-shared --libs failed (rc=${LLVM_LIBS_RC})")
+endif()
+
 execute_process(
   COMMAND ${LLVM_CONFIG_EXE} --ldflags
+  RESULT_VARIABLE LLVM_LDFLAGS_RC
   OUTPUT_VARIABLE LLVM_LDFLAGS
   OUTPUT_STRIP_TRAILING_WHITESPACE
 )
+if(NOT LLVM_LDFLAGS_RC EQUAL 0)
+  message(FATAL_ERROR "llvm-config --ldflags failed (rc=${LLVM_LDFLAGS_RC})")
+endif()
 
 separate_arguments(LLVM_SHARED_LIBS_LIST UNIX_COMMAND "${LLVM_SHARED_LIBS}")
 separate_arguments(LLVM_LDFLAGS_LIST UNIX_COMMAND "${LLVM_LDFLAGS}")
@@ -27,7 +41,17 @@ add_library(ta_compiler STATIC
   src/parser.cpp
   src/tavl.cpp
   src/sema.cpp
+  src/sema_types.cpp
+  src/sema_imports.cpp
+  src/sema_templates.cpp
+  src/sema_borrow.cpp
+  src/sema_stmt.cpp
+  src/sema_expr.cpp
   src/codegen_llvm.cpp
+  src/codegen_abi.cpp
+  src/codegen_ownership.cpp
+  src/codegen_stmt.cpp
+  src/codegen_expr.cpp
   src/compiler.cpp
 )
 

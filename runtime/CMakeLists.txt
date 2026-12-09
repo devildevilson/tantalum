@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 find_package(PkgConfig REQUIRED)
+find_package(Threads REQUIRED)
 pkg_check_modules(SODIUM REQUIRED IMPORTED_TARGET libsodium)
 pkg_check_modules(ZSTD REQUIRED IMPORTED_TARGET libzstd)
 
@@ -26,6 +27,7 @@ target_link_libraries(ta_runtime
     PUBLIC
         PkgConfig::SODIUM
         PkgConfig::ZSTD
+        Threads::Threads
 )
 
 target_compile_features(ta_runtime PUBLIC c_std_11)

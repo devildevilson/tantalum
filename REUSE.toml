@@ -1,27 +1,37 @@
+# SPDX-FileCopyrightText: 2026 Tantalum Project Contributors
+# SPDX-License-Identifier: Apache-2.0
+
 version = 1
 SPDX-PackageName = "Tantalum"
 SPDX-PackageSupplier = "Tantalum Project Contributors"
 
 [[annotations]]
 path = ["README.md", "LICENSE.md", "spec/**"]
-precedence = "aggregate"
+precedence = "closest"
 SPDX-FileCopyrightText = "2026 Tantalum Project Contributors"
 SPDX-License-Identifier = "CC-BY-4.0"
 
 [[annotations]]
-path = ["include/**", "conformance/**", "CMakeLists.txt", "*/CMakeLists.txt", "REUSE.toml", ".editorconfig", ".clang-format"]
-precedence = "aggregate"
+path = ["include/**", "conformance/**", "CMakeLists.txt", "REUSE.toml", ".gitignore", ".editorconfig", ".clang-format"]
+precedence = "closest"
 SPDX-FileCopyrightText = "2026 Tantalum Project Contributors"
 SPDX-License-Identifier = "Apache-2.0"
 
 [[annotations]]
-path = ["runtime/**", "compiler/**"]
-precedence = "aggregate"
+path = ["runtime/**", "compiler/**", "stdlib/**"]
+precedence = "closest"
 SPDX-FileCopyrightText = "2026 Tantalum Project Contributors"
 SPDX-License-Identifier = "MPL-2.0"
 
 [[annotations]]
 path = ["tools/**"]
-precedence = "aggregate"
+precedence = "closest"
 SPDX-FileCopyrightText = "2026 Tantalum Project Contributors"
 SPDX-License-Identifier = "GPL-3.0-or-later"
+
+# Build scripts in subdirectories carry explicit Apache-2.0 SPDX headers; override directory defaults cleanly.
+[[annotations]]
+path = ["*/CMakeLists.txt"]
+precedence = "override"
+SPDX-FileCopyrightText = "2026 Tantalum Project Contributors"
+SPDX-License-Identifier = "Apache-2.0"

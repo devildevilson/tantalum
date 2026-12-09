@@ -1,28 +1,31 @@
 # Tantalum (`ta`)
 
-**Tantalum (`ta`)** — язык программирования и языковая инфраструктура, в которой ABI, контракты модулей, доверие к бинарным артефактам, управление ресурсами и этап компиляции проектируются как единая система.
+**Tantalum (`ta`)** — системный и инфраструктурный язык программирования, в котором ABI, бинарные контракты модулей, доверие к артефактам, управление ресурсами и этап компиляции проектируются как единая система.
 
-Принцип разработки: **сначала контракты и работающий прототип инфраструктуры (Этапы 0–1), затем компилятор языка поверх проверенных артефактов**.
+Принцип языка: **строгий explicit в runtime, свободный implicit в compile-time**, zero-cost абстракции и приоритет оптимизируемости и предсказуемой инфраструктуры.
 
-## Статус
+## Статус (v0)
 
-- **Этап 0 (в работе):** черновики нормативных спецификаций v0 для базового триплета `linux-x86_64-v1` — [spec/00-artifacts-v0.md](spec/00-artifacts-v0.md), [spec/01-artifact-format-v0.md](spec/01-artifact-format-v0.md), [spec/03-trust-and-package-v0.md](spec/03-trust-and-package-v0.md), [spec/04-object-and-linking-v0.md](spec/04-object-and-linking-v0.md), [spec/05-language-v0.md](spec/05-language-v0.md).
-- **Этап 1 (завершён):** кодек форматов `TAEX`/`TAMN`/`TABD`/`TAIM`/`TAER`/`TASG`, диспетчер ошибок (`error_registry`), доверенный загрузчик `ta_lib_read`/`ta_lib_open` без `dlopen` (`mmap` + RELRO `mprotect`, строгий `W^X`), CLI `ta keygen`/`pack`/`sign`/`inspect`/`verify`, сквозной тест с подменой аллокатора и двумя экземплярами.
-- **Этап 2 (завершён):**
-  - офлайн-хранилище доверия `.tatrust` (многоуровневое сужающееся делегирование + отзывы `key_id`/`payload_hash`) и пакет разработки `.tapkg` (канонический `tar+zstd`, `cfg/` в формате TAVL);
-  - стык `Компилятор → Линковщик`: `.taobj` (`"TAOB"`), «умная» статика `.talib` (изоляция внутренних символов + подпись), прототип линковщика `ta link` (транзитивная статическая подмена сервисов для подзависимостей и плотные домены link-time ID `0..N-1`).
-- **Этап 3 (первый рабочий компилятор v0):**
-  - библиотека компилятора `compiler/` (`MPL-2.0`) на **LLVM C API**: лексер с ASI (без обязательной `;`), парсер, семантика (вывод типов `:=`/`: mut =`, строгий explicit runtime, constant folding, `interface`, `class C from I`, `impl C`, `for`/`while`/`if`/`do`, мономорфизация `number` + `as`), прямая генерация PIC `TAELF` `.taobj`;
-  - команды `ta compile` и `ta test` (запуск встроенных `test "..." { ... }` через `ta link` + `ta_lib_open` без `dlopen`).
+- **Спецификации v0 (`linux-x86_64-v1`):** [spec/00-artifacts-v0.md](spec/00-artifacts-v0.md), [spec/01-artifact-format-v0.md](spec/01-artifact-format-v0.md), [spec/03-trust-and-package-v0.md](spec/03-trust-and-package-v0.md), [spec/04-object-and-linking-v0.md](spec/04-object-and-linking-v0.md), [spec/05-language-v0.md](spec/05-language-v0.md).
+- **Инфраструктура артефактов и безопасности (Этапы 1–2):**
+  - бинарные контейнеры `TAELF` (`.taobj`, `.talib`, `.tadyn`), контракты `.taexp`, офлайн-доверие `.tatrust` (сужающееся делегирование + отзывы `key_id`/`payload_hash`), пакеты `.tapkg` (`tar+zstd`, конфиги TAVL);
+  - доверенный загрузчик `ta_lib_read`/`ta_lib_open` без `dlopen` (`mmap`, строгий `W^X`, RELRO `mprotect`, потокобезопасный `ta_error_registry_t`, валидация всех релокаций, секций и подписей Ed25519);
+  - линковщик `ta link` со статической транзитивной подменой сервисов, изоляцией символов `.talib` и плотными доменами link-time ID (`ta::link_id`).
+- **Компилятор v0 на LLVM C API (`compiler/`, Этапы 3–7Г-2 + проходы аудита А–В):**
+  - лексер с ASI, парсер, модульный семантический анализатор (`sema*.cpp`) и модульный LLVM-кодогенератор (`codegen*.cpp`);
+  - типы и обобщения: `i8..i128`/`u8..u128`/`c8..c32`/`f32`/`f64`/`bool`/`void`/`pointer`/`error`, `view(T)`, `array(T, N)`, `variant(...)`, `flags(E)`, `enum`, `union`, `fn_ptr`, кортежи (включая именованные), шаблоны с выводом (`any`, `type`, `const`, `vaargs`, `vatypes`, `...spread`, `default`), перегрузка функций и операторов;
+  - владение, память и безопасность: `unique`/`shared`, `with allocator`, 16-байтный `runtime I` / `unique runtime I`, единый LIFO-стек `defer`/`errdefer`/`dtor() : error`, `ref`/`ref mut` + облегчённый borrow-checker, транзитивный `pure fn`, явный `unsafe`-мир, наследование классов, `static`, `const fn` и compile-time рефлексия `meta T` + `ta::build` (TAVL);
+  - ABI и кодогенерация: двунаправленный SysV AMD64 C ABI (`abi(C)`), `abi(std)`, проверяемая целочисленная арифметика CT == RT (wrap `+`/`-`/`*`, trap на `/0`, `INT_MIN/-1`, shift `>= width`, OOB `view`), freestanding 128-битное деление и встроенные `memset`/`memcpy`/`memmove` без зависимости от `libc`.
+- **Верификация:** 22 набора тестов в `conformance/` (включая безопасность загрузчика, двунаправленный C ↔ Tantalum `abi(C)` на `-O0`/`-O2`, runtime traps и негативные тесты).
 
 ## Структура репозитория
 
 - [`spec/`](spec/README.md) — нормативные спецификации форматов, ABI и языка (`CC-BY-4.0`).
 - [`include/ta/`](include/ta/) — C-заголовки бинарных контрактов v0 (`Apache-2.0`).
-- [`runtime/`](runtime/) — минимальная библиотека разбора/валидации форматов и ядро доверенного загрузчика `std::lib` (`MPL-2.0`).
-- [`compiler/`](compiler/) — библиотека компилятора v0 на LLVM C API (`MPL-2.0`).
-- [`tools/`](tools/) — CLI-инструменты экосистемы (`GPL-3.0-or-later`).
-- [`conformance/`](conformance/) — независимый набор тестов совместимости (`Apache-2.0`).
+- [`runtime/`](runtime/) — разбор/валидация форматов, криптография Ed25519/SHA-256 и доверенный загрузчик (`MPL-2.0`).
+- [`compiler/`](compiler/) — модульная библиотека компилятора v0 на LLVM C API (`MPL-2.0`).
+- [`tools/`](tools/) — CLI-инструменты `ta` (`GPL-3.0-or-later`).
+- [`conformance/`](conformance/) — независимый набор conformance-тестов и фикстур (`Apache-2.0`).
 - [`LICENSES/`](LICENSES/) и [`LICENSE.md`](LICENSE.md) — тексты лицензий и карта лицензирования (REUSE/SPDX).
 
 ## Сборка и проверка
@@ -38,8 +41,8 @@ ctest --test-dir build --output-on-failure
 Основные команды CLI после сборки:
 
 ```bash
-./build/tools/ta compile     app.ta -o app.taobj [--emit-llvm]
-./build/tools/ta test        app.ta
+./build/tools/ta compile     app.ta -o app.taobj [-O0|-O2] [-I <dir>] [--emit-exp v1=app.taexp] [--emit-llvm]
+./build/tools/ta test        app.ta [-O0|-O2] [-I <dir>] [--define key=val]
 ./build/tools/ta keygen      --pub pub.takey --sec sec.tasec
 ./build/tools/ta trust-grant --issuer-sec root.tasec --grant pub.takey:prefix:org.example.:publisher --out org.tatrust
 ./build/tools/ta obj-pack    --in mod.o --out mod.taobj --module mod ...
@@ -52,9 +55,9 @@ ctest --test-dir build --output-on-failure
 
 ## Лицензия
 
-Многоуровневая схема лицензирования (подробности и тексты в [LICENSE.md](LICENSE.md) и [REUSE.toml](REUSE.toml)):
+Многоуровневая схема лицензирования (подробности в [LICENSE.md](LICENSE.md) и [REUSE.toml](REUSE.toml)):
 
 - `GPL-3.0-or-later` — CLI-инструменты (`tools/`)
-- `MPL-2.0` — runtime, стандартная библиотека и библиотека компилятора (`runtime/`)
-- `CC-BY-4.0` — тексты спецификаций и документация (`spec/`)
-- `Apache-2.0` — заголовки контрактов и conformance-тесты (`include/`, `conformance/`)
+- `MPL-2.0` — runtime, библиотека компилятора и стандартная библиотека (`runtime/`, `compiler/`, `stdlib/`)
+- `CC-BY-4.0` — тексты спецификаций и документация (`spec/`, `README.md`)
+- `Apache-2.0` — заголовки контрактов, сборочные скрипты и conformance-тесты (`include/`, `conformance/`, `CMakeLists.txt`)
