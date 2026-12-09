@@ -303,14 +303,14 @@ int main(int argc, char **argv) {
   test_logical_imports_and_multifile(ta_bin);
 
   // Run stage7c_demo.ta at -O0, -O2, and -O3
-  const fs::path demo7c = fixtures / "stage7c_demo.ta";
+  const fs::path demo7c = fixtures / "templates" / "inference_spread_defaults.ta";
   for (const char *opt : {"-O0", "-O2", "-O3"}) {
     std::string cmd = "\"" + ta_bin + "\" test " + opt + " \"" + demo7c.string() + "\"";
     CHECK_EQ(std::system(cmd.c_str()), 0);
   }
 
   // Verify Stage 7B borrow-checker / iterator / operator demo also passes under -O2!
-  const fs::path demo7b = fixtures / "stage7b_demo.ta";
+  const fs::path demo7b = fixtures / "core" / "refs_operators_iterators.ta";
   {
     std::string cmd = "\"" + ta_bin + "\" test -O2 \"" + demo7b.string() + "\"";
     CHECK_EQ(std::system(cmd.c_str()), 0);

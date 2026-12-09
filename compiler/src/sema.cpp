@@ -260,7 +260,7 @@ public:
         return std::move(res_);
       }
       sem_type st;
-      st.kind = sem_type_kind::class_t;
+      st.kind = c.is_union ? sem_type_kind::union_t : sem_type_kind::class_t;
       st.name = cname;
       st.abi_profile = c.abi_profile;
       st.has_explicit_abi = c.has_explicit_abi;
@@ -312,28 +312,96 @@ public:
       }
     }
 
-    // 4. Populate concrete class fields (explicit or expanded via `from I`) and compute layout
-    for (const auto *c_p : flat_classes_) {
-      const auto &c = *c_p;
-      if (!c.template_params.empty()) continue;
-      std::string cname = c.ns_prefix.empty() ? c.name : (c.ns_prefix + "::" + c.name);
-      uint32_t tid = named_types_.at(cname);
-      if (c.from_iface) {
-        std::string iname = resolve_iface_type_name(c.from_iface.get(), nullptr, nullptr);
-        if (!ok()) return std::move(res_);
-        auto it = flat_ifaces_.find(iname);
-        if (it == flat_ifaces_.end()) {
-          fail(c.loc, "unknown interface in 'from': " + iname);
-          return std::move(res_);
+    // 4. Populate concrete class/union fields (with topological inheritance order for `class Derived : Base`)
+    {
+      std::unordered_map<std::string, const class_decl *> cls_decl_map;
+      for (const auto *c_p : flat_classes_) {
+        if (!c_p->template_params.empty()) continue;
+        std::string cname = c_p->ns_prefix.empty() ? c_p->name : (c_p->ns_prefix + "::" + c_p->name);
+        cls_decl_map[cname] = c_p;
+      }
+      std::set<std::string> done_cls;
+      std::set<std::string> visiting_cls;
+      auto populate_cls = [&](auto &&self, const std::string &cname) -> bool {
+        if (done_cls.count(cname)) return true;
+        auto dit = cls_decl_map.find(cname);
+        if (dit == cls_decl_map.end()) return true;
+        if (visiting_cls.count(cname)) {
+          fail(dit->second->loc, "cyclic class inheritance involving '" + cname + "'");
+          return false;
         }
-        res_.types[tid].fields = it->second.fields;
+        visiting_cls.insert(cname);
+        const auto &c = *dit->second;
+        uint32_t tid = named_types_.at(cname);
+
+        // Detect optional single base class among `c.ifaces` (`class Derived : Base, I1, I2`)
+        uint32_t base_tid = UINT32_MAX;
+        std::string base_name;
+        for (const auto &itp : c.ifaces) {
+          if (itp->kind == type_expr_kind::named) {
+            auto btit = named_types_.find(itp->name);
+            if (btit != named_types_.end()) {
+              const auto &bt = res_.types[btit->second];
+              if (bt.kind == sem_type_kind::union_t) {
+                fail(itp->loc, "cannot inherit from union '" + itp->name + "'");
+                return false;
+              }
+              if (bt.kind == sem_type_kind::class_t) {
+                if (base_tid != UINT32_MAX) {
+                  fail(itp->loc, "multiple class inheritance is not supported ('" + cname + "')");
+                  return false;
+                }
+                base_tid = btit->second;
+                base_name = bt.name;
+              }
+            }
+          }
+        }
+        if (base_tid != UINT32_MAX) {
+          if (!self(self, base_name)) return false;
+          res_.types[tid].base_class_tid = base_tid;
+          res_.types[tid].base_class_name = base_name;
+          res_.types[tid].fields = res_.types[base_tid].fields;
+          res_.types[tid].base_field_count = static_cast<uint32_t>(res_.types[base_tid].fields.size());
+        }
+
+        if (c.from_iface) {
+          std::string iname = resolve_iface_type_name(c.from_iface.get(), nullptr, nullptr);
+          if (!ok()) return false;
+          auto it = flat_ifaces_.find(iname);
+          if (it == flat_ifaces_.end()) {
+            fail(c.loc, "unknown interface in 'from': " + iname);
+            return false;
+          }
+          for (const auto &ff : it->second.fields) {
+            res_.types[tid].fields.push_back(ff);
+          }
+        }
+        for (const auto &f : c.fields) {
+          uint32_t ftid = resolve_type(f.type.get(), cname);
+          if (!ok()) return false;
+          for (const auto &existing : res_.types[tid].fields) {
+            if (existing.name == f.name) {
+              fail(f.loc, "duplicate field '" + f.name + "' in '" + cname + "' (conflicts with base or earlier field)");
+              return false;
+            }
+          }
+          res_.types[tid].fields.push_back({f.name, ftid, 0, f.is_mut, false, f.default_expr.get()});
+        }
+        if (c.is_union) {
+          compute_union_layout(res_.types[tid]);
+        } else {
+          compute_struct_layout(res_.types[tid]);
+        }
+        visiting_cls.erase(cname);
+        done_cls.insert(cname);
+        return true;
+      };
+      for (const auto *c_p : flat_classes_) {
+        if (!c_p->template_params.empty()) continue;
+        std::string cname = c_p->ns_prefix.empty() ? c_p->name : (c_p->ns_prefix + "::" + c_p->name);
+        if (!populate_cls(populate_cls, cname)) return std::move(res_);
       }
-      for (const auto &f : c.fields) {
-        uint32_t ftid = resolve_type(f.type.get(), cname);
-        if (!ok()) return std::move(res_);
-        res_.types[tid].fields.push_back({f.name, ftid, 0, f.is_mut, false, f.default_expr.get()});
-      }
-      compute_struct_layout(res_.types[tid]);
     }
 
     // 5. Register all concrete functions, class methods, concrete impl methods, and templates
@@ -362,10 +430,23 @@ public:
       }
     }
 
-    // 5.5. Compute transitive drop/move properties (dtor, unique, shared) and validate shared T / defaulted ops
+    // 5.5. Compute transitive drop/move properties (dtor, unique, shared), check unions, validate shared T / defaulted ops
     recompute_all_drop_props();
+    for (const auto &ut : res_.types) {
+      if (ut.kind == sem_type_kind::union_t) {
+        for (const auto &f : ut.fields) {
+          if (res_.types[f.type_id].needs_drop) {
+            fail({1, 1}, "union '" + ut.name + "' cannot contain droppable field '" + f.name + "' (use variant(...) instead)");
+            return std::move(res_);
+          }
+        }
+      }
+    }
     if (!validate_shared_types()) return std::move(res_);
     if (!validate_defaulted_special_ops()) return std::move(res_);
+
+    // 5.6. Pre-register top-level `static` variables AND function-local `static` variables (`fn_name::var`)
+    if (!register_all_static_vars()) return std::move(res_);
 
     // 6. Apply re-exports inside `export v1 abi(std) { detail::helper | my_class }`
     for (const auto *rx_p : flat_reexports_) {
@@ -412,7 +493,22 @@ public:
       if (!c.template_params.empty()) continue;
       std::string cname = c.ns_prefix.empty() ? c.name : (c.ns_prefix + "::" + c.name);
       std::vector<std::string> req_ifaces;
+      uint32_t ctid = named_types_.at(cname);
+      // Inherit interfaces already implemented by base class chain
+      uint32_t bcur = res_.types[ctid].base_class_tid;
+      while (bcur != UINT32_MAX) {
+        for (const auto &bi : res_.types[bcur].implemented_ifaces) {
+          res_.types[ctid].implemented_ifaces.insert(bi);
+        }
+        bcur = res_.types[bcur].base_class_tid;
+      }
       for (const auto &itp : c.ifaces) {
+        // Skip base class entry (already processed in step 4)
+        if (itp->kind == type_expr_kind::named &&
+            named_types_.count(itp->name) &&
+            res_.types[named_types_.at(itp->name)].kind == sem_type_kind::class_t) {
+          continue;
+        }
         std::string iname = resolve_iface_type_name(itp.get(), nullptr, nullptr);
         if (!ok()) return std::move(res_);
         req_ifaces.push_back(std::move(iname));
@@ -454,8 +550,13 @@ public:
       }
     }
 
-    // 9. Type-check and constant-fold all non-extern function bodies (note: loop index may grow
-    //    as generic `number`/`as` templates and lambdas get monomorphized on demand!)
+    // 9. Verify all forward declarations have implementations, then type-check function bodies
+    for (size_t idx = 0; idx < res_.functions.size(); ++idx) {
+      if (res_.functions[idx].is_forward_decl && !res_.functions[idx].is_extern) {
+        fail({1, 1}, "forward-declared function '" + res_.functions[idx].source_name + "' has no implementation");
+        return std::move(res_);
+      }
+    }
     for (size_t idx = 0; idx < res_.functions.size(); ++idx) {
       if (res_.functions[idx].is_extern || res_.functions[idx].is_fn_thunk) continue;
       if (checked_fn_syms_.count(res_.functions[idx].elf_symbol)) continue;
@@ -520,6 +621,9 @@ private:
   std::vector<const using_decl *> flat_usings_;
   std::vector<const error_decl *> flat_errors_;
   std::vector<const const_decl *> flat_consts_;
+  std::vector<const static_decl *> flat_statics_;
+  std::unordered_map<std::string, size_t> static_var_by_name_;
+  std::unordered_map<std::string, std::unordered_map<std::string, size_t>> fn_local_statics_;
   std::vector<const enum_decl *> flat_enums_;
   std::unordered_map<std::string, size_t> module_const_by_name_;
   std::vector<const interface_decl *> flat_interfaces_;
@@ -585,6 +689,8 @@ private:
   bool direct_ctor_ctx_ = false;
   std::set<uint32_t> checked_default_classes_;
   int loop_depth_ = 0;
+  int defer_depth_ = 0;
+  int unsafe_depth_ = 0;
   uint32_t const_for_counter_ = 0;
   uint32_t lambda_counter_ = 0;
   std::unordered_map<std::string, uint32_t> fn_functor_types_;
@@ -633,7 +739,7 @@ private:
       named_types_[n] = id;
       return id;
     };
-    tid_unit_  = add(sem_type_kind::unit, "unit", 0, 1);
+    tid_unit_  = add(sem_type_kind::unit, "void", 0, 1);
     tid_bool_  = add(sem_type_kind::bool_t, "bool", 1, 1);
     tid_i8_    = add(sem_type_kind::i8, "i8", 1, 1);
     tid_u8_    = add(sem_type_kind::u8, "u8", 1, 1);
@@ -728,6 +834,7 @@ private:
     for (const auto &x : m.usings) flat_usings_.push_back(&x);
     for (const auto &x : m.errors) flat_errors_.push_back(&x);
     for (const auto &x : m.consts) flat_consts_.push_back(&x);
+    for (const auto &x : m.statics) flat_statics_.push_back(&x);
     for (const auto &x : m.enums) flat_enums_.push_back(&x);
     for (const auto &x : m.interfaces) flat_interfaces_.push_back(&x);
     for (const auto &x : m.classes) flat_classes_.push_back(&x);
@@ -747,6 +854,185 @@ private:
       } else {
         if (tic.else_mod && !flatten_top_level(*tic.else_mod)) return false;
       }
+    }
+    return true;
+  }
+
+  void compute_union_layout(sem_type &st) {
+    uint32_t max_sz = 0;
+    uint32_t max_al = 1;
+    for (auto &f : st.fields) {
+      f.offset = 0;
+      const auto &ft = res_.types[f.type_id];
+      uint32_t al = ft.align ? ft.align : 1u;
+      if (al > max_al) max_al = al;
+      if (ft.size > max_sz) max_sz = ft.size;
+    }
+    st.align = max_al;
+    st.size = (max_sz == 0) ? 0u : round_up(max_sz, max_al);
+    st.can_default_construct = true;
+  }
+
+  uint32_t intern_fn_ptr_type(const std::vector<uint32_t> &params,
+                              const std::vector<bool> &param_mut,
+                              uint32_t ret_tid) {
+    for (uint32_t i = 0; i < res_.types.size(); ++i) {
+      const auto &t = res_.types[i];
+      if (t.kind != sem_type_kind::fn_ptr_t) continue;
+      if (t.fn_ptr_ret == ret_tid && t.fn_ptr_params == params && t.fn_ptr_param_mut == param_mut) {
+        return i;
+      }
+    }
+    sem_type t;
+    t.kind = sem_type_kind::fn_ptr_t;
+    t.name = "fn_ptr(";
+    for (size_t k = 0; k < params.size(); ++k) {
+      if (k > 0) t.name += ",";
+      if (k < param_mut.size() && param_mut[k]) t.name += "mut ";
+      t.name += res_.types[params[k]].name;
+    }
+    t.name += "):" + res_.types[ret_tid].name;
+    t.size = 8;
+    t.align = 8;
+    t.fn_ptr_params = params;
+    t.fn_ptr_param_mut = param_mut;
+    t.fn_ptr_ret = ret_tid;
+    t.can_default_construct = true;
+    uint32_t id = static_cast<uint32_t>(res_.types.size());
+    res_.types.push_back(std::move(t));
+    return id;
+  }
+
+  bool is_derived_from(uint32_t derived_tid, uint32_t base_tid) const {
+    uint32_t cur = res_.types[derived_tid].base_class_tid;
+    while (cur != UINT32_MAX) {
+      if (cur == base_tid) return true;
+      cur = res_.types[cur].base_class_tid;
+    }
+    return false;
+  }
+
+  bool lookup_class_method(uint32_t class_tid, const std::string &mname, size_t &out_idx, std::string &out_key) const {
+    uint32_t cur = class_tid;
+    while (cur != UINT32_MAX && cur < res_.types.size()) {
+      std::string k = res_.types[cur].name + "::" + mname;
+      auto it = methods_.find(k);
+      if (it != methods_.end()) {
+        out_idx = it->second;
+        out_key = std::move(k);
+        return true;
+      }
+      cur = res_.types[cur].base_class_tid;
+    }
+    return false;
+  }
+
+  bool register_single_static(const std::string &qual_name, const std::string &global_sym,
+                              const std::string &fn_sym, const std::string &local_name,
+                              bool is_mut, const type_expr *type_ast, const expr *init_ast,
+                              source_loc loc) {
+    if (static_var_by_name_.count(qual_name)) {
+      fail(loc, "duplicate static variable '" + qual_name + "'");
+      return false;
+    }
+    uint32_t exp_tid = UINT32_MAX;
+    if (type_ast) {
+      exp_tid = resolve_type(type_ast, "");
+      if (!ok()) return false;
+    }
+    sem_static_var sv;
+    sv.source_name = qual_name;
+    sv.global_sym = global_sym;
+    sv.is_mut = is_mut;
+
+    if (init_ast && init_ast->kind == expr_kind::tuple_lit && init_ast->elems.empty()) {
+      if (exp_tid == UINT32_MAX) {
+        fail(loc, "zero-initialized static variable '" + qual_name + "' requires an explicit type");
+        return false;
+      }
+      if (!res_.types[exp_tid].can_default_construct) {
+        fail(loc, "type '" + res_.types[exp_tid].name + "' cannot be zero-initialized in static '" + qual_name + "'");
+        return false;
+      }
+      sv.type_id = exp_tid;
+      sv.zero_init = true;
+    } else if (init_ast && init_ast->kind == expr_kind::null_lit) {
+      if (exp_tid == UINT32_MAX) exp_tid = tid_ptr_;
+      if (res_.types[exp_tid].kind != sem_type_kind::pointer &&
+          res_.types[exp_tid].kind != sem_type_kind::fn_ptr_t) {
+        fail(loc, "'null' cannot initialize static '" + qual_name + "' of type " + res_.types[exp_tid].name);
+        return false;
+      }
+      sv.type_id = exp_tid;
+      sv.zero_init = true;
+    } else {
+      scopes_.emplace_back();
+      expr_info ii = check_expr(init_ast, exp_tid);
+      scopes_.pop_back();
+      if (!ok()) return false;
+      if (exp_tid != UINT32_MAX && !types_assignable(ii.type_id, exp_tid)) {
+        fail(loc, "static '" + qual_name + "' initializer type mismatch: expected " +
+                  res_.types[exp_tid].name + ", got " + res_.types[ii.type_id].name);
+        return false;
+      }
+      uint32_t final_tid = (exp_tid != UINT32_MAX) ? exp_tid : ii.type_id;
+      if (!ii.is_const_int && !ii.is_const_float && !ii.is_const_bool && !ii.is_const_str) {
+        fail(loc, "static variable '" + qual_name + "' initializer must be a compile-time constant");
+        return false;
+      }
+      sv.type_id = final_tid;
+      if (ii.is_const_int) { sv.init.is_int = true; sv.init.ival = ii.const_int; }
+      else if (ii.is_const_float) { sv.init.is_float = true; sv.init.fval = ii.const_float; }
+      else if (ii.is_const_bool) { sv.init.is_bool = true; sv.init.bval = ii.const_bool; }
+      else if (ii.is_const_str) { sv.init.is_str = true; sv.init.sval = ii.const_str; }
+    }
+    if (res_.types[sv.type_id].needs_drop) {
+      fail(loc, "static variable '" + qual_name + "' cannot hold a type with a destructor");
+      return false;
+    }
+    size_t idx = res_.static_vars.size();
+    res_.static_vars.push_back(std::move(sv));
+    static_var_by_name_[qual_name] = idx;
+    if (!fn_sym.empty()) {
+      fn_local_statics_[fn_sym][local_name] = idx;
+    }
+    return true;
+  }
+
+  bool scan_fn_local_statics(const std::vector<stmt_ptr> &stmts,
+                             const std::string &fn_src_name,
+                             const std::string &fn_sym) {
+    for (const auto &sp : stmts) {
+      if (!sp) continue;
+      if (sp->kind == stmt_kind::static_decl) {
+        std::string qname = fn_src_name + "::" + sp->name;
+        std::string gsym = "__ta_stat_" + sanitize_sym(fn_sym) + "__" + sp->name;
+        if (!register_single_static(qname, gsym, fn_sym, sp->name, sp->is_mut,
+                                    sp->type.get(), sp->expr1.get(), sp->loc)) {
+          return false;
+        }
+      }
+      if (!sp->body.empty() && !scan_fn_local_statics(sp->body, fn_src_name, fn_sym)) return false;
+      if (!sp->else_body.empty() && !scan_fn_local_statics(sp->else_body, fn_src_name, fn_sym)) return false;
+      for (const auto &arm : sp->match_arms) {
+        if (!scan_fn_local_statics(arm.body, fn_src_name, fn_sym)) return false;
+      }
+    }
+    return true;
+  }
+
+  bool register_all_static_vars() {
+    for (const auto *sp : flat_statics_) {
+      std::string qname = sp->ns_prefix.empty() ? sp->name : (sp->ns_prefix + "::" + sp->name);
+      std::string gsym = "__ta_stat_" + sanitize_sym(ast_.module_name) + "__" + sanitize_sym(qname);
+      if (!register_single_static(qname, gsym, "", "", sp->is_mut,
+                                  sp->type.get(), sp->init.get(), sp->loc)) {
+        return false;
+      }
+    }
+    for (const auto &sf : res_.functions) {
+      if (sf.is_extern || sf.is_fn_thunk || !sf.body) continue;
+      if (!scan_fn_local_statics(*sf.body, sf.source_name, sf.elf_symbol)) return false;
     }
     return true;
   }
@@ -1254,14 +1540,14 @@ private:
       }
     }
     for (const auto &rm : ifc.methods) {
-      std::string mkey = ct.name + "::" + rm.name;
-      auto mit = methods_.find(mkey);
-      if (mit == methods_.end()) {
+      size_t midx = 0;
+      std::string mkey;
+      if (!lookup_class_method(class_tid, rm.name, midx, mkey)) {
         fail(loc, "internal error: class '" + ct.name + "' missing method '" + rm.name + "' for witness");
         return 0;
       }
-      res_.functions[mit->second].is_used = true;
-      w.method_symbols.push_back(res_.functions[mit->second].elf_symbol);
+      res_.functions[midx].is_used = true;
+      w.method_symbols.push_back(res_.functions[midx].elf_symbol);
     }
 
     uint32_t idx = static_cast<uint32_t>(res_.witnesses.size());
@@ -1285,6 +1571,14 @@ private:
             nd = !t.dtor_symbol.empty();
             de = t.dtor_returns_error;
             cr = t.has_ref_capture;
+            if (t.base_class_tid != UINT32_MAX) {
+              nd = nd || res_.types[t.base_class_tid].needs_drop;
+              de = de || res_.types[t.base_class_tid].drop_has_error;
+              cr = cr || res_.types[t.base_class_tid].contains_ref;
+              if (res_.types[t.base_class_tid].is_move_only && t.copy_symbol.empty() && !t.copy_defaulted) {
+                mo = true;
+              }
+            }
             if (t.copy_deleted) {
               mo = true;
             } else if (!t.copy_symbol.empty()) {
@@ -1791,13 +2085,17 @@ private:
         at.is_mut_view && !et.is_mut_view && at.elem_type_id == et.elem_type_id) {
       return true;
     }
-    // Safe narrowing: ref mut T -> ref T
-    if (at.kind == sem_type_kind::ref_t && et.kind == sem_type_kind::ref_t &&
-        at.is_mut_ref && !et.is_mut_ref && at.elem_type_id == et.elem_type_id) {
-      return true;
+    // Safe narrowing: ref mut T -> ref T, plus safe upcasting ref [mut] Derived -> ref [mut] Base
+    if (at.kind == sem_type_kind::ref_t && et.kind == sem_type_kind::ref_t) {
+      if (at.elem_type_id == et.elem_type_id && at.is_mut_ref && !et.is_mut_ref) return true;
+      if (is_derived_from(at.elem_type_id, et.elem_type_id) &&
+          (!et.is_mut_ref || at.is_mut_ref)) {
+        return true;
+      }
     }
-    // Creating ref T / ref mut T from lvalue of type T (lvalue/mutability verified in prepare_assignment_coercion)
-    if (et.kind == sem_type_kind::ref_t && actual_tid == et.elem_type_id) {
+    // Creating ref T / ref mut T from lvalue of type T (or derived class Derived -> ref [mut] Base)
+    if (et.kind == sem_type_kind::ref_t &&
+        (actual_tid == et.elem_type_id || is_derived_from(actual_tid, et.elem_type_id))) {
       return true;
     }
     // Auto-deref: ref T / ref mut T -> T (or target assignable from T)
@@ -1812,6 +2110,18 @@ private:
     // Runtime interface coercion (C / unique C / shared C / runtime J -> runtime I / unique runtime I / shared runtime I)
     if (can_coerce_to_runtime_iface(actual_tid, expected_tid)) {
       return true;
+    }
+    // Structural compatibility between unnamed tuple `{i32, f64}` and named tuple `{x : i32, y : f64}`
+    if (at.kind == sem_type_kind::tuple_t && et.kind == sem_type_kind::tuple_t &&
+        at.fields.size() == et.fields.size()) {
+      bool same_elems = true;
+      for (size_t i = 0; i < at.fields.size(); ++i) {
+        if (at.fields[i].type_id != et.fields[i].type_id) {
+          same_elems = false;
+          break;
+        }
+      }
+      if (same_elems) return true;
     }
     // Variant construction from any exact alternative type (or coercible runtime I / ref alternative!)
     if (et.kind == sem_type_kind::variant_t && find_variant_matching_alt(expected_tid, actual_tid) >= 0) {
@@ -2314,7 +2624,29 @@ private:
                                      local_types, local_usings, eff_ct_types, eff_ct_consts));
         if (!ok()) return tid_unit_;
       }
+      if (!te->field_names.empty()) {
+        std::vector<std::string> fnames = te->field_names;
+        for (size_t i = 0; i < fnames.size(); ++i) {
+          if (fnames[i].empty()) fnames[i] = std::to_string(i);
+        }
+        return intern_named_tuple_type(elems, fnames);
+      }
       return intern_tuple_type(elems);
+    }
+
+    if (te->kind == type_expr_kind::fn_ptr_t) {
+      std::vector<uint32_t> ptids;
+      for (const auto &a : te->args) {
+        ptids.push_back(resolve_type(a.get(), self_class, param_types, depth + 1,
+                                     local_types, local_usings, eff_ct_types, eff_ct_consts));
+        if (!ok()) return tid_unit_;
+      }
+      uint32_t rtid = te->fn_ret_type
+                          ? resolve_type(te->fn_ret_type.get(), self_class, param_types, depth + 1,
+                                         local_types, local_usings, eff_ct_types, eff_ct_consts)
+                          : tid_unit_;
+      if (!ok()) return tid_unit_;
+      return intern_fn_ptr_type(ptids, te->fn_param_is_mut, rtid);
     }
 
     if (te->kind == type_expr_kind::view && te->args.size() == 1) {
@@ -3619,7 +3951,7 @@ private:
     auto &ct = res_.types[ctid];
     if (f.is_ctor) {
       if (sf.ret_type_id != tid_unit_ && sf.ret_type_id != tid_err_) {
-        fail(f.loc, "ctor return type must be omitted (unit) or 'error'");
+        fail(f.loc, "ctor return type must be omitted (void) or 'error'");
         return false;
       }
       sf.elf_symbol = make_fn_elf_sym(ast_.module_name, "", "", owner_class,
@@ -3794,7 +4126,7 @@ private:
         return false;
       }
       if (sf.ret_type_id != tid_unit_ && sf.ret_type_id != tid_err_) {
-        fail(f.loc, "dtor return type must be omitted (unit) or 'error'");
+        fail(f.loc, "dtor return type must be omitted (void) or 'error'");
         return false;
       }
       auto &ct = res_.types[named_types_.at(owner_class)];
@@ -3917,8 +4249,10 @@ private:
     sf.export_abi = f.export_abi;
     sf.export_name = sf.source_name;
     sf.elf_symbol = make_fn_elf_sym(ast_.module_name, f.export_block, f.ns_prefix, owner_class, f.name);
-    sf.body = &f.body;
+    sf.body = f.has_body ? &f.body : nullptr;
+    sf.is_forward_decl = !f.has_body && !f.is_deleted && !f.is_defaulted;
     sf.is_pure = f.is_pure;
+    sf.is_unsafe = f.is_unsafe;
 
     // Implicit `this` for methods inside `class` that omit explicit `this`:
     // - `pure fn`: always immutable `this : self`
@@ -3968,7 +4302,7 @@ private:
         return false;
       }
       if (sf.ret_type_id != tid_unit_ && sf.ret_type_id != tid_err_) {
-        fail(f.loc, "dtor return type must be omitted (unit) or 'error'");
+        fail(f.loc, "dtor return type must be omitted (void) or 'error'");
         return false;
       }
       auto &ct = res_.types[named_types_.at(owner_class)];
@@ -4011,13 +4345,7 @@ private:
     if (owner_class.empty()) {
       auto &ovs = fn_overloads_[sf.source_name];
       for (size_t prev_idx : ovs) {
-        const auto &prev = res_.functions[prev_idx];
-        if (!sf.export_block.empty() && prev.export_block == sf.export_block &&
-            prev.export_name == sf.export_name) {
-          fail(f.loc, "cannot export multiple overloads named '" + sf.export_name +
-                      "' in export block '" + sf.export_block + "'");
-          return false;
-        }
+        auto &prev = res_.functions[prev_idx];
         if (prev.params.size() == sf.params.size()) {
           bool same_sig = true;
           for (size_t pi = 0; pi < sf.params.size(); ++pi) {
@@ -4027,10 +4355,42 @@ private:
             }
           }
           if (same_sig) {
+            // Merge forward declaration with definition (in either order)
+            if (prev.is_forward_decl || sf.is_forward_decl) {
+              if (prev.ret_type_id != sf.ret_type_id || prev.is_pure != sf.is_pure) {
+                fail(f.loc, "definition of '" + sf.source_name + "' does not match forward declaration signature/purity");
+                return false;
+              }
+              for (size_t pi = 0; pi < sf.params.size(); ++pi) {
+                if (prev.params[pi].is_mut != sf.params[pi].is_mut ||
+                    prev.params[pi].is_copy != sf.params[pi].is_copy ||
+                    prev.params[pi].is_move != sf.params[pi].is_move) {
+                  fail(f.loc, "parameter modifiers for '" + sf.source_name + "' do not match forward declaration");
+                  return false;
+                }
+                if (!prev.params[pi].default_expr && sf.params[pi].default_expr) {
+                  prev.params[pi].default_expr = sf.params[pi].default_expr;
+                }
+              }
+              if (prev.is_forward_decl && !sf.is_forward_decl) {
+                prev.body = sf.body;
+                prev.is_forward_decl = false;
+                for (size_t pi = 0; pi < sf.params.size(); ++pi) {
+                  prev.params[pi].name = sf.params[pi].name;
+                }
+              }
+              return true;
+            }
             fail(f.loc, "duplicate function overload for '" + sf.source_name +
                         "' with identical parameter types");
             return false;
           }
+        }
+        if (!sf.export_block.empty() && prev.export_block == sf.export_block &&
+            prev.export_name == sf.export_name) {
+          fail(f.loc, "cannot export multiple overloads named '" + sf.export_name +
+                      "' in export block '" + sf.export_block + "'");
+          return false;
         }
       }
       if (!ovs.empty() && sf.export_block.empty()) {
@@ -4042,6 +4402,36 @@ private:
         fn_overloads_[f.export_block + "::" + res_.functions[idx].source_name].push_back(idx);
       }
     } else {
+      auto mit = methods_.find(sf.source_name);
+      if (mit != methods_.end()) {
+        auto &prev = res_.functions[mit->second];
+        if (prev.is_forward_decl || sf.is_forward_decl) {
+          if (prev.params.size() != sf.params.size() || prev.ret_type_id != sf.ret_type_id ||
+              prev.is_pure != sf.is_pure) {
+            fail(f.loc, "method definition '" + sf.source_name + "' does not match forward declaration");
+            return false;
+          }
+          for (size_t pi = 0; pi < sf.params.size(); ++pi) {
+            if (prev.params[pi].type_id != sf.params[pi].type_id ||
+                prev.params[pi].is_mut != sf.params[pi].is_mut ||
+                prev.params[pi].is_copy != sf.params[pi].is_copy) {
+              fail(f.loc, "method parameter '" + sf.source_name + "' does not match forward declaration");
+              return false;
+            }
+            if (!prev.params[pi].default_expr && sf.params[pi].default_expr) {
+              prev.params[pi].default_expr = sf.params[pi].default_expr;
+            }
+          }
+          if (prev.is_forward_decl && !sf.is_forward_decl) {
+            prev.body = sf.body;
+            prev.is_forward_decl = false;
+            for (size_t pi = 0; pi < sf.params.size(); ++pi) {
+              prev.params[pi].name = sf.params[pi].name;
+            }
+          }
+          return true;
+        }
+      }
       res_.functions.push_back(std::move(sf));
       methods_[res_.functions[idx].source_name] = idx;
     }
@@ -4076,19 +4466,19 @@ private:
     }
 
     for (const auto &req_m : fi.methods) {
+      size_t midx = 0;
       std::string key = cname + "::" + req_m.name;
-      auto mit = methods_.find(key);
-      if (mit == methods_.end()) {
+      if (!lookup_class_method(ctid, req_m.name, midx, key)) {
         if (req_m.default_body != nullptr) {
           if (!register_function(*req_m.default_body, cname)) return false;
-          mit = methods_.find(key);
+          lookup_class_method(ctid, req_m.name, midx, key);
         } else {
           fail(loc, "class '" + cname + "' missing required method '" + req_m.name +
                     "' from interface '" + iface_name + "'");
           return false;
         }
       }
-      const auto &sm = res_.functions[mit->second];
+      const auto &sm = res_.functions[midx];
       std::vector<uint32_t> non_this_params;
       for (const auto &p : sm.params) {
         if (!p.is_this) non_this_params.push_back(p.type_id);
@@ -5443,7 +5833,11 @@ private:
     // Pass 1: Bind all `type`, `vatypes`, and `const` parameters regardless of position
     for (size_t i = 0; i < tmpl.params.size(); ++i) {
       const auto &p = tmpl.params[i];
-      bool has_arg = (arg_start[i] < eargs.size());
+      bool is_exp_def = (arg_start[i] < eargs.size() && !eargs[arg_start[i]].is_spread &&
+                         eargs[arg_start[i]].ast_expr &&
+                         eargs[arg_start[i]].ast_expr->kind == expr_kind::default_arg_expr);
+      bool has_arg = (arg_start[i] < eargs.size()) && !is_exp_def;
+      if (is_exp_def) used_default = true;
       if (p.is_vatypes) {
         std::vector<uint32_t> vtids;
         for (size_t k = 0; k < arg_cnt[i]; ++k) {
@@ -5456,6 +5850,10 @@ private:
         arg_checked[i] = true;
         key += "VT" + std::to_string(tt_tid) + ",";
       } else if (p.is_type_param) {
+        if (!has_arg && !p.default_type) {
+          fail(call_expr->loc, "type parameter '" + p.name + "' has no default type");
+          return false;
+        }
         uint32_t tid = has_arg
                            ? resolve_expr_as_type(eargs[arg_start[i]].ast_expr)
                            : resolve_type(p.default_type.get(), "", &param_types, 0, nullptr, nullptr,
@@ -5465,6 +5863,10 @@ private:
         arg_checked[i] = true;
         key += "T" + std::to_string(tid) + ",";
       } else if (p.is_const) {
+        if (!has_arg && !p.default_expr) {
+          fail(call_expr->loc, "const parameter '" + p.name + "' has no default value");
+          return false;
+        }
         uint32_t c_exp = UINT32_MAX;
         if (p.type && p.type->kind != type_expr_kind::any_t) {
           c_exp = resolve_type(p.type.get(), "", &param_types, 0, nullptr, nullptr, &ct_types, &ct_consts);
@@ -5494,7 +5896,11 @@ private:
     for (size_t i = 0; i < tmpl.params.size(); ++i) {
       const auto &p = tmpl.params[i];
       if (arg_checked[i] || p.is_vaargs) continue;
-      bool has_arg = (arg_start[i] < eargs.size());
+      bool is_exp_def = (arg_start[i] < eargs.size() && !eargs[arg_start[i]].is_spread &&
+                         eargs[arg_start[i]].ast_expr &&
+                         eargs[arg_start[i]].ast_expr->kind == expr_kind::default_arg_expr);
+      bool has_arg = (arg_start[i] < eargs.size()) && !is_exp_def;
+      if (is_exp_def) used_default = true;
       if (has_infer_pattern(p.type.get())) {
         if (!has_arg) {
           fail(call_expr->loc, "cannot omit parameter '" + p.name + "' with nested type inference");
@@ -5628,7 +6034,15 @@ private:
 
       uint32_t pt = resolve_type(p.type.get(), "", &param_types, 0, nullptr, nullptr, &ct_types, &ct_consts);
       if (!ok()) return false;
-      bool has_arg = (arg_start[i] < eargs.size());
+      bool is_exp_def = (arg_start[i] < eargs.size() && !eargs[arg_start[i]].is_spread &&
+                         eargs[arg_start[i]].ast_expr &&
+                         eargs[arg_start[i]].ast_expr->kind == expr_kind::default_arg_expr);
+      bool has_arg = (arg_start[i] < eargs.size()) && !is_exp_def;
+      if (is_exp_def) used_default = true;
+      if (!has_arg && !p.default_expr) {
+        fail(call_expr->loc, "parameter '" + p.name + "' has no default value");
+        return false;
+      }
       if (has_arg && eargs[arg_start[i]].is_spread) {
         const auto &ea = eargs[arg_start[i]];
         if (!types_assignable(ea.spread_tid, pt)) {
@@ -5674,7 +6088,10 @@ private:
       } else {
         sem_param tmp_p{p.name, pt, p.is_mut, p.is_copy, p.is_move, p.is_this, p.default_expr.get()};
         bool by_ptr = param_passed_by_ptr(tmp_p, res_.types[pt], false);
-        bool has_arg = (arg_start[i] < eargs.size());
+        bool is_exp_def = (arg_start[i] < eargs.size() && !eargs[arg_start[i]].is_spread &&
+                           eargs[arg_start[i]].ast_expr &&
+                           eargs[arg_start[i]].ast_expr->kind == expr_kind::default_arg_expr);
+        bool has_arg = (arg_start[i] < eargs.size()) && !is_exp_def;
         rt_indices.push_back(has_arg ? eargs[arg_start[i]].elem_idx : UINT32_MAX);
         rt_is_mut.push_back(by_ptr);
         if (!has_arg) {
@@ -5800,6 +6217,9 @@ private:
       if (eargs[i].is_spread) {
         if (!types_assignable(eargs[i].spread_tid, pt)) { viable = false; break; }
         cand.arg_ranks[i] = {eargs[i].spread_tid == pt ? 5 : 3, ""};
+      } else if (eargs[i].ast_expr && eargs[i].ast_expr->kind == expr_kind::default_arg_expr) {
+        if (!sf.params[i].default_expr) { viable = false; break; }
+        cand.arg_ranks[i] = {5, ""};
       } else {
         const expr *ae = eargs[i].ast_expr;
         expr_info ai = check_expr(ae, pt);
@@ -5917,7 +6337,10 @@ private:
     for (size_t i = 0; i < tmpl.params.size() && viable; ++i) {
       const auto &p = tmpl.params[i];
       if (arg_checked[i] || p.is_vaargs) continue;
-      bool has_arg = (arg_start[i] < eargs.size());
+      bool is_exp_def = (arg_start[i] < eargs.size() && !eargs[arg_start[i]].is_spread &&
+                         eargs[arg_start[i]].ast_expr &&
+                         eargs[arg_start[i]].ast_expr->kind == expr_kind::default_arg_expr);
+      bool has_arg = (arg_start[i] < eargs.size()) && !is_exp_def;
       if (has_infer_pattern(p.type.get())) {
         if (!has_arg) { viable = false; break; }
         uint32_t act_tid = 0;
@@ -6057,6 +6480,10 @@ private:
       fail(e->loc, "pure function cannot call non-pure function '" + cname + "'");
       return ei;
     }
+    if (sf.is_unsafe && unsafe_depth_ == 0) {
+      fail(e->loc, "calling unsafe function '" + cname + "' requires an 'unsafe' block or 'unsafe fn'");
+      return ei;
+    }
     std::vector<expanded_call_arg> eargs;
     bool used_spread = false;
     if (!expand_call_args(e, eargs, used_spread)) return ei;
@@ -6074,7 +6501,10 @@ private:
       bool pmut = sf.params[i].is_mut && !sf.params[i].is_copy;
       bool want_ref_mut = (res_.types[pt].kind == sem_type_kind::ref_t && res_.types[pt].is_mut_ref);
       bool by_ptr = param_passed_by_ptr(sf.params[i], res_.types[pt], sf.is_copy);
-      if (i < eargs.size()) {
+      bool is_exp_def = (i < eargs.size() && !eargs[i].is_spread &&
+                         eargs[i].ast_expr && eargs[i].ast_expr->kind == expr_kind::default_arg_expr);
+      if (is_exp_def) used_default = true;
+      if (i < eargs.size() && !is_exp_def) {
         const auto &ea = eargs[i];
         if (ea.is_spread) {
           if (!types_assignable(ea.spread_tid, pt)) {
@@ -6126,6 +6556,10 @@ private:
         }
       } else {
         const expr *def_e = sf.params[i].default_expr;
+        if (!def_e) {
+          fail(e->loc, "parameter '" + sf.params[i].name + "' of '" + cname + "' has no default value");
+          return ei;
+        }
         expr_info di = check_default_arg_expr(def_e, pt);
         if (!ok()) return ei;
         if (!types_assignable(di.type_id, pt)) {
@@ -6751,6 +7185,15 @@ private:
           collect_free_idents_expr(s->expr1.get(), bound, out, seen);
           for (const auto &n : s->names) bound.insert(n);
           break;
+        case stmt_kind::destructure_assign:
+          collect_free_idents_expr(s->expr1.get(), bound, out, seen);
+          for (const auto &n : s->names) {
+            if (n != "_" && !bound.count(n) && !seen.count(n) && lookup_var(n) != nullptr) {
+              seen.insert(n);
+              out.push_back(n);
+            }
+          }
+          break;
         case stmt_kind::assign:
           collect_free_idents_expr(s->expr1.get(), bound, out, seen);
           collect_free_idents_expr(s->expr2.get(), bound, out, seen);
@@ -6791,6 +7234,29 @@ private:
             collect_free_idents_stmts(s->body, fb, out, seen);
           }
           break;
+        case stmt_kind::for_c: {
+          std::set<std::string> fb = bound;
+          if (s->init_stmt) {
+            std::vector<stmt_ptr> tmp;
+            // Collect free idents from init_stmt
+            if (s->init_stmt->kind == stmt_kind::var_decl) {
+              collect_free_idents_expr(s->init_stmt->expr1.get(), fb, out, seen);
+              fb.insert(s->init_stmt->name);
+            } else {
+              collect_free_idents_expr(s->init_stmt->expr1.get(), fb, out, seen);
+              collect_free_idents_expr(s->init_stmt->expr2.get(), fb, out, seen);
+            }
+          }
+          collect_free_idents_expr(s->expr1.get(), fb, out, seen);
+          if (s->step_stmt) {
+            collect_free_idents_expr(s->step_stmt->expr1.get(), fb, out, seen);
+            collect_free_idents_expr(s->step_stmt->expr2.get(), fb, out, seen);
+          }
+          collect_free_idents_stmts(s->body, fb, out, seen);
+          break;
+        }
+        case stmt_kind::defer_stmt:
+        case stmt_kind::unsafe_block:
         case stmt_kind::do_block:
           collect_free_idents_stmts(s->body, bound, out, seen);
           break;
@@ -7081,6 +7547,43 @@ private:
     if (!ok()) return ei;
     const auto &ct = res_.types[ci.type_id];
 
+    // Case 0: Raw 8-byte `fn_ptr(P...) : R` indirect call (requires `unsafe`)
+    if (ct.kind == sem_type_kind::fn_ptr_t) {
+      if (unsafe_depth_ == 0) {
+        fail(e->loc, "calling raw 'fn_ptr' requires an 'unsafe' block or 'unsafe fn'");
+        return ei;
+      }
+      if (cur_fn_is_pure_) {
+        fail(e->loc, "pure function cannot call raw 'fn_ptr'");
+        return ei;
+      }
+      if (e->elems.size() != ct.fn_ptr_params.size()) {
+        fail(e->loc, "wrong argument count calling " + ct.name);
+        return ei;
+      }
+      for (size_t i = 0; i < e->elems.size(); ++i) {
+        uint32_t pt = ct.fn_ptr_params[i];
+        bool pmut = (i < ct.fn_ptr_param_mut.size()) && ct.fn_ptr_param_mut[i];
+        expr_info ai = check_expr(e->elems[i].get(), pt);
+        if (!ok()) return ei;
+        if (!types_assignable(ai.type_id, pt)) {
+          fail(e->elems[i]->loc, "argument type mismatch calling " + ct.name + ": expected " +
+                                 res_.types[pt].name + ", got " + res_.types[ai.type_id].name);
+          return ei;
+        }
+        if (pmut && !check_lvalue_mutable(e->elems[i].get())) return ei;
+        sem_param tmp_p{"", pt, pmut, false, false, false, nullptr};
+        bool by_ptr = param_passed_by_ptr(tmp_p, res_.types[pt], false);
+        if (!by_ptr && !prepare_assignment_coercion(e->elems[i].get(), ai.type_id, pt)) return ei;
+        ei.runtime_arg_indices.push_back(static_cast<uint32_t>(i));
+        ei.runtime_arg_is_mut.push_back(by_ptr);
+      }
+      ei.type_id = ct.fn_ptr_ret;
+      ei.is_fn_ptr_call = true;
+      ei.target_elem_tid = ci.type_id;
+      return record_expr(e, ei);
+    }
+
     // Case 1: Runtime callable interface (`runtime fn(...)`, `runtime mut fn(...)`, `unique/shared runtime fn(...)`)
     if (ct.kind == sem_type_kind::runtime_iface_t) {
       const auto &ifc = res_.ifaces[ct.runtime_iface_idx];
@@ -7213,6 +7716,7 @@ private:
                               : res_.functions[fn_idx].source_name;
     cur_owner_class_ = res_.functions[fn_idx].owner_class;
     cur_fn_is_pure_ = res_.functions[fn_idx].is_pure;
+    unsafe_depth_ = res_.functions[fn_idx].is_unsafe ? 1 : 0;
     cur_ret_type_ = res_.functions[fn_idx].ret_type_id;
     cur_is_test_ = res_.functions[fn_idx].is_test;
     cur_in_ctor_ = res_.functions[fn_idx].is_ctor || res_.functions[fn_idx].is_copy || res_.functions[fn_idx].is_move;
@@ -7306,6 +7810,7 @@ private:
     }
     cur_in_ctor_ = false;
     cur_is_copy_or_move_ = false;
+    unsafe_depth_ = 0;
     return true;
   }
 
@@ -7513,9 +8018,49 @@ private:
           uint32_t ft = tt.fields[i].type_id;
           if (!check_fn_allows_drop_error(ft, s->loc)) return false;
           si.destr_type_ids.push_back(ft);
+          bool is_m = (i < s->names_mut.size()) && s->names_mut[i];
           if (s->names[i] != "_") {
-            scopes_.back()[s->names[i]] = make_var_binding(ft, false);
+            scopes_.back()[s->names[i]] = make_var_binding(ft, is_m);
           }
+        }
+        res_.fn_stmt_info[cur_fn_sym_][s] = std::move(si);
+        return true;
+      }
+
+      case stmt_kind::destructure_assign: {
+        expr_info ei = check_expr(s->expr1.get(), UINT32_MAX);
+        if (!ok()) return false;
+        const auto &tt = res_.types[ei.type_id];
+        if (tt.kind != sem_type_kind::tuple_t && tt.kind != sem_type_kind::class_t) {
+          fail(s->loc, "cannot destructure-assign non-tuple/non-class type " + tt.name);
+          return false;
+        }
+        if (tt.fields.size() != s->names.size()) {
+          fail(s->loc, "destructuring assignment arity mismatch");
+          return false;
+        }
+        stmt_info si;
+        for (size_t i = 0; i < s->names.size(); ++i) {
+          uint32_t ft = tt.fields[i].type_id;
+          si.destr_type_ids.push_back(ft);
+          if (s->names[i] == "_") continue;
+          auto *vb = lookup_var(s->names[i]);
+          if (!vb) {
+            fail(s->loc, "unknown variable '" + s->names[i] + "' in destructuring assignment");
+            return false;
+          }
+          if (!vb->is_mut) {
+            fail(s->loc, "cannot assign to immutable variable '" + s->names[i] + "'");
+            return false;
+          }
+          if (!check_borrow_conflict(s->loc, s->names[i], "", true)) return false;
+          if (!types_assignable(ft, vb->type_id)) {
+            fail(s->loc, "type mismatch in destructuring assignment to '" + s->names[i] +
+                         "': expected " + res_.types[vb->type_id].name +
+                         ", got " + res_.types[ft].name);
+            return false;
+          }
+          vb->is_moved = false;
         }
         res_.fn_stmt_info[cur_fn_sym_][s] = std::move(si);
         return true;
@@ -7661,7 +8206,14 @@ private:
           }
           return true;
         }
-        if (s->assign_op != token_kind::eq) {
+        if (s->assign_op == token_kind::percent_eq || s->assign_op == token_kind::shl_eq ||
+            s->assign_op == token_kind::shr_eq) {
+          if (!is_int_type(res_.types[eff_lhs_tid].kind)) {
+            fail(s->loc, "compound integer assignment requires integer type, got " +
+                         res_.types[eff_lhs_tid].name);
+            return false;
+          }
+        } else if (s->assign_op != token_kind::eq) {
           if (!is_numeric_type(res_.types[eff_lhs_tid].kind)) {
             fail(s->loc, "compound arithmetic assignment requires numeric type, got " +
                          res_.types[eff_lhs_tid].name);
@@ -7735,6 +8287,10 @@ private:
       }
 
       case stmt_kind::return_stmt: {
+        if (defer_depth_ > 0) {
+          fail(s->loc, "'return' is not allowed inside 'defer' / 'errdefer'");
+          return false;
+        }
         if (cur_is_test_) {
           fail(s->loc, "'return' not allowed directly inside test block (use assert)");
           return false;
@@ -7983,8 +8539,108 @@ private:
           res_.fn_stmt_info[cur_fn_sym_][s] = std::move(minfo);
           return true;
         }
+        if (vt.kind == sem_type_kind::error_t) {
+          stmt_info minfo;
+          minfo.match_src_tid = si.type_id;
+          minfo.is_error_match = true;
+          bool has_else = false;
+          std::set<std::string> seen_errs;
+          moved_snapshot before_match = capture_moved();
+          moved_snapshot merged_after = before_match;
+          bool any_non_exiting = false;
+          for (const auto &arm : s->match_arms) {
+            restore_moved(before_match);
+            match_arm_info ai;
+            ai.is_else = arm.is_else;
+            if (arm.is_else) {
+              if (has_else) { fail(arm.loc, "duplicate 'else' arm in match"); return false; }
+              has_else = true;
+              minfo.match_arms.push_back(ai);
+              if (!check_block(arm.body)) return false;
+              if (!block_always_exits(arm.body)) {
+                if (!any_non_exiting) { merged_after = capture_moved(); any_non_exiting = true; }
+                else { merge_moved_or(merged_after, capture_moved()); merged_after = capture_moved(); }
+              }
+              continue;
+            }
+            if (!arm.type || arm.type->kind != type_expr_kind::named) {
+              fail(arm.loc, "error match arm must be a declared error name");
+              return false;
+            }
+            auto erit = error_by_name_.find(arm.type->name);
+            if (erit == error_by_name_.end()) {
+              fail(arm.loc, "unknown error '" + arm.type->name + "' in match arm");
+              return false;
+            }
+            if (!seen_errs.insert(arm.type->name).second) {
+              fail(arm.loc, "duplicate match arm for error '" + arm.type->name + "'");
+              return false;
+            }
+            ai.error_sym = res_.errors[erit->second].slot_symbol;
+            minfo.match_arms.push_back(ai);
+            if (!check_block(arm.body)) return false;
+            if (!block_always_exits(arm.body)) {
+              if (!any_non_exiting) { merged_after = capture_moved(); any_non_exiting = true; }
+              else { merge_moved_or(merged_after, capture_moved()); merged_after = capture_moved(); }
+            }
+          }
+          restore_moved(any_non_exiting ? merged_after : before_match);
+          res_.fn_stmt_info[cur_fn_sym_][s] = std::move(minfo);
+          return true;
+        }
+        if (is_int_type(vt.kind) || is_char_type(vt.kind) || vt.kind == sem_type_kind::bool_t) {
+          stmt_info minfo;
+          minfo.match_src_tid = si.type_id;
+          minfo.is_int_match = true;
+          bool has_else = false;
+          std::set<int64_t> seen_vals;
+          moved_snapshot before_match = capture_moved();
+          moved_snapshot merged_after = before_match;
+          bool any_non_exiting = false;
+          for (const auto &arm : s->match_arms) {
+            restore_moved(before_match);
+            match_arm_info ai;
+            ai.is_else = arm.is_else;
+            if (arm.is_else) {
+              if (has_else) { fail(arm.loc, "duplicate 'else' arm in match"); return false; }
+              has_else = true;
+              minfo.match_arms.push_back(ai);
+              if (!check_block(arm.body)) return false;
+              if (!block_always_exits(arm.body)) {
+                if (!any_non_exiting) { merged_after = capture_moved(); any_non_exiting = true; }
+                else { merge_moved_or(merged_after, capture_moved()); merged_after = capture_moved(); }
+              }
+              continue;
+            }
+            if (!arm.is_value_arm || !arm.value_expr) {
+              fail(arm.loc, "integer/char/bool match arm must be a compile-time constant literal");
+              return false;
+            }
+            expr_info vi = check_expr(arm.value_expr.get(), si.type_id);
+            if (!ok()) return false;
+            if (vi.type_id != si.type_id || (!vi.is_const_int && !vi.is_const_bool)) {
+              fail(arm.loc, "match arm value must be a compile-time constant of type " + vt.name);
+              return false;
+            }
+            int64_t val = vi.is_const_bool ? (vi.const_bool ? 1 : 0) : vi.const_int;
+            if (!seen_vals.insert(val).second) {
+              fail(arm.loc, "duplicate match arm value " + std::to_string(val));
+              return false;
+            }
+            ai.enum_val = val;
+            minfo.match_arms.push_back(ai);
+            if (!check_block(arm.body)) return false;
+            if (!block_always_exits(arm.body)) {
+              if (!any_non_exiting) { merged_after = capture_moved(); any_non_exiting = true; }
+              else { merge_moved_or(merged_after, capture_moved()); merged_after = capture_moved(); }
+            }
+          }
+          restore_moved(any_non_exiting ? merged_after : before_match);
+          res_.fn_stmt_info[cur_fn_sym_][s] = std::move(minfo);
+          return true;
+        }
         if (vt.kind != sem_type_kind::variant_t) {
-          fail(s->expr1->loc, "'match' subject must be a variant(...) or enum, got " + vt.name);
+          fail(s->expr1->loc, "'match' subject must be a variant(...), enum, error, or integer/char/bool, got " + vt.name);
           return false;
         }
         stmt_info minfo;
@@ -8292,7 +8948,7 @@ private:
           std::string nkey = it_t.name + "::next";
           auto nit = methods_.find(nkey);
           if (nit == methods_.end()) {
-            fail(s->expr1->loc, "iterator class '" + it_t.name + "' must define 'fn next(this : mut self) : variant(T, unit)'");
+            fail(s->expr1->loc, "iterator class '" + it_t.name + "' must define 'fn next(this : mut self) : variant(T, void)'");
             return false;
           }
           res_.functions[nit->second].is_used = true;
@@ -8308,7 +8964,7 @@ private:
           uint32_t res_tid = next_fn.ret_type_id;
           const auto &rt = res_.types[res_tid];
           if (rt.kind != sem_type_kind::variant_t || rt.variant_alts.size() != 2) {
-            fail(s->expr1->loc, "iterator method '" + nkey + "' must return 'variant(Elem, unit)' (2 alternatives), got " + rt.name);
+            fail(s->expr1->loc, "iterator method '" + nkey + "' must return 'variant(Elem, void)' (2 alternatives), got " + rt.name);
             return false;
           }
           auto is_end_sentinel = [&](uint32_t atid) -> bool {
@@ -8321,7 +8977,7 @@ private:
           if (is_end_sentinel(rt.variant_alts[1]) && !is_end_sentinel(rt.variant_alts[0])) elem_alt = 0;
           else if (is_end_sentinel(rt.variant_alts[0]) && !is_end_sentinel(rt.variant_alts[1])) elem_alt = 1;
           else {
-            fail(s->expr1->loc, "iterator method '" + nkey + "' must return 'variant(Elem, unit)' with one empty end sentinel");
+            fail(s->expr1->loc, "iterator method '" + nkey + "' must return 'variant(Elem, void)' with one empty end sentinel");
             return false;
           }
           uint32_t elem_tid = rt.variant_alts[elem_alt];
@@ -8409,6 +9065,63 @@ private:
         return r;
       }
 
+      case stmt_kind::for_c: {
+        scopes_.emplace_back();
+        if (s->init_stmt && !check_stmt(s->init_stmt.get())) {
+          scopes_.pop_back();
+          return false;
+        }
+        if (s->expr1) {
+          expr_info ci = check_expr(s->expr1.get(), tid_bool_);
+          if (!ok()) { scopes_.pop_back(); return false; }
+          if (strip_ref(ci.type_id) != tid_bool_) {
+            fail(s->expr1->loc, "for condition must be explicit 'bool', got " + res_.types[ci.type_id].name);
+            scopes_.pop_back();
+            return false;
+          }
+        }
+        if (s->step_stmt && !check_stmt(s->step_stmt.get())) {
+          scopes_.pop_back();
+          return false;
+        }
+        loop_depth_++;
+        bool r = check_stmt_list(s->body, true, nullptr);
+        loop_depth_--;
+        scopes_.pop_back();
+        return r;
+      }
+
+      case stmt_kind::defer_stmt: {
+        if (s->is_errdefer) {
+          const auto &rt = res_.types[cur_ret_type_];
+          bool can_err = (cur_ret_type_ == tid_err_) ||
+                         (rt.kind == sem_type_kind::variant_t && find_variant_alt(cur_ret_type_, tid_err_) >= 0);
+          if (!can_err) {
+            fail(s->loc, "'errdefer' can only be used inside a function returning 'error' or 'variant(..., error)'");
+            return false;
+          }
+        }
+        defer_depth_++;
+        bool r = check_block(s->body);
+        defer_depth_--;
+        return r;
+      }
+
+      case stmt_kind::unsafe_block: {
+        if (cur_fn_is_pure_) {
+          fail(s->loc, "'unsafe' block is not allowed inside a 'pure fn'");
+          return false;
+        }
+        unsafe_depth_++;
+        bool r = check_block(s->body);
+        unsafe_depth_--;
+        return r;
+      }
+
+      case stmt_kind::static_decl:
+        // Already pre-registered in register_all_static_vars() so `fn_name::var` is globally visible
+        return true;
+
       case stmt_kind::do_block:
         return check_block(s->body);
 
@@ -8470,6 +9183,10 @@ private:
 
       case stmt_kind::break_stmt:
       case stmt_kind::continue_stmt:
+        if (defer_depth_ > 0) {
+          fail(s->loc, "break/continue is not allowed inside 'defer' / 'errdefer'");
+          return false;
+        }
         if (loop_depth_ == 0) {
           fail(s->loc, "break/continue outside loop");
           return false;
@@ -8511,10 +9228,13 @@ private:
       case token_kind::plus_eq:  return "operator+=";
       case token_kind::minus_eq: return "operator-=";
       case token_kind::star_eq:  return "operator*=";
-      case token_kind::slash_eq: return "operator/=";
-      case token_kind::pipe_eq:  return "operator|=";
-      case token_kind::amp_eq:   return "operator&=";
-      case token_kind::caret_eq: return "operator^=";
+      case token_kind::slash_eq:   return "operator/=";
+      case token_kind::percent_eq: return "operator%=";
+      case token_kind::pipe_eq:    return "operator|=";
+      case token_kind::amp_eq:     return "operator&=";
+      case token_kind::caret_eq:   return "operator^=";
+      case token_kind::shl_eq:     return "operator<<=";
+      case token_kind::shr_eq:     return "operator>>=";
       case token_kind::pipe:     return "operator|";
       case token_kind::amp:      return "operator&";
       case token_kind::caret:    return "operator^";
@@ -8753,7 +9473,8 @@ private:
         }
         if (ei.builtin == expr_builtin_op::view_from_agg ||
             ei.builtin == expr_builtin_op::view_to_ro ||
-            ei.builtin == expr_builtin_op::view_slice) {
+            ei.builtin == expr_builtin_op::view_slice ||
+            ei.builtin == expr_builtin_op::seq_get) {
           if (e->lhs && e->lhs->kind == expr_kind::field) {
             return extract_expr_borrows(e->lhs->lhs.get(), as_mut, enforce_excl);
           }
@@ -8904,6 +9625,31 @@ private:
               }
               return true;
             }
+          }
+        }
+        // Function-local or module-level `static` variable (e.g. `hits`, `foo::hits`, `counter`)
+        {
+          size_t sidx = SIZE_MAX;
+          auto flit = fn_local_statics_.find(cur_fn_sym_);
+          if (flit != fn_local_statics_.end()) {
+            auto sit = flit->second.find(e->text);
+            if (sit != flit->second.end()) sidx = sit->second;
+          }
+          if (sidx == SIZE_MAX) {
+            auto sit = static_var_by_name_.find(e->text);
+            if (sit != static_var_by_name_.end()) sidx = sit->second;
+          }
+          if (sidx != SIZE_MAX) {
+            const auto &sv = res_.static_vars[sidx];
+            if (cur_fn_is_pure_) {
+              fail(e->loc, "pure function cannot mutate static variable '" + sv.source_name + "'");
+              return false;
+            }
+            if (!sv.is_mut) {
+              fail(e->loc, "cannot mutate immutable static variable '" + sv.source_name + "'");
+              return false;
+            }
+            return true;
           }
         }
         auto gfit = global_functor_by_name_.find(e->text);
@@ -9076,6 +9822,14 @@ private:
         ei.type_id = tid_bool_;
         ei.is_const_bool = true;
         ei.const_bool = e->bool_val;
+        return record_expr(e, ei);
+
+      case expr_kind::null_lit:
+        if (expected_tid != UINT32_MAX && res_.types[expected_tid].kind == sem_type_kind::fn_ptr_t) {
+          ei.type_id = expected_tid;
+        } else {
+          ei.type_id = tid_ptr_;
+        }
         return record_expr(e, ei);
 
       case expr_kind::string_lit: {
@@ -9323,6 +10077,30 @@ private:
             }
           }
         }
+        // Function-local or module-level `static` variable (`hits`, `foo::hits`, `counter`)
+        {
+          size_t sidx = SIZE_MAX;
+          auto flit = fn_local_statics_.find(cur_fn_sym_);
+          if (flit != fn_local_statics_.end()) {
+            auto sit = flit->second.find(e->text);
+            if (sit != flit->second.end()) sidx = sit->second;
+          }
+          if (sidx == SIZE_MAX) {
+            auto sit = static_var_by_name_.find(e->text);
+            if (sit != static_var_by_name_.end()) sidx = sit->second;
+          }
+          if (sidx != SIZE_MAX) {
+            const auto &sv = res_.static_vars[sidx];
+            if (cur_fn_is_pure_ && sv.is_mut) {
+              fail(e->loc, "pure function cannot read mutable static variable '" + sv.source_name + "'");
+              return ei;
+            }
+            ei.type_id = sv.type_id;
+            ei.is_static_var = true;
+            ei.resolved_symbol = sv.global_sym;
+            return record_expr(e, ei);
+          }
+        }
         // Top-level module constant (`math::pi`, `crc::table`)
         {
           auto mcit = module_const_by_name_.find(e->text);
@@ -9374,10 +10152,39 @@ private:
             }
           }
         }
-        // Function-as-value: zero-sized unique functor type `__fn_type__<elf_symbol>`
+        // Function-as-value: either raw `fn_ptr(P...) : R` address-of OR zero-sized functor `__fn_type__<sym>`
         {
           auto fit = fn_overloads_.find(e->text);
           if (fit != fn_overloads_.end() && !fit->second.empty()) {
+            if (expected_tid != UINT32_MAX && res_.types[expected_tid].kind == sem_type_kind::fn_ptr_t) {
+              const auto &fpt = res_.types[expected_tid];
+              size_t chosen = SIZE_MAX;
+              for (size_t fidx : fit->second) {
+                const auto &sf = res_.functions[fidx];
+                if (sf.params.size() != fpt.fn_ptr_params.size() || sf.ret_type_id != fpt.fn_ptr_ret) continue;
+                bool ok_sig = true;
+                for (size_t pi = 0; pi < sf.params.size(); ++pi) {
+                  bool pm = (pi < fpt.fn_ptr_param_mut.size()) && fpt.fn_ptr_param_mut[pi];
+                  if (sf.params[pi].type_id != fpt.fn_ptr_params[pi] || sf.params[pi].is_mut != pm) {
+                    ok_sig = false;
+                    break;
+                  }
+                }
+                if (ok_sig) {
+                  chosen = fidx;
+                  break;
+                }
+              }
+              if (chosen == SIZE_MAX) {
+                fail(e->loc, "function '" + e->text + "' signature does not match " + fpt.name);
+                return ei;
+              }
+              res_.functions[chosen].is_used = true;
+              ei.type_id = expected_tid;
+              ei.is_fn_addr_of = true;
+              ei.resolved_symbol = res_.functions[chosen].elf_symbol;
+              return record_expr(e, ei);
+            }
             size_t chosen = SIZE_MAX;
             if (fit->second.size() == 1) {
               chosen = fit->second[0];
@@ -9462,6 +10269,38 @@ private:
           ei.const_int = 0;
           return record_expr(e, ei);
         }
+        if (res_.types[target_tid].kind == sem_type_kind::union_t) {
+          const auto &ut = res_.types[target_tid];
+          if (e->elems.empty()) {
+            ei.type_id = target_tid;
+            ei.is_tuple_ctor = true;
+            return record_expr(e, ei);
+          }
+          if (e->elems.size() != 1 || e->elem_names.empty() || e->elem_names[0].empty()) {
+            fail(e->loc, "union initializer for '" + ut.name + "' must be empty '{}' or name exactly one field '{field := val}'");
+            return ei;
+          }
+          uint32_t fidx = UINT32_MAX;
+          for (uint32_t fi = 0; fi < ut.fields.size(); ++fi) {
+            if (ut.fields[fi].name == e->elem_names[0]) { fidx = fi; break; }
+          }
+          if (fidx == UINT32_MAX) {
+            fail(e->loc, "union '" + ut.name + "' has no field '" + e->elem_names[0] + "'");
+            return ei;
+          }
+          uint32_t ftid = ut.fields[fidx].type_id;
+          expr_info fi_info = check_expr(e->elems[0].get(), ftid);
+          if (!ok()) return ei;
+          if (!types_assignable(fi_info.type_id, ftid)) {
+            fail(e->elems[0]->loc, "union field '" + e->elem_names[0] + "' initializer type mismatch");
+            return ei;
+          }
+          ei.type_id = target_tid;
+          ei.is_union_field = true;
+          ei.field_index = fidx;
+          ei.target_elem_tid = ftid;
+          return record_expr(e, ei);
+        }
         if (res_.types[target_tid].kind != sem_type_kind::class_t) {
           fail(e->loc, "explicit T{...} construction requires a class type, got " +
                        res_.types[target_tid].name);
@@ -9523,6 +10362,41 @@ private:
           }
           ei.type_id = expected_tid;
           ei.is_array_lit = true;
+          return record_expr(e, ei);
+        }
+
+        // Union construction: `{}` (zero-init) or `{field := val}` (single active field init)
+        if (expected_tid != UINT32_MAX && res_.types[expected_tid].kind == sem_type_kind::union_t) {
+          const auto &ut = res_.types[expected_tid];
+          if (e->elems.empty()) {
+            ei.type_id = expected_tid;
+            ei.is_tuple_ctor = true;
+            return record_expr(e, ei);
+          }
+          if (e->elems.size() != 1 || e->elem_names.empty() || e->elem_names[0].empty()) {
+            fail(e->loc, "union initializer for '" + ut.name + "' must be empty '{}' or name exactly one field '{field := val}'");
+            return ei;
+          }
+          uint32_t fidx = UINT32_MAX;
+          for (uint32_t fi = 0; fi < ut.fields.size(); ++fi) {
+            if (ut.fields[fi].name == e->elem_names[0]) { fidx = fi; break; }
+          }
+          if (fidx == UINT32_MAX) {
+            fail(e->loc, "union '" + ut.name + "' has no field '" + e->elem_names[0] + "'");
+            return ei;
+          }
+          uint32_t ftid = ut.fields[fidx].type_id;
+          expr_info fi_info = check_expr(e->elems[0].get(), ftid);
+          if (!ok()) return ei;
+          if (!types_assignable(fi_info.type_id, ftid)) {
+            fail(e->elems[0]->loc, "union field '" + e->elem_names[0] + "' initializer type mismatch: expected " +
+                                   res_.types[ftid].name + ", got " + res_.types[fi_info.type_id].name);
+            return ei;
+          }
+          ei.type_id = expected_tid;
+          ei.is_union_field = true;
+          ei.field_index = fidx;
+          ei.target_elem_tid = ftid;
           return record_expr(e, ei);
         }
 
@@ -9773,6 +10647,7 @@ private:
         if (!ok()) return ei;
         const auto &lt = res_.types[li.type_id];
         bool is_bare_err = (lt.kind == sem_type_kind::error_t);
+        bool is_void_opt = false;
         uint32_t ok_tid = tid_unit_;
         uint32_t ok_alt = 0, err_alt = 0;
         if (is_bare_err) {
@@ -9780,23 +10655,28 @@ private:
         } else if (lt.kind == sem_type_kind::variant_t && lt.variant_alts.size() == 2) {
           if (lt.variant_alts[0] == tid_err_) { err_alt = 0; ok_alt = 1; ok_tid = lt.variant_alts[1]; }
           else if (lt.variant_alts[1] == tid_err_) { err_alt = 1; ok_alt = 0; ok_tid = lt.variant_alts[0]; }
+          else if (lt.variant_alts[0] == tid_unit_) { err_alt = 0; ok_alt = 1; ok_tid = lt.variant_alts[1]; is_void_opt = true; }
+          else if (lt.variant_alts[1] == tid_unit_) { err_alt = 1; ok_alt = 0; ok_tid = lt.variant_alts[0]; is_void_opt = true; }
           else {
-            fail(e->lhs->loc, "'or' requires 'error' or 'variant(T, error)', got " + lt.name);
+            fail(e->lhs->loc, "'or' requires 'error', 'variant(T, error)', or 'variant(T, void)', got " + lt.name);
             return ei;
           }
         } else {
-          fail(e->lhs->loc, "'or' requires 'error' or 'variant(T, error)', got " + lt.name);
+          fail(e->lhs->loc, "'or' requires 'error', 'variant(T, error)', or 'variant(T, void)', got " + lt.name);
           return ei;
         }
         ei.or_src_tid = li.type_id;
         ei.or_src_is_bare_err = is_bare_err;
+        ei.or_src_is_void_opt = is_void_opt;
         ei.or_ok_alt = ok_alt;
         ei.or_err_alt = err_alt;
         ei.type_id = ok_tid;
 
-        // Bind `err : error` inside the `or` handler scope
+        // Bind `err : error` inside the `or` handler scope (unless source is `variant(T, void)`)
         scopes_.emplace_back();
-        scopes_.back()["err"] = make_var_binding(tid_err_, false);
+        if (!is_void_opt) {
+          scopes_.back()["err"] = make_var_binding(tid_err_, false);
+        }
 
         if (e->or_is_return) {
           if (cur_is_test_) {
@@ -9805,7 +10685,14 @@ private:
             return ei;
           }
           if (!e->rhs) {
-            if (!types_assignable(tid_err_, cur_ret_type_)) {
+            if (is_void_opt) {
+              if (cur_ret_type_ != tid_unit_) {
+                scopes_.pop_back();
+                fail(e->loc, "'or return' on variant(T, void) requires explicit return expression for function returning " +
+                             res_.types[cur_ret_type_].name);
+                return ei;
+              }
+            } else if (!types_assignable(tid_err_, cur_ret_type_)) {
               scopes_.pop_back();
               fail(e->loc, "'or return' cannot return 'error' from function returning " +
                            res_.types[cur_ret_type_].name);
@@ -9856,8 +10743,17 @@ private:
             if (!check_stmt(e->or_body[k].get())) { scopes_.pop_back(); return ei; }
           }
           const expr *yield_e = e->or_body.back()->expr1.get();
-          expr_info yi = check_expr(yield_e, ok_tid);
+          uint32_t y_exp = (res_.types[ok_tid].kind == sem_type_kind::ref_t)
+                               ? res_.types[ok_tid].elem_type_id
+                               : ok_tid;
+          expr_info yi = check_expr(yield_e, y_exp);
           if (!ok()) { scopes_.pop_back(); return ei; }
+          if (res_.types[ok_tid].kind == sem_type_kind::ref_t &&
+              res_.types[yi.type_id].kind != sem_type_kind::ref_t &&
+              !is_addressable_lvalue(yield_e)) {
+            ok_tid = res_.types[ok_tid].elem_type_id;
+            ei.type_id = ok_tid;
+          }
           if (!types_assignable(yi.type_id, ok_tid)) {
             scopes_.pop_back();
             fail(yield_e->loc, "'or { ... }' fallback type mismatch: expected " +
@@ -10017,6 +10913,14 @@ private:
           } else if (e->lhs->kind == expr_kind::float_lit && is_float_type(res_.types[eff_rtid].kind)) {
             li = check_expr(e->lhs.get(), eff_rtid);
             eff_ltid = strip_ref(li.type_id);
+          } else if (e->lhs->kind == expr_kind::null_lit &&
+                     res_.types[eff_rtid].kind == sem_type_kind::fn_ptr_t) {
+            li = check_expr(e->lhs.get(), eff_rtid);
+            eff_ltid = strip_ref(li.type_id);
+          } else if (e->rhs->kind == expr_kind::null_lit &&
+                     res_.types[eff_ltid].kind == sem_type_kind::fn_ptr_t) {
+            ri = check_expr(e->rhs.get(), eff_ltid);
+            eff_rtid = strip_ref(ri.type_id);
           } else if ((e->op == token_kind::eq_eq || e->op == token_kind::bang_eq) &&
                      (types_assignable(eff_ltid, eff_rtid) || types_assignable(eff_rtid, eff_ltid))) {
             // Allow `flags(E) == E` / `E == flags(E)` comparison
@@ -10300,6 +11204,25 @@ private:
         uint32_t elem_tid = UINT32_MAX;
         if (lt.kind == sem_type_kind::view_t || lt.kind == sem_type_kind::array_t) {
           elem_tid = lt.elem_type_id;
+          // Compile-time bounds checks when sequence length & index are known at compile time
+          if (ri.is_const_int) {
+            if (lt.kind == sem_type_kind::array_t) {
+              if (ri.const_int < 0 || static_cast<uint64_t>(ri.const_int) >= lt.array_len) {
+                fail(e->rhs->loc, "array index " + std::to_string(ri.const_int) +
+                                  " out of bounds (len " + std::to_string(lt.array_len) + ")");
+                return ei;
+              }
+            } else if (lt.kind == sem_type_kind::view_t && li.is_const_str) {
+              size_t slen = (li.str_elem_tid == tid_c16_) ? li.utf16_units.size()
+                            : (li.str_elem_tid == tid_c32_) ? li.utf32_units.size()
+                                                            : li.const_str.size();
+              if (ri.const_int < 0 || static_cast<size_t>(ri.const_int) >= slen) {
+                fail(e->rhs->loc, "string literal index " + std::to_string(ri.const_int) +
+                                  " out of bounds (len " + std::to_string(slen) + ")");
+                return ei;
+              }
+            }
+          }
         } else if (!is_homogeneous_tuple(lt, elem_tid)) {
           fail(e->loc, "cannot index into non-view / heterogeneous type " + lt.name +
                        " with non-constant index");
@@ -10441,6 +11364,22 @@ private:
             }
           }
           fail(e->loc, "type '" + et.name + "' has no field '" + e->text + "'");
+          return ei;
+        }
+        if (lt.kind == sem_type_kind::union_t) {
+          if (unsafe_depth_ == 0) {
+            fail(e->loc, "accessing field '" + e->text + "' of union '" + lt.name + "' requires an 'unsafe' block or 'unsafe fn'");
+            return ei;
+          }
+          for (uint32_t fi = 0; fi < lt.fields.size(); ++fi) {
+            if (lt.fields[fi].name == e->text) {
+              ei.type_id = lt.fields[fi].type_id;
+              ei.field_index = fi;
+              ei.is_union_field = true;
+              return record_expr(e, ei);
+            }
+          }
+          fail(e->loc, "union '" + lt.name + "' has no field '" + e->text + "'");
           return ei;
         }
         if (lt.kind != sem_type_kind::class_t && lt.kind != sem_type_kind::tuple_t &&
@@ -10603,7 +11542,7 @@ private:
             return record_expr(e, ei);
           }
 
-          // 1b. Built-in `v.slice(start, end)` on view(T) / view(mut T)
+          // 1b. Built-in `v.slice(start, end)` and `v.get(i)` / `v.get_mut(i)` on view / array
           if (mname == "slice" && ot.kind == sem_type_kind::view_t) {
             if (e->elems.size() != 2) {
               fail(e->loc, ".slice(start, end) expects 2 'usize' arguments");
@@ -10618,6 +11557,35 @@ private:
             }
             ei.type_id = obj_i.type_id;
             ei.builtin = expr_builtin_op::view_slice;
+            ei.target_elem_tid = ot.elem_type_id;
+            return record_expr(e, ei);
+          }
+          if ((mname == "get" || mname == "get_mut") &&
+              (ot.kind == sem_type_kind::view_t || ot.kind == sem_type_kind::array_t)) {
+            if (e->elems.size() != 1) {
+              fail(e->loc, "." + mname + "(index) expects 1 'usize' argument");
+              return ei;
+            }
+            bool want_mut = (mname == "get_mut");
+            if (want_mut) {
+              if (ot.kind == sem_type_kind::view_t) {
+                if (!ot.is_mut_view) {
+                  fail(e->loc, "cannot call .get_mut() on read-only " + ot.name);
+                  return ei;
+                }
+              } else {
+                if (!check_lvalue_mutable(e->lhs->lhs.get())) return ei;
+              }
+            }
+            expr_info ai = check_expr(e->elems[0].get(), tid_usize_);
+            if (!ok()) return ei;
+            if (ai.type_id != tid_usize_) {
+              fail(e->elems[0]->loc, "." + mname + " index must be 'usize', got " + res_.types[ai.type_id].name);
+              return ei;
+            }
+            uint32_t rtid = intern_ref_type(ot.elem_type_id, want_mut);
+            ei.type_id = intern_variant_type({rtid, tid_unit_}, e->loc);
+            ei.builtin = expr_builtin_op::seq_get;
             ei.target_elem_tid = ot.elem_type_id;
             return record_expr(e, ei);
           }
@@ -10740,14 +11708,18 @@ private:
               fail(e->loc, "method '" + mname + "' not found on " + ot.name);
               return ei;
             }
-            std::string mkey = et.name + "::" + mname;
-            auto mit = methods_.find(mkey);
-            if (mit == methods_.end()) {
-              fail(e->loc, "unknown method '" + mkey + "'");
+            size_t midx = 0;
+            std::string mkey;
+            if (!lookup_class_method(elem_tid, mname, midx, mkey)) {
+              fail(e->loc, "unknown method '" + et.name + "::" + mname + "'");
               return ei;
             }
-            res_.functions[mit->second].is_used = true;
-            const auto sm = res_.functions[mit->second];
+            res_.functions[midx].is_used = true;
+            const auto sm = res_.functions[midx];
+            if (sm.is_unsafe && unsafe_depth_ == 0) {
+              fail(e->loc, "calling unsafe method '" + mkey + "' requires an 'unsafe' block or 'unsafe fn'");
+              return ei;
+            }
             if (sm.params.empty() || !sm.params[0].is_this) {
               fail(e->loc, "internal error: method missing receiver");
               return ei;
@@ -10794,22 +11766,26 @@ private:
             fail(e->loc, "method call on non-class type " + ot.name);
             return ei;
           }
-          std::string mkey = ot.name + "::" + mname;
-          auto mit = methods_.find(mkey);
-          if (mit == methods_.end()) {
+          size_t midx = 0;
+          std::string mkey;
+          if (!lookup_class_method(obj_tid, mname, midx, mkey)) {
             // Check if `mname` is a callable field on the class (e.g. `holder.cb(5)`)
             for (const auto &f : ot.fields) {
               if (f.name == mname) {
                 return check_callable_invoke(e, e->lhs.get());
               }
             }
-            fail(e->loc, "unknown method '" + mkey + "'");
+            fail(e->loc, "unknown method '" + ot.name + "::" + mname + "'");
             return ei;
           }
-          res_.functions[mit->second].is_used = true;
-          const auto sm = res_.functions[mit->second];
+          res_.functions[midx].is_used = true;
+          const auto sm = res_.functions[midx];
           if (cur_fn_is_pure_ && !sm.is_pure) {
             fail(e->loc, "pure function cannot call non-pure method '" + mkey + "'");
+            return ei;
+          }
+          if (sm.is_unsafe && unsafe_depth_ == 0) {
+            fail(e->loc, "calling unsafe method '" + mkey + "' requires an 'unsafe' block or 'unsafe fn'");
             return ei;
           }
           if (sm.params.empty() || !sm.params[0].is_this) {
@@ -10845,7 +11821,10 @@ private:
             bool pmut = sm.params[i + 1].is_mut && !sm.params[i + 1].is_copy;
             bool want_rm = (res_.types[pt].kind == sem_type_kind::ref_t && res_.types[pt].is_mut_ref);
             bool by_ptr = param_passed_by_ptr(sm.params[i + 1], res_.types[pt], sm.is_copy);
-            if (i < eargs.size()) {
+            bool is_exp_def = (i < eargs.size() && !eargs[i].is_spread &&
+                         eargs[i].ast_expr && eargs[i].ast_expr->kind == expr_kind::default_arg_expr);
+      if (is_exp_def) used_default = true;
+      if (i < eargs.size() && !is_exp_def) {
               const auto &ea = eargs[i];
               if (ea.is_spread) {
                 if (!types_assignable(ea.spread_tid, pt)) {
@@ -10885,6 +11864,10 @@ private:
               }
             } else {
               const expr *def_e = sm.params[i + 1].default_expr;
+              if (!def_e) {
+                fail(e->loc, "parameter '" + sm.params[i + 1].name + "' of '" + mkey + "' has no default value");
+                return ei;
+              }
               expr_info di = check_default_arg_expr(def_e, pt);
               if (!ok()) return ei;
               if (!types_assignable(di.type_id, pt)) {
@@ -11537,6 +12520,10 @@ private:
 
       case expr_kind::spread:
         fail(e->loc, "spread '...expr' is only valid inside function calls or tuple/array literals");
+        return ei;
+
+      case expr_kind::default_arg_expr:
+        fail(e->loc, "'default' is only valid as a call argument");
         return ei;
 
       default:

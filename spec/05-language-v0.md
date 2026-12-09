@@ -66,7 +66,7 @@ export v1 {                    // abi(std) по умолчанию
 
 ## 4. Типы, переменные и выражения
 
-- **Встроенные скаляры:** `unit`, `bool`, `i8`, `i16`, `i32`, `i64`, `u8`, `u16`, `u32`, `u64`, `f32`, `f64`, `usize`, `isize`, `pointer`, `error` (`u32`, `0` = нет ошибки).
+- **Встроенные скаляры:** `void`, `bool`, `i8`, `i16`, `i32`, `i64`, `u8`, `u16`, `u32`, `u64`, `f32`, `f64`, `usize`, `isize`, `pointer`, `error` (`u32`, `0` = нет ошибки).
 - **Объявления переменных:**
   - `a := 0` — неизменяемая переменная с выводом типа (`i32`);
   - `a : i32 = 0` — неизменяемая переменная с явным типом;
@@ -245,7 +245,7 @@ class rect abi(std) : has_xy {
   - Экспортируемые `pure fn` помечаются флагом `TA_FN_FLAG_PURE` в `.taexp`, а в LLVM IR снабжаются атрибутами `memory(none)` (или `memory(read)` при чтении памяти по `view`/`runtime I`/ссылке) + `nosync` + `nofree`.
 - **Проверяемое размещение и ребиндинг поверх `view(u8)` / `view(mut u8)`:**
   - Единственной `unsafe`-точкой входа для сырого `pointer` остаётся `ta::unsafe_view_mut(u8, raw_ptr, byte_len)` (после этого все операции работают через проверяемые `view`).
-  - `ta::construct(T, buf : view(mut u8), init)` — проверяет `buf.len >= sizeof(T)`, выравнивание `alignof(T)` и `non-null` (trap при нарушении), затем записывает `T` прямо в `buf` (для отказоустойчивого `ctor : error` возвращает `error`, иначе `unit`).
+  - `ta::construct(T, buf : view(mut u8), init)` — проверяет `buf.len >= sizeof(T)`, выравнивание `alignof(T)` и `non-null` (trap при нарушении), затем записывает `T` прямо в `buf` (для отказоустойчивого `ctor : error` возвращает `error`, иначе `void`).
   - `ta::destroy(T, buf : view(mut u8))` — проверяет размер/выравнивание/non-null и запускает `dtor` типа `T` на месте (возвращает `error`, если у `T` `drop_has_error`).
   - `ta::view_as(T, buf : view(u8)) : view(T)` и `ta::view_as_mut(T, buf : view(mut u8)) : view(mut T)` — проверяют `sizeof(T) > 0`, `buf.len % sizeof(T) == 0`, выравнивание и `non-null`.
 
@@ -289,7 +289,7 @@ class rect abi(std) : has_xy {
   - Первоклассный тип (`TA_TYPE_KIND_REF`, 8 байт, без default-конструктора `{}` и без привязки к временным rvalue).
   - Сокращённый вывод типа при объявлении: `r : ref = x`, `r : ref mut = x` (`mut ref = x`); безопасное сужение `ref mut T -> ref T`.
   - Прозрачный auto-deref при чтении, арифметике, доступе к полям (`r.x`), вызовах методов (`r.foo()`) и индексировании (`r[i]`); присваивание `r = val` через `ref mut T` изменяет целевой объект на месте.
-  - Замена nullable-указателя `T*` без потери безопасности: `variant(ref T, unit)` / `variant(ref mut T, unit)` (или `variant(ref T, error)` + `or`) с проверкой `if r is ref T` / `match`.
+  - Замена nullable-указателя `T*` без потери безопасности: `variant(ref T, void)` / `variant(ref mut T, void)` (или `variant(ref T, error)` + `or`) с проверкой `if r is ref T` / `match`.
   - В `pure fn` допустим `ref T`, но запрещён `ref mut T`.
 - **Borrow-by-default и явный `copy` (`TA_PASS_COPY`):**
   - Параметр `a : T` для классов по умолчанию передаётся неизменяемым заимствованием по указателю (0 копий, `copy(a)` не вызывается).
@@ -303,7 +303,7 @@ class rect abi(std) : has_xy {
   - Поддержаны методы `operator+`, `-` (бинарный и унарный `fn operator-(this : self)`), `*`, `/`, `%`, `==`, `!=`, `<`, `<=`, `>`, `>=`, `+=`, `-=`, `*=`, `/=`, `|=`, `&=`, `^=`, `|`, `&`, `^`, `<<`, `>>`, `~`, а также `operator[]` (const и `this : mut self` перегрузки с произвольным типом ключа и возвратом `ref T` / `ref mut T`). Внутри `pure fn` допустимы только `pure`-операторы.
   - Модульные пользовательские префиксные литералы: `fn operator <prefix>(s : view(u8)) : R` (вызывается как `<prefix>"..."` / `<prefix>'...'`; встроенные префиксы `r`, `c*`, `rc*`, `u8`/`u16`/`u32` зарезервированы).
 - **Zero-cost стековый протокол итераторов:**
-  - Произвольный класс может определить `fn iter(this : self) : It` и `fn iter_mut(this : mut self) : ItMut`, где итератор на стеке реализует `fn next(this : mut self) : variant(Elem, unit)` (или пустой класс-сентинел).
+  - Произвольный класс может определить `fn iter(this : self) : It` и `fn iter_mut(this : mut self) : ItMut`, где итератор на стеке реализует `fn next(this : mut self) : variant(Elem, void)` (или пустой класс-сентинел).
   - Цикл `for x := container` / `for x : mut = container` напрямую разворачивается в стековый цикл без аллокаций и под защитой borrow-checker.
 
 ### 6.14. Логические импорты, многофайловые модули, вложенный вывод шаблонов, spread кортежей, значения по умолчанию и LLVM-оптимизации
@@ -325,6 +325,29 @@ class rect abi(std) : has_xy {
   - Поддержаны типовые и константные аргументы по умолчанию в шаблонных классах и интерфейсах (`class box(T : type = i32)`, `class ring(T : type, N : const usize = 16)`, `class pair(T : type, U : type = T)`).
 - **Конвейер оптимизаций LLVM (`-O0`, `-O1`, `-O2`, `-O3`, `-Os`, `-Oz`):**
   - Через LLVM New Pass Manager C API (`LLVMRunPasses("default<O2>")`) в `ta compile` и `ta test` запускается полноценный конвейер оптимизаций (инлайнинг `pure fn`/функторов/итераторов, свертка констант, SROA, dead-code elimination). При `--emit-llvm -O2` выводится оптимизированный LLVM IR.
+
+### 6.15. Полировка языка и безопасности (Этап 7Г-1)
+- **`void` и `null`:** `void` — единственный пустой тип (`variant(ref T, void)`, `fn f() : void`; `unit` полностью удалён). `null` — нулевой литерал для `pointer` и `fn_ptr(...)`.
+- **Константные границы и безопасный `.get(i)`:** индексация `"abc"[5]`, `c16"ab"[2]`, `arr[5]` при константном индексе проверяется на этапе компиляции. Для проверяемого runtime-доступа без trap добавлены `v.get(i) : variant(ref T, void)` и `v.get_mut(i) : variant(ref mut T, void)` (на `view` и `array`), совместимые с `or` (`v.get(5) or 0`, `v.get(5) or { ... }`).
+- **Разделение декларации и имплементации:** прототипы `fn foo(...) : R` без тела допускаются на уровне модуля, `namespace`, `export` и внутри `class` с реализацией ниже по файлу, в `impl C { ... }` или в другом файле многофайлового модуля (отсутствие реализации — ошибка компиляции).
+- **`defer` и `errdefer`:** LIFO-выполнение отложенных блоков/операторов при выходе из области видимости (`return`, `break`, `continue`, `or return`); `errdefer` срабатывает только при возврате ошибки (`error` / ошибочной альтернативы `variant(..., error)`). `return`/`break`/`continue` внутри `defer` запрещены.
+- **Операторы и управление потоком:** составные присваивания `%=`, `<<=`, `>>=` (примитивы и перегрузки `operator%=`/`operator<<=`/`operator>>=`), C-style цикл `for init; cond; step { ... }`, `match` по `error` и целым/символьным/булевым значениям, `default` на месте аргумента вызова (`f(1, default, 3)`), именованные кортежи в типах (`{x : i32, y : f64}`), `{a : mut, b} := expr` и деструктурирующее присваивание `{a, b} = {b, a}`.
+- **Реестр ошибок `O(1)` и квота DoS:** в `ta_error_registry_t` линейный поиск заменён на открытую хэш-таблицу FNV-1a; в `ta_lib_read_opts_t` добавлен лимит `max_errors_per_lib` (по умолчанию 65536).
+
+### 6.16. `static`, наследование классов, `unsafe`-мир (`union`, `fn_ptr`) и `errdefer` для `dtor : error` (Этап 7Г-2)
+- **Статическое хранилище `static` (`.data`/`.bss`, без `init_array`):**
+  - Модульные и неймспейсные переменные `static counter : mut i32 = 0` с обязательной compile-time константной инициализацией (без деструкторов).
+  - Статические переменные внутри функций `fn ping() : i32 { static hits : mut i32 = 0; ... }` доступны не только локально, но и снаружи по квалифицированному имени `ping::hits`.
+  - Внутри `pure fn` запрещено чтение и изменение `mut static` (допустимо чтение неизменяемого `static`).
+- **Одиночное наследование классов (`class Derived : Base, I1, I2`):**
+  - Подобъект `Base` размещается по смещению `0` (префиксная раскладка); `Derived` наследует поля (со значениями по умолчанию), методы (с поддержкой переопределения) и интерфейсы `Base`.
+  - Бесплатный upcast `ref Derived -> ref Base` и `ref mut Derived -> ref mut Base` (без срезки объектов по значению) + поддержка `runtime I` для унаследованных интерфейсов.
+  - Деструкторы вызываются в строгом обратном порядке: сначала `Derived::dtor()` и собственные поля `Derived`, затем `Base::dtor()` и поля `Base`.
+- **Граница `unsafe`, `union` и тонкий 8-байтный `fn_ptr`:**
+  - `unsafe fn foo(...) : R` и блок `unsafe { ... }` (запрещён в `pure fn`).
+  - `union Name [abi(std|C)] { ... }` — C-совместимое объединение без тега (все поля по смещению `0`, размер `round_up(max_size, max_align)`, запрещены поля с `dtor`; чтение/запись полей только внутри `unsafe`).
+  - `fn_ptr(P...) : R` — тонкий 8-байтный указатель на не захватывающую свободную функцию (поддерживает `null`, `==`/`!=`, присваивание из имени функции; косвенный вызов `p(...)` только внутри `unsafe`; допустимо схлопывание идентичных тел при оптимизации по модели ICF).
+- **`errdefer` и ошибки деструкторов:** `errdefer` срабатывает в том числе при ошибке, записанной из `dtor() : error` во вложенной области видимости (`unique T` / RAII-классы).
 
 ## 7. Управление потоком и встроенные тесты (`ta test`)
 
@@ -357,8 +380,10 @@ test "addition works" {
 9. **Этап 6А — Тернарный оператор, `enum` / `enum flags` / `flags(E)`, `pure fn` и проверяемый placement (готово):** `cond ? a : b` для значений и типов, `enum` & `enum flags` с отдельным типом `flags(E)`, оператором `in`, `ta::enum_name` / `ta::enum_from_name` и `(meta E).variants`, `pure fn` с проверкой чистоты, `TA_FN_FLAG_PURE` в `.taexp` и LLVM `memory(none|read)` / `nosync` / `nofree`, а также `ta::construct`, `ta::destroy`, `ta::view_as`, `ta::view_as_mut` поверх `view(u8)` / `view(mut u8)`.
 10. **Этап 6Б — Унифицированные функции, функторы, лямбды и захваты (готово):** 0-байтные функторы для `fn`, `class C { fn operator() }` и `class C from fn(...) : R`, лямбды `fn [...](...) : R` и `pure fn [...]` с first-class захватами (`[=]`, `[&]`, `[x]`, `[mut x]`, `[move x]`, `[&x]` с запретом escape, `[n := expr]`), локальные и верхнеуровневые stateful-функторы `fn counter [...]`, интерфейсы `fn` / `fn(P...) : R` (статическая специализация с прямым вызовом) и `runtime fn(P...) : R` / `runtime mut fn(P...) : R` / `unique|shared runtime fn(P...) : R`.
 11. **Этап 7А — Модульные `const`, `i128`/`u128`, `c8`/`c16`/`c32`, строки/символы, `or` и инспекция ошибок (готово):** модульные `const` и `.rodata` lookup-таблицы (в т.ч. из `const fn`), `i128`/`u128`, числовые интерфейсы (`signed`/`unsigned`/`integral`/`float`/`number`), валидация UTF-8, `c8`/`c16`/`c32`, многострочные/raw/UTF-строки и символы, групповые `error`, оператор `or` (`fallback`/`return`/`{ ... }`), `ta::error_str` и `ta::error_owner` через `.ta.rt_hooks`.
-12. **Этап 7Б — `ref T`/`ref mut T`, `copy`/borrow-by-default, упрощённый borrow-checker, перегрузка операторов, префиксные литералы и итераторы (готово):** необнуляемые ссылки `ref T` / `ref mut T` (`mut ref T`), `variant(ref T, unit)` вместо nullable `T*`, `a : copy T` vs borrow-by-default `a : T`, borrow-checker (no-escape, Aliasing XOR Mutability с NLL, disjoint struct fields, запрет инвалидации итераторов), перегрузка операторов (`+`/`-`/unary `-`/`*`/`/`/`%`/`==`/`!=`/`<`/`<=`/`>`/`>=`/`+=`/`-=`/`*=`/`/=`/`|=`/`&=`/`^=`/`~`/`operator[]` const и mut), пользовательские префиксные литералы `fn operator <prefix>(view(u8)) : R`, стековый `iterator` (`iter`/`iter_mut`/`next`) в `for`.
+12. **Этап 7Б — `ref T`/`ref mut T`, `copy`/borrow-by-default, упрощённый borrow-checker, перегрузка операторов, префиксные литералы и итераторы (готово):** необнуляемые ссылки `ref T` / `ref mut T` (`mut ref T`), `variant(ref T, void)` вместо nullable `T*`, `a : copy T` vs borrow-by-default `a : T`, borrow-checker (no-escape, Aliasing XOR Mutability с NLL, disjoint struct fields, запрет инвалидации итераторов), перегрузка операторов (`+`/`-`/unary `-`/`*`/`/`/`%`/`==`/`!=`/`<`/`<=`/`>`/`>=`/`+=`/`-=`/`*=`/`/=`/`|=`/`&=`/`^=`/`~`/`operator[]` const и mut), пользовательские префиксные литералы `fn operator <prefix>(view(u8)) : R`, стековый `iterator` (`iter`/`iter_mut`/`next`) в `for`.
 13. **Этап 7В — Логические импорты, многофайловые модули, вложенный вывод шаблонов, `...tup`, параметры по умолчанию и LLVM `-O1`..`-O3` (готово):** `import <family>/<name>[::<ns_or_export>] [as <alias>]`, приоритет `--sys-root` → `--pkg-dir`/`-I`, многофайловые модули (`ta compile a.ta b.ta` и директории `<family>/<name>/*.ta`), вложенный вывод `view(T : type)` / `array(T : type, N : const usize)` / `box(T : type)` / `ref T : type`, spread `...tup` в вызовах/`vaargs`/литералах (строго одно вычисление), параметры по умолчанию в функциях/методах/шаблонных классах, LLVM New Pass Manager (`-O0`..`-O3`/`-Os`/`-Oz`).
+14. **Этап 7Г-1 — Эволюция платформы, `void`/`null`, `.get(i)`+`or`, forward-декларации, `defer`/`errdefer`, C-style `for`, `match` по `error`/числам, `default`-аргумент, именованные кортежи в типах и O(1) `error_registry` (готово):** `spec/06-platform-evolution.md`, `void`, `null`, compile-time проверка границ `"abc"[5]`/`arr[5]`, `.get(i)`/`.get_mut(i)`, разделение декларации и имплементации, `defer`/`errdefer`, `%=`/`<<=`/`>>=`, `for init; cond; step`, `match` по `error`/числам, `f(1, default, 3)`, `{x : i32, y : f64}`, `{a : mut, b} := ...`, `{a, b} = {b, a}`, хэш-таблица + `max_errors_per_lib` в `ta_runtime`.
+15. **Этап 7Г-2 — Удаление `unit`, `static` (`foo::hits`), наследование классов, `unsafe`/`union`/`fn_ptr`, `errdefer` для `dtor : error` и тематическая структура `conformance/fixtures/` (готово):** полный отказ от `unit` в пользу `void`, `static` в `.data`/`.bss` с внешним доступом `fn::var`, `class Derived : Base` (префиксный layout, upcast `ref`, обратный порядок `dtor`), `unsafe fn` / `unsafe { ... }`, `union`, тонкий 8-байтный `fn_ptr(P...) : R`, тематическое разбиение фикстур (`abi_linking/`, `core/`, `templates/`, `ownership/`, `interop/`, `meta/`).
 
 ### 8.2. Запланированные возможности языка
 - **Ревизия синтаксиса спецметодов и циклов:** привести к единому виду синтаксис `copy`, `move`, `swap` и определиться со стандартным `for init; cond; step { ... }`.

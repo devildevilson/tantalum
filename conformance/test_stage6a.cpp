@@ -264,7 +264,7 @@ void test_aligned_placement_e2e(const std::string &ta_cli,
   fs::remove_all(tmp);
   fs::create_directories(tmp);
 
-  std::string f_alloc_stub = (fs::path(fix_dir) / "allocator_stub.ta").string();
+  std::string f_alloc_stub = (fs::path(fix_dir) / "ownership" / "allocator_stub.ta").string();
   std::string stub_obj     = (tmp / "allocator_stub.taobj").string();
   std::string alloc_exp    = (tmp / "allocator.v1.taexp").string();
   std::string budget_obj   = (tmp / "budget_alloc.taobj").string();
@@ -394,7 +394,7 @@ int main(int argc, char **argv) {
   test_pure_taexp_and_llvm_attributes();
   test_aligned_placement_e2e(ta_cli, budget_o, fix_dir);
 
-  std::string demo_ta = (std::filesystem::path(fix_dir) / "stage6a_demo.ta").string();
+  std::string demo_ta = (std::filesystem::path(fix_dir) / "core" / "enums_pure_placement.ta").string();
   std::string cmd = "\"" + ta_cli + "\" test \"" + demo_ta + "\"";
   CHECK_EQ(std::system(cmd.c_str()), 0);
 

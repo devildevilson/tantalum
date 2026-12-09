@@ -256,8 +256,8 @@ void test_ownership_e2e_with_budget_allocator(const std::string &ta_cli,
   fs::remove_all(tmp);
   fs::create_directories(tmp);
 
-  std::string f_alloc_stub = (fs::path(fix_dir) / "allocator_stub.ta").string();
-  std::string f_demo       = (fs::path(fix_dir) / "ownership_demo.ta").string();
+  std::string f_alloc_stub = (fs::path(fix_dir) / "ownership" / "allocator_stub.ta").string();
+  std::string f_demo       = (fs::path(fix_dir) / "ownership" / "ownership_alloc.ta").string();
 
   std::string stub_obj     = (tmp / "allocator_stub.taobj").string();
   std::string alloc_exp    = (tmp / "allocator.v1.taexp").string();

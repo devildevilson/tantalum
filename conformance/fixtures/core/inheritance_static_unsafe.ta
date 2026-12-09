@@ -1,0 +1,204 @@
+// SPDX-FileCopyrightText: 2026 Tantalum Project Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+module inheritance_static_unsafe
+
+error cleanup_fail
+
+// =========================================================================
+// 1. Static variables (module-level, namespace, and function-local `foo::var`)
+// =========================================================================
+
+static mod_counter : mut i32 = 10
+static mod_limit : i32 = 100
+
+namespace stats {
+  static total : mut i32 = 0
+}
+
+fn ping() : i32 {
+  static hits : mut i32 = 0
+  hits += 1
+  stats::total += 1
+  return hits
+}
+
+pure fn read_limit() : i32 {
+  return mod_limit
+}
+
+// =========================================================================
+// 2. Class inheritance (`class Derived : Base, I`), upcasting, and dtor order
+// =========================================================================
+
+static dtor_trace : mut i32 = 0
+
+interface scorable {
+  fn score(this : self) : i32
+}
+
+class entity : scorable {
+  id : i32 = 1
+
+  fn id_plus(this : self, delta : i32) : i32 {
+    return this.id + delta
+  }
+
+  fn score(this : self) : i32 {
+    return this.id * 10
+  }
+
+  dtor {
+    dtor_trace = dtor_trace * 10 + 1
+  }
+}
+
+class player : entity {
+  bonus : i32 = 5
+
+  fn score(this : self) : i32 {
+    return this.id * 10 + this.bonus
+  }
+
+  dtor {
+    dtor_trace = dtor_trace * 10 + 2
+  }
+}
+
+fn read_entity_id(e : ref entity) : i32 {
+  return e.id
+}
+
+fn bump_entity_id(e : ref mut entity, d : i32) : void {
+  e.id += d
+}
+
+fn eval_runtime_score(s : runtime scorable) : i32 {
+  return s.score()
+}
+
+// =========================================================================
+// 3. `unsafe` world: `union`, `unsafe fn`, and thin 8-byte `fn_ptr`
+// =========================================================================
+
+union float_bits abi(std) {
+  f : f32
+  u : u32
+}
+
+unsafe fn peek_bits(b : float_bits) : u32 {
+  return b.u
+}
+
+fn add_i32(a : i32, b : i32) : i32 {
+  return a + b
+}
+
+fn mul_i32(a : i32, b : i32) : i32 {
+  return a * b
+}
+
+// =========================================================================
+// 4. `errdefer` catching `dtor() : error` failure
+// =========================================================================
+
+class failing_res {
+  arm : bool = true
+
+  dtor : error {
+    if this.arm { return cleanup_fail }
+    return error(0)
+  }
+}
+
+fn drop_err_triggers_errdefer(log : mut i32) : error {
+  errdefer log = 77
+  do {
+    r : failing_res = {arm := true}
+  }
+  return error(0)
+}
+
+// =========================================================================
+// Tests
+// =========================================================================
+
+test "static variables and function-local foo::var external access" {
+  assert(mod_counter == 10 && read_limit() == 100)
+  mod_counter += 5
+  assert(mod_counter == 15)
+
+  assert(ping() == 1)
+  assert(ping() == 2)
+  assert(ping() == 3)
+  assert(ping::hits == 3)
+  assert(stats::total == 3)
+
+  // Reset function-local static directly via `ping::hits`!
+  ping::hits = 0
+  assert(ping() == 1)
+  assert(stats::total == 4)
+}
+
+test "class inheritance, overrides, ref upcasting, runtime I, and dtor order" {
+  dtor_trace = 0
+  do {
+    p : mut player = {id := 7, bonus := 12}
+    assert(p.id == 7 && p.bonus == 12)
+    assert(p.id_plus(3) == 10)
+    assert(p.score() == 82)
+
+    // Zero-cost upcast `ref player -> ref entity` and `ref mut player -> ref mut entity`
+    assert(read_entity_id(p) == 7)
+    bump_entity_id(p, 2)
+    assert(p.id == 9)
+    assert(p.score() == 102)
+
+    // Inherited interface works with `runtime scorable` (dispatches overridden `player::score`!)
+    assert(eval_runtime_score(p) == 102)
+  }
+  // Reverse dtor order: player dtor (2), then entity dtor (1) -> 21
+  assert(dtor_trace == 21)
+}
+
+test "unsafe union and unsafe fn" {
+  assert(ta::sizeof(float_bits) == 4)
+  fb : mut float_bits = {f := 1.0}
+  unsafe {
+    assert(fb.u == 0x3F800000)
+    assert(peek_bits(fb) == 0x3F800000)
+    fb.u = 0x40000000
+    assert(fb.f == 2.0)
+  }
+  z := float_bits{}
+  unsafe {
+    assert(z.u == 0)
+  }
+}
+
+test "thin 8-byte fn_ptr inside unsafe" {
+  assert(ta::sizeof(fn_ptr(i32, i32) : i32) == 8)
+  p : mut fn_ptr(i32, i32) : i32 = null
+  assert(p == null)
+  p = add_i32
+  assert(p != null)
+  p2 : fn_ptr(i32, i32) : i32 = add_i32
+  assert(p == p2)
+
+  unsafe {
+    assert(p(19, 23) == 42)
+  }
+
+  p = mul_i32
+  assert(p != p2)
+  unsafe {
+    assert(p(6, 7) == 42)
+  }
+}
+
+test "errdefer catches inner dtor() : error failure" {
+  log : mut i32 = 0
+  e := drop_err_triggers_errdefer(log)
+  assert(e == cleanup_fail)
+  assert(log == 77)
+}

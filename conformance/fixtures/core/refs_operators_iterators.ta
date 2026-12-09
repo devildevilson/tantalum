@@ -7,7 +7,7 @@ error lookup {
   not_found
 }
 
-// ---- 1. ref T, ref mut T, mut ref T, variant(ref T, unit) ----
+// ---- 1. ref T, ref mut T, mut ref T, variant(ref T, void) ----
 
 fn bump_ref(r : ref mut i32, delta : i32) {
   r += delta
@@ -104,13 +104,13 @@ pure fn pure_vec_math(a : vec2, b : vec2) : vec2 {
   return -(a + b) * 2
 }
 
-// ---- 4. Non-contiguous / custom container with `operator[]`, `variant(ref T, unit)`, & stack iterator ----
+// ---- 4. Non-contiguous / custom container with `operator[]`, `variant(ref T, void)`, & stack iterator ----
 
 class int_bag_iter {
   bag : ref int_bag
   idx : usize = 0
 
-  fn next(this : mut self) : variant(ref i32, unit) {
+  fn next(this : mut self) : variant(ref i32, void) {
     if this.idx >= this.bag.len {
       return {}
     }
@@ -124,7 +124,7 @@ class int_bag_iter_mut {
   bag : ref mut int_bag
   idx : usize = 0
 
-  fn next(this : mut self) : variant(ref mut i32, unit) {
+  fn next(this : mut self) : variant(ref mut i32, void) {
     if this.idx >= this.bag.len {
       return {}
     }
@@ -153,7 +153,7 @@ class int_bag {
     return this.data[i]
   }
 
-  fn find(this : self, target : i32) : variant(ref i32, unit) {
+  fn find(this : self, target : i32) : variant(ref i32, void) {
     for i := usize(0)..this.len {
       if this.data[i] == target {
         return this.data[i]
@@ -162,7 +162,7 @@ class int_bag {
     return {}
   }
 
-  fn find_mut(this : mut self, target : i32) : variant(ref mut i32, unit) {
+  fn find_mut(this : mut self, target : i32) : variant(ref mut i32, void) {
     for i := usize(0)..this.len {
       if this.data[i] == target {
         return this.data[i]
@@ -264,7 +264,7 @@ test "ref T, ref mut T, mut ref T, auto-deref and NLL" {
   assert(q == 25)
 }
 
-test "variant(ref T, unit) nullable non-owning ref replacement and or" {
+test "variant(ref T, void) nullable non-owning ref replacement and or" {
   bag : mut int_bag = {}
   bag.push(10)
   bag.push(20)
@@ -278,15 +278,15 @@ test "variant(ref T, unit) nullable non-owning ref replacement and or" {
   assert(hit == 20)
 
   missing := bag.find(999)
-  assert(missing is unit)
+  assert(missing is void)
 
-  // Mutable ref through variant(ref mut T, unit) mutates element in place!
+  // Mutable ref through variant(ref mut T, void) mutates element in place!
   fm := bag.find_mut(20)
   match fm {
     ref mut i32 {
       fm = 200
     }
-    unit {
+    void {
       assert(false)
     }
   }

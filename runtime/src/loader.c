@@ -417,6 +417,10 @@ ta_status_t ta_lib_read(const uint8_t *bytes, size_t len,
         if (!opts || !opts->error_registry) {
             st = TA_ERR_INVALID_ARG; goto fail;
         }
+        uint32_t max_errs = (opts->max_errors_per_lib > 0u) ? opts->max_errors_per_lib : 65536u;
+        if (errors.header.entry_count > max_errs) {
+            st = TA_ERR_OUT_OF_MEMORY; goto fail;
+        }
         Elf64_Shdr eslot_shdr;
         if (!find_section(bytes, &ehdr, shstrtab, TA_SEC_ERROR_SLOTS, &eslot_shdr)) {
             st = TA_ERR_MISSING_REQUIRED_SECTION; goto fail;

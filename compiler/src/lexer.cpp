@@ -20,6 +20,7 @@ bool triggers_asi(token_kind k) {
     case token_kind::char_lit:
     case token_kind::kw_true:
     case token_kind::kw_false:
+    case token_kind::kw_null:
     case token_kind::kw_return:
     case token_kind::kw_break:
     case token_kind::kw_continue:
@@ -57,6 +58,7 @@ const std::unordered_map<std::string, token_kind> &keyword_map() {
     {"default", token_kind::kw_default},
     {"delete", token_kind::kw_delete},
     {"class", token_kind::kw_class},
+    {"union", token_kind::kw_union},
     {"interface", token_kind::kw_interface},
     {"from", token_kind::kw_from},
     {"impl", token_kind::kw_impl},
@@ -64,6 +66,9 @@ const std::unordered_map<std::string, token_kind> &keyword_map() {
     {"ref", token_kind::kw_ref},
     {"move", token_kind::kw_move},
     {"const", token_kind::kw_const},
+    {"static", token_kind::kw_static},
+    {"unsafe", token_kind::kw_unsafe},
+    {"fn_ptr", token_kind::kw_fn_ptr},
     {"any", token_kind::kw_any},
     {"type", token_kind::kw_type},
     {"meta", token_kind::kw_meta},
@@ -90,8 +95,11 @@ const std::unordered_map<std::string, token_kind> &keyword_map() {
     {"return", token_kind::kw_return},
     {"break", token_kind::kw_break},
     {"continue", token_kind::kw_continue},
+    {"defer", token_kind::kw_defer},
+    {"errdefer", token_kind::kw_errdefer},
     {"true", token_kind::kw_true},
     {"false", token_kind::kw_false},
+    {"null", token_kind::kw_null},
     {"self", token_kind::kw_self},
     {"this", token_kind::kw_this},
     {"test", token_kind::kw_test}
@@ -134,6 +142,7 @@ const char *token_kind_name(token_kind k) {
     case token_kind::kw_default: return "'default'";
     case token_kind::kw_delete: return "'delete'";
     case token_kind::kw_class: return "'class'";
+    case token_kind::kw_union: return "'union'";
     case token_kind::kw_interface: return "'interface'";
     case token_kind::kw_from: return "'from'";
     case token_kind::kw_impl: return "'impl'";
@@ -141,6 +150,9 @@ const char *token_kind_name(token_kind k) {
     case token_kind::kw_ref: return "'ref'";
     case token_kind::kw_move: return "'move'";
     case token_kind::kw_const: return "'const'";
+    case token_kind::kw_static: return "'static'";
+    case token_kind::kw_unsafe: return "'unsafe'";
+    case token_kind::kw_fn_ptr: return "'fn_ptr'";
     case token_kind::kw_any: return "'any'";
     case token_kind::kw_type: return "'type'";
     case token_kind::kw_meta: return "'meta'";
@@ -167,8 +179,11 @@ const char *token_kind_name(token_kind k) {
     case token_kind::kw_return: return "'return'";
     case token_kind::kw_break: return "'break'";
     case token_kind::kw_continue: return "'continue'";
+    case token_kind::kw_defer: return "'defer'";
+    case token_kind::kw_errdefer: return "'errdefer'";
     case token_kind::kw_true: return "'true'";
     case token_kind::kw_false: return "'false'";
+    case token_kind::kw_null: return "'null'";
     case token_kind::kw_self: return "'self'";
     case token_kind::kw_this: return "'this'";
     case token_kind::kw_test: return "'test'";
@@ -205,6 +220,7 @@ const char *token_kind_name(token_kind k) {
     case token_kind::slash: return "'/'";
     case token_kind::slash_eq: return "'/='";
     case token_kind::percent: return "'%'";
+    case token_kind::percent_eq: return "'%='";
     case token_kind::amp: return "'&'";
     case token_kind::amp_eq: return "'&='";
     case token_kind::amp_amp: return "'&&'";
@@ -214,7 +230,9 @@ const char *token_kind_name(token_kind k) {
     case token_kind::caret: return "'^'";
     case token_kind::caret_eq: return "'^='";
     case token_kind::shl: return "'<<'";
+    case token_kind::shl_eq: return "'<<='";
     case token_kind::shr: return "'>>'";
+    case token_kind::shr_eq: return "'>>='";
   }
   return "token";
 }
@@ -571,6 +589,8 @@ lex_result lex_source(const std::string &src) {
     if (c == ':' && n1 == '=') { push_tok(token_kind::colon_eq, ":=", 2); continue; }
     if (c == '=' && n1 == '=') { push_tok(token_kind::eq_eq, "==", 2); continue; }
     if (c == '!' && n1 == '=') { push_tok(token_kind::bang_eq, "!=", 2); continue; }
+    if (c == '<' && n1 == '<' && n2 == '=') { push_tok(token_kind::shl_eq, "<<=", 3); continue; }
+    if (c == '>' && n1 == '>' && n2 == '=') { push_tok(token_kind::shr_eq, ">>=", 3); continue; }
     if (c == '<' && n1 == '=') { push_tok(token_kind::lt_eq, "<=", 2); continue; }
     if (c == '<' && n1 == '<') { push_tok(token_kind::shl, "<<", 2); continue; }
     if (c == '>' && n1 == '=') { push_tok(token_kind::gt_eq, ">=", 2); continue; }
@@ -579,6 +599,7 @@ lex_result lex_source(const std::string &src) {
     if (c == '-' && n1 == '=') { push_tok(token_kind::minus_eq, "-=", 2); continue; }
     if (c == '*' && n1 == '=') { push_tok(token_kind::star_eq, "*=", 2); continue; }
     if (c == '/' && n1 == '=') { push_tok(token_kind::slash_eq, "/=", 2); continue; }
+    if (c == '%' && n1 == '=') { push_tok(token_kind::percent_eq, "%=", 2); continue; }
     if (c == '&' && n1 == '=') { push_tok(token_kind::amp_eq, "&=", 2); continue; }
     if (c == '|' && n1 == '=') { push_tok(token_kind::pipe_eq, "|=", 2); continue; }
     if (c == '^' && n1 == '=') { push_tok(token_kind::caret_eq, "^=", 2); continue; }

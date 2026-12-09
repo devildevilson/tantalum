@@ -198,8 +198,8 @@ void run_stage1_e2e(const std::string &ta_cli, const std::string &sample_so) {
     ta_import_provider_t prov_b{"sys_alloc", "v1", alloc_api_hash, fns_b, 2};
 
     ta_elf_verify_opts_t vopts_ok{pub_pk, TA_SIG_ROLE_PUBLISHER, nullptr, 0};
-    ta_lib_read_opts_t ropts_a{&vopts_ok, reg, &prov_a, 1};
-    ta_lib_read_opts_t ropts_b{&vopts_ok, reg, &prov_b, 1};
+    ta_lib_read_opts_t ropts_a{&vopts_ok, reg, &prov_a, 1, 0};
+    ta_lib_read_opts_t ropts_b{&vopts_ok, reg, &prov_b, 1, 0};
 
     ta_lib_handle_t *inst_a = nullptr;
     ta_lib_handle_t *inst_b = nullptr;
@@ -268,7 +268,7 @@ void run_stage1_e2e(const std::string &ta_cli, const std::string &sample_so) {
     /* 5. Security fail-closed checks on loader (unauthorized key & tampered bytes) */
     {
         ta_elf_verify_opts_t vopts_unauth{unauth_pk, TA_SIG_ROLE_PUBLISHER, nullptr, 0};
-        ta_lib_read_opts_t ropts_unauth{&vopts_unauth, reg, &prov_a, 1};
+        ta_lib_read_opts_t ropts_unauth{&vopts_unauth, reg, &prov_a, 1, 0};
         ta_lib_handle_t *bad_h = nullptr;
         CHECK_EQ(ta_lib_open(tadyn_path.c_str(), &ropts_unauth, &bad_h, &init_err),
                  TA_ERR_SIG_NOT_FOUND);
@@ -278,7 +278,7 @@ void run_stage1_e2e(const std::string &ta_cli, const std::string &sample_so) {
         uint8_t wrong_hash[TA_HASH_SIZE]{};
         wrong_hash[0] = 0xAA;
         ta_import_provider_t bad_prov{"sys_alloc", "v1", wrong_hash, fns_a, 2};
-        ta_lib_read_opts_t ropts_bad_api{&vopts_ok, reg, &bad_prov, 1};
+        ta_lib_read_opts_t ropts_bad_api{&vopts_ok, reg, &bad_prov, 1, 0};
         CHECK_EQ(ta_lib_open(tadyn_path.c_str(), &ropts_bad_api, &bad_h, &init_err),
                  TA_ERR_HASH_MISMATCH);
         CHECK_TRUE(bad_h == nullptr);
@@ -299,7 +299,7 @@ void run_stage1_e2e(const std::string &ta_cli, const std::string &sample_so) {
             "\"" + ta_cli + "\" verify \"" + foreign_tadyn + "\" --key \"" + pub_key_path + "\"";
         CHECK_EQ(std::system(cmd_verify_foreign.c_str()), 0);
 
-        ta_lib_read_opts_t ropts_foreign{&vopts_ok, reg, nullptr, 0};
+        ta_lib_read_opts_t ropts_foreign{&vopts_ok, reg, nullptr, 0, 0};
         CHECK_EQ(ta_lib_open(foreign_tadyn.c_str(), &ropts_foreign, &bad_h, &init_err),
                  TA_ERR_BAD_TARGET);
         CHECK_TRUE(bad_h == nullptr);

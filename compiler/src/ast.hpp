@@ -44,6 +44,7 @@ enum class type_expr_kind {
   ternary_t,    // cond ? A : B in type position
   fn_any_t,         // fn (any callable interface constraint)
   fn_iface_t,       // fn(P...) : R | pure fn(P...) : R
+  fn_ptr_t,         // thin 8-byte function pointer: fn_ptr(P...) : R
   infer_type_param  // T : type nested inside view(T : type), array(T : type, ...), my_box(T : type), etc.
 };
 
@@ -64,12 +65,14 @@ struct type_expr {
   type_ptr fn_ret_type;          // for fn_iface_t return type (nullptr => unit)
   std::vector<expr_ptr> expr_args; // array length expr
   std::vector<type_arg> app_args;  // applied template args (types or const exprs)
+  std::vector<std::string> field_names; // optional named tuple type fields `{a : i32, b : f64}`
 };
 
 enum class expr_kind {
   int_lit,
   float_lit,
   bool_lit,
+  null_lit,
   string_lit,
   char_lit,
   ident,
@@ -90,6 +93,7 @@ enum class expr_kind {
   field,            // x.f or x.0
   index,            // x[i]
   spread,           // ...tup in call args or tuple literal
+  default_arg_expr, // `default` in call args `foo(1, default, 3)`
   infer_const_param // N : const usize nested inside array(T : type, N : const usize) / ring(T, N : const usize)
 };
 
@@ -117,16 +121,21 @@ struct expr {
 enum class stmt_kind {
   var_decl,      // a := expr | a : mut = expr | a : T = expr | a : mut T = expr
   local_fn,      // fn counter [mut n : i32 = 0] () : i32 { ... }
-  tuple_destr,   // {a, b} := expr
-  assign,        // lhs = rhs (or +=, -=, *=)
+  tuple_destr,       // {a, b} := expr | {a : mut, b} := expr
+  destructure_assign,// {a, b} = expr
+  assign,            // lhs = rhs (or +=, -=, *=, /=, %=, <<=, >>=)
   expr_stmt,
   return_stmt,
   if_stmt,
   match_stmt,
   while_stmt,
-  for_range,     // for i in start..end { ... } or ..=
-  for_each,      // for x in view_expr { ... } or for const x in tup { ... }
-  do_block,      // do { ... }
+  for_range,         // for i := start..end { ... } or ..=
+  for_each,          // for x := container { ... } or for const x := tup { ... }
+  for_c,             // for init; cond; step { ... }
+  defer_stmt,        // defer { ... } | errdefer { ... } | defer stmt
+  unsafe_block,      // unsafe { ... }
+  static_decl,       // static hits : mut i32 = 0 (inside function body, exposed as fn_name::hits)
+  do_block,          // do { ... }
   with_stmt,     // with allocator = impl { ... }
   break_stmt,
   continue_stmt
@@ -135,7 +144,9 @@ enum class stmt_kind {
 struct match_arm {
   source_loc loc;
   bool is_else = false;
-  type_ptr type; // nullptr when is_else == true
+  bool is_value_arm = false;
+  type_ptr type;       // variant/enum/error-path arm when !is_else && !is_value_arm
+  expr_ptr value_expr; // integer/char/error literal arm when is_value_arm == true
   std::vector<stmt_ptr> body;
 };
 
@@ -143,13 +154,17 @@ struct stmt {
   stmt_kind kind = stmt_kind::expr_stmt;
   source_loc loc;
   std::string name;             // var_decl / for_range / for_each loop var
-  std::vector<std::string> names; // tuple_destr names
+  std::vector<std::string> names; // tuple_destr / destructure_assign names
+  std::vector<bool> names_mut;  // per-binding mutability in `{a : mut, b} := expr`
   bool is_mut = false;
   bool is_const_if = false;     // `if const ...`
   bool is_const_for = false;    // `for const ...`
+  bool is_errdefer = false;     // `errdefer` vs `defer`
   type_ptr type;                // optional explicit type in var_decl
   expr_ptr expr1;               // init / cond / lhs / return val / range start / iterable / match subject
   expr_ptr expr2;               // rhs / range end
+  stmt_ptr init_stmt;           // for_c init statement
+  stmt_ptr step_stmt;           // for_c step statement
   token_kind assign_op = token_kind::eq;
   bool range_inclusive = false;
   std::vector<stmt_ptr> body;
@@ -219,6 +234,7 @@ struct fn_decl {
   bool is_swap = false;
   bool is_const_fn = false;
   bool is_pure = false;
+  bool is_unsafe = false;
   bool is_literal_op = false;
   std::string literal_prefix; // for `fn operator <prefix>(s : view(u8)) : R`
   bool is_deleted = false;
@@ -244,6 +260,7 @@ struct class_decl {
   std::string export_abi;
   std::string abi_profile = "native";
   bool has_explicit_abi = false;
+  bool is_union = false;
   std::vector<param_decl> template_params;
   type_ptr from_iface;               // non-null for `class C from I` or `class C from I(T)`
   std::vector<type_ptr> ifaces;      // `class C : I1, I2(T)`
@@ -307,6 +324,16 @@ struct const_decl {
   expr_ptr init;
 };
 
+struct static_decl {
+  source_loc loc;
+  std::string name;
+  std::string ns_prefix;
+  std::string export_block;
+  bool is_mut = false;
+  type_ptr type;
+  expr_ptr init;
+};
+
 struct test_decl {
   source_loc loc;
   std::string name;
@@ -319,6 +346,7 @@ struct module_ast {
   std::vector<using_decl> usings;
   std::vector<error_decl> errors;
   std::vector<const_decl> consts;
+  std::vector<static_decl> statics;
   std::vector<enum_decl> enums;
   std::vector<interface_decl> interfaces;
   std::vector<class_decl> classes;

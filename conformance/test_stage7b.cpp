@@ -56,10 +56,10 @@ void test_negative_stage7b_rules() {
       "}\n",
       "cannot return reference/borrow to local variable", __LINE__);
 
-  // 2. Dangling variant(ref T, unit) return of local rejected
+  // 2. Dangling variant(ref T, void) return of local rejected
   expect_compile_fail(
       "module s7b_n2\n"
-      "fn bad() : variant(ref i32, unit) {\n"
+      "fn bad() : variant(ref i32, void) {\n"
       "  x := 10\n"
       "  return x\n"
       "}\n",
@@ -155,7 +155,7 @@ void test_negative_stage7b_rules() {
       "class bag_it {\n"
       "  b : ref bag\n"
       "  i : usize = 0\n"
-      "  fn next(this : mut self) : variant(ref i32, unit) {\n"
+      "  fn next(this : mut self) : variant(ref i32, void) {\n"
       "    if this.i >= this.b.n { return {} }\n"
       "    k := this.i\n"
       "    this.i += usize(1)\n"

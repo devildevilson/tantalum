@@ -145,11 +145,11 @@ void test_cross_library_and_module_e2e(const std::string &ta_cli,
   fs::remove_all(tmp);
   fs::create_directories(tmp);
 
-  std::string f_svc_std = (fs::path(fix_dir) / "imp_service_std.ta").string();
-  std::string f_svc_alt = (fs::path(fix_dir) / "imp_service_alt.ta").string();
-  std::string f_svc_bad = (fs::path(fix_dir) / "imp_service_bad.ta").string();
-  std::string f_helpers = (fs::path(fix_dir) / "imp_helpers.ta").string();
-  std::string f_client  = (fs::path(fix_dir) / "imp_client.ta").string();
+  std::string f_svc_std = (fs::path(fix_dir) / "interop" / "service_std.ta").string();
+  std::string f_svc_alt = (fs::path(fix_dir) / "interop" / "service_alt.ta").string();
+  std::string f_svc_bad = (fs::path(fix_dir) / "interop" / "service_bad.ta").string();
+  std::string f_helpers = (fs::path(fix_dir) / "interop" / "imports_helpers.ta").string();
+  std::string f_client  = (fs::path(fix_dir) / "interop" / "imports_client.ta").string();
 
   std::string svc_std_obj = (tmp / "svc_std.taobj").string();
   std::string svc_std_exp = (tmp / "service.v1.taexp").string();

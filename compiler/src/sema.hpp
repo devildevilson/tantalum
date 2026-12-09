@@ -27,11 +27,13 @@ enum class sem_type_kind {
   pointer,
   error_t,
   class_t,
+  union_t,
   tuple_t,
   view_t,
   array_t,
   variant_t,
   ref_t,
+  fn_ptr_t,
   unique_t,
   shared_t,
   runtime_iface_t,
@@ -130,8 +132,14 @@ struct sem_type {
   bool needs_drop = false;            // transitive RAII drop needed
   bool drop_has_error = false;        // transitive drop_effect == error
   bool is_move_only = false;          // transitive move-only ownership
-  std::vector<sem_field> fields; // for class_t, tuple_t, view_t
+  std::vector<sem_field> fields; // for class_t, union_t, tuple_t, view_t
   std::set<std::string> implemented_ifaces; // verified interfaces for class_t
+  uint32_t base_class_tid = UINT32_MAX;     // single parent class for `class Derived : Base`
+  std::string base_class_name;
+  uint32_t base_field_count = 0;            // number of inherited prefix fields from base class
+  std::vector<uint32_t> fn_ptr_params;      // fn_ptr_t parameter types
+  std::vector<bool> fn_ptr_param_mut;       // fn_ptr_t parameter mutability
+  uint32_t fn_ptr_ret = 0;                  // fn_ptr_t return type
 };
 
 struct sem_param {
@@ -161,6 +169,7 @@ struct sem_fn {
   bool is_move = false;
   bool is_swap = false;
   bool is_pure = false;
+  bool is_unsafe = false;
   bool is_fn_thunk = false;           // forwarding operator() thunk for zero-sized fn functor
   std::string thunk_target_sym;
   uint32_t ctor_class_tid = 0;
@@ -168,6 +177,7 @@ struct sem_fn {
   bool is_extern = false;
   bool is_lib_import = false;
   bool is_used = false;
+  bool is_forward_decl = false;
   std::string import_alias;
   std::string import_block;
   std::array<uint8_t, 32> import_api_hash{};
@@ -232,6 +242,7 @@ enum class expr_builtin_op {
   view_from_agg,      // arr.view() / arr.view_mut() / tup.view() / tup.view_mut()
   view_to_ro,         // mut_view.view()
   view_slice,         // v.slice(start, end)
+  seq_get,            // v.get(i) / v.get_mut(i) / arr.get(i) / arr.get_mut(i) -> variant(ref [mut] T, void)
   unsafe_view,        // unsafe_view(T, ptr, len)
   unsafe_view_mut,    // unsafe_view_mut(T, ptr, len)
   make_unique,        // unique(T, init)
@@ -295,6 +306,15 @@ struct sem_module_const {
   std::vector<sem_const_elem> array_elems;
 };
 
+struct sem_static_var {
+  std::string source_name; // e.g. "counter" or "ns::counter" or "foo::hits"
+  std::string global_sym;
+  uint32_t type_id = 0;
+  bool is_mut = false;
+  bool zero_init = false;
+  sem_const_elem init;
+};
+
 struct call_arg_source {
   enum class kind_t { expr_arg, spread_field, default_arg, va_pack } kind = kind_t::expr_arg;
   uint32_t elem_idx = 0;          // index into call->elems
@@ -322,6 +342,7 @@ struct expr_info {
   uint32_t or_err_alt = 0;
   uint32_t or_ok_alt = 0;
   bool or_src_is_bare_err = false;
+  bool or_src_is_void_opt = false; // `variant(T, void) or ...`
   bool or_block_exits = false;
   const expr *or_block_yield_expr = nullptr;
   const tavl_value *tavl_val = nullptr;
@@ -350,6 +371,10 @@ struct expr_info {
   bool is_op_overload = false;    // binary / unary / index resolved to `operator...` method
   bool is_literal_op_call = false; // string/char literal resolved to `fn operator <prefix>`
   bool is_global_functor = false; // identifier referring to top-level stateful functor global
+  bool is_static_var = false;     // identifier referring to module/function `static` global
+  bool is_fn_addr_of = false;     // taking raw `fn_ptr` address of a free function
+  bool is_fn_ptr_call = false;    // indirect call through raw `fn_ptr(...)`
+  bool is_union_field = false;    // reading/writing a `union` field (unsafe)
   bool is_ref_capture_field = false; // implicit this.field holding ptr to outer local
   bool is_lambda_ctor = false;    // lambda construction
   std::vector<lambda_cap_init> lambda_caps;
@@ -390,6 +415,7 @@ struct match_arm_info {
   uint32_t alt_index = 0;
   uint32_t arm_tid = 0;
   int64_t enum_val = 0;
+  std::string error_sym; // for `match e { io::eof { ... } }`
 };
 
 struct stmt_info {
@@ -413,6 +439,8 @@ struct stmt_info {
   uint32_t match_src_tid = 0;
   std::string match_var;
   bool is_enum_match = false;
+  bool is_int_match = false;
+  bool is_error_match = false;
   std::vector<match_arm_info> match_arms;
   // Compound operator overload assignment (`a += b` -> `a.operator+=(b)`)
   bool is_op_assign = false;
@@ -442,6 +470,7 @@ struct sema_result {
   std::vector<sem_fn> functions;
   std::vector<sem_global_functor> global_functors;
   std::vector<sem_module_const> module_consts;
+  std::vector<sem_static_var> static_vars;
   bool uses_rt_hooks = false;
   std::vector<sem_error_def> errors;
   std::vector<sem_link_id_req> link_id_reqs;

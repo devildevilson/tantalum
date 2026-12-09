@@ -37,6 +37,7 @@ void merge_module_ast(module_ast &dst, module_ast &&src) {
   append_vec(dst.usings, std::move(src.usings));
   append_vec(dst.errors, std::move(src.errors));
   append_vec(dst.consts, std::move(src.consts));
+  append_vec(dst.statics, std::move(src.statics));
   append_vec(dst.enums, std::move(src.enums));
   append_vec(dst.interfaces, std::move(src.interfaces));
   append_vec(dst.classes, std::move(src.classes));

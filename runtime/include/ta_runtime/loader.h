@@ -26,10 +26,11 @@ typedef struct ta_import_provider_s {
 } ta_import_provider_t;
 
 typedef struct ta_lib_read_opts_s {
-    const ta_elf_verify_opts_t *verify_opts;    /* optional pubkey & role policy */
-    ta_error_registry_t        *error_registry; /* required if artifact has .ta.errors */
+    const ta_elf_verify_opts_t *verify_opts;       /* optional pubkey & role policy */
+    ta_error_registry_t        *error_registry;    /* required if artifact has .ta.errors */
     const ta_import_provider_t *providers;
     uint32_t                    provider_count;
+    uint32_t                    max_errors_per_lib; /* 0 => default cap (65536) */
 } ta_lib_read_opts_t;
 
 typedef struct ta_lib_handle_s ta_lib_handle_t;

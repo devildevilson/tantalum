@@ -11,6 +11,7 @@
 3. [03-trust-and-package-v0.md](03-trust-and-package-v0.md) — **Draft v0**: формат подписанных документов доверия `.tatrust` (`"TATR"`), офлайн-хранилище доверия (делегирование и отзывы) и формат пакета разработки `.tapkg` (`tar+zstd`, `"TAPM"`, `cfg/` на базе `TAVL`).
 4. [04-object-and-linking-v0.md](04-object-and-linking-v0.md) — **Draft v0**: форматы `.taobj` (`"TAOB"`) и «умной» статической библиотеки `.talib` (стык `Компилятор → Линковщик`, изоляция внутренних символов, транзитивная статическая подмена сервисов и домены link-time ID).
 5. [05-language-v0.md](05-language-v0.md) — **Draft v0**: синтаксис и семантика минимального языка Tantalum v0 (без `;`, `{}` для кортежей, `do {}`, `as`, `using`, `interface`/`from`/`impl`, `for`/`while`/`if`, `test`).
+6. [06-platform-evolution.md](06-platform-evolution.md) — **Draft v0**: независимые оси эволюции платформы (TAELF, `edition`, триплет, `abi(...)`, `export`, подписи без устаревания, `.tapkg`, инвариант локаль-независимости).
 
 ## Планируемые документы
 

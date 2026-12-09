@@ -1,0 +1,282 @@
+// SPDX-FileCopyrightText: 2026 Tantalum Project Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+module stage7g1_demo
+
+error io {
+  eof,
+  perm,
+  busy
+}
+
+// =========================================================================
+// 1. Forward declarations & declaration/implementation separation
+// =========================================================================
+
+fn is_even(n : i32) : bool
+fn is_odd(n : i32) : bool
+
+fn is_even(n : i32) : bool {
+  if n == 0 { return true }
+  return is_odd(n - 1)
+}
+
+fn is_odd(n : i32) : bool {
+  if n == 0 { return false }
+  return is_even(n - 1)
+}
+
+class calc {
+  base : i32 = 10
+
+  fn compute(this : self, x : i32, mult : i32 = 2) : i32
+}
+
+impl calc {
+  fn compute(this : self, x : i32, mult : i32 = 2) : i32 {
+    return this.base + x * mult
+  }
+}
+
+// =========================================================================
+// 2. void, null, .get(i) / .get_mut(i) + or
+// =========================================================================
+
+fn find_slot(arr : view(i32), idx : usize) : variant(ref i32, void) {
+  return arr.get(idx)
+}
+
+fn noop_void() : void {
+  return
+}
+
+// =========================================================================
+// 3. defer / errdefer
+// =========================================================================
+
+fn maybe_fail(fail_flag : bool) : variant(i32, error) {
+  if fail_flag { return io::perm }
+  return 100
+}
+
+fn defer_order(log : mut i32) : void {
+  defer log = log * 10 + 1
+  defer {
+    log = log * 10 + 2
+  }
+  log = log * 10 + 9
+}
+
+fn errdefer_test(log : mut i32, fail_it : bool) : variant(i32, error) {
+  defer log = log * 10 + 1
+  errdefer log = log * 10 + 7
+  v := maybe_fail(fail_it) or return err
+  log = log * 10 + 2
+  return v + 5
+}
+
+fn defer_in_loop(log : mut i32) : void {
+  for i : mut = 0; i < 4; i += 1 {
+    defer log = log * 10 + (i + 1)
+    if i == 1 { continue }
+    if i == 2 { break }
+  }
+}
+
+// =========================================================================
+// 4. Compound ops (%=, <<=, >>=) on primitives and classes
+// =========================================================================
+
+class bits_box {
+  val : mut u32 = 0
+
+  fn operator<<=(this : mut self, s : u32) {
+    this.val <<= s
+  }
+  fn operator>>=(this : mut self, s : u32) {
+    this.val >>= s
+  }
+  fn operator%=(this : mut self, m : u32) {
+    this.val %= m
+  }
+}
+
+// =========================================================================
+// 5. default call-site argument
+// =========================================================================
+
+fn make_cfg(a : i32, b : i32 = 20, c : i32 = 300) : i32 {
+  return a + b + c
+}
+
+fn tmpl_cfg(x : any, scale : i32 = 10, bias : i32 = 5) : i32 {
+  return i32(x) * scale + bias
+}
+
+// =========================================================================
+// 6. Named tuple types
+// =========================================================================
+
+fn make_point(x : i32, y : f64) : {x : i32, y : f64} {
+  return {x, y}
+}
+
+// =========================================================================
+// Tests
+// =========================================================================
+
+test "void, null, and checked .get / .get_mut with or" {
+  noop_void()
+  p : pointer = null
+  assert(p == null)
+  assert(usize(p) == 0)
+
+  arr : mut array(i32, 3) = {10, 20, 30}
+  assert((arr.get(1) or -1) == 20)
+  assert((arr.get(9) or -1) == -1)
+
+  v := arr.view()
+  assert((find_slot(v, 2) or -1) == 30)
+  assert((find_slot(v, 5) or -1) == -1)
+
+  misses : mut i32 = 0
+  fb := v.get(99) or {
+    misses += 1
+    77
+  }
+  assert(fb == 77 && misses == 1)
+
+  s := "abc"
+  assert((s.get(1) or u8(0)) == 'b')
+  assert((s.get(10) or u8(0)) == u8(0))
+
+  // Mutable checked access via .get_mut(i)
+  mref := arr.get_mut(2)
+  if mref is ref mut i32 {
+    mref = 99
+  }
+  assert(arr[2] == 99)
+}
+
+test "forward declarations and class/impl separation" {
+  assert(is_even(10))
+  assert(!is_even(7))
+  assert(is_odd(7))
+  assert(!is_odd(8))
+
+  c : calc = {base := 5}
+  assert(c.compute(3) == 11)
+  assert(c.compute(3, 4) == 17)
+}
+
+test "defer and errdefer LIFO execution" {
+  log1 : mut i32 = 0
+  defer_order(log1)
+  assert(log1 == 921)
+
+  // Success path: errdefer MUST NOT run, defer runs after body
+  log_ok : mut i32 = 0
+  r_ok := errdefer_test(log_ok, false)
+  assert(r_ok is i32)
+  assert((r_ok or -1) == 105)
+  assert(log_ok == 21)
+
+  // Error path via `or return err`: errdefer (7) then defer (1) in LIFO!
+  log_err : mut i32 = 0
+  r_err := errdefer_test(log_err, true)
+  assert(r_err is error)
+  assert(log_err == 71)
+
+  // Loop defer on continue & break: i=0 -> 1, i=1 (continue) -> 2, i=2 (break) -> 3
+  log_lp : mut i32 = 0
+  defer_in_loop(log_lp)
+  assert(log_lp == 123)
+}
+
+test "compound %= <<= >>= on primitives and classes" {
+  x : mut i32 = 25
+  x %= 7
+  assert(x == 4)
+  x <<= 3
+  assert(x == 32)
+  x >>= 2
+  assert(x == 8)
+
+  b : mut bits_box = {val := 3}
+  b <<= 4
+  assert(b.val == 48)
+  b >>= 1
+  assert(b.val == 24)
+  b %= 10
+  assert(b.val == 4)
+}
+
+test "C-style for loop with continue and break" {
+  sum : mut i32 = 0
+  for i : mut = 0; i < 10; i += 2 {
+    if i == 4 { continue }
+    if i == 8 { break }
+    sum += i
+  }
+  // 0 + 2 + 6 = 8
+  assert(sum == 8)
+
+  // Omitted init & step
+  n : mut i32 = 5
+  acc : mut i32 = 0
+  for ; n > 0; {
+    acc += n
+    n -= 1
+  }
+  assert(acc == 15)
+}
+
+test "match on error values and integer/char literals" {
+  e : error = io::busy
+  code : mut i32 = 0
+  match e {
+    io::eof { code = 1 }
+    io::perm { code = 2 }
+    io::busy { code = 3 }
+    else { code = 9 }
+  }
+  assert(code == 3)
+
+  k : i32 = -1
+  tag : mut i32 = 0
+  match k {
+    -1 { tag = 10 }
+    0 { tag = 20 }
+    42 { tag = 30 }
+    else { tag = 99 }
+  }
+  assert(tag == 10)
+
+  ch : u8 = 'z'
+  ctag : mut i32 = 0
+  match ch {
+    'a' { ctag = 1 }
+    'z' { ctag = 2 }
+    else { ctag = 3 }
+  }
+  assert(ctag == 2)
+}
+
+test "default call-site argument" {
+  assert(make_cfg(1, default, 400) == 1 + 20 + 400)
+  assert(make_cfg(1, default, default) == 1 + 20 + 300)
+  assert(tmpl_cfg(3, default, 7) == 37)
+  c : calc = {base := 10}
+  assert(c.compute(4, default) == 18)
+}
+
+test "named tuple types and destructuring assignment" {
+  pt : {x : i32, y : f64} = make_point(12, 3.5)
+  assert(pt.x == 12 && pt.y == 3.5)
+  assert(pt[0] == 12 && pt[1] == 3.5)
+
+  // Mutable bindings in destructuring declaration + simultaneous swap assignment!
+  {a : mut, b : mut} := {11, 22}
+  {a, b} = {b, a}
+  assert(a == 22 && b == 11)
+}

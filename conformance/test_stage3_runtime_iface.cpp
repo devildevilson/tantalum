@@ -155,9 +155,9 @@ void test_cross_library_runtime_iface_e2e(const std::string &ta_cli,
   fs::remove_all(tmp);
   fs::create_directories(tmp);
 
-  std::string f_alloc_stub = (fs::path(fix_dir) / "allocator_stub.ta").string();
-  std::string f_lib        = (fs::path(fix_dir) / "rt_shapes_lib.ta").string();
-  std::string f_client     = (fs::path(fix_dir) / "rt_shapes_client.ta").string();
+  std::string f_alloc_stub = (fs::path(fix_dir) / "ownership" / "allocator_stub.ta").string();
+  std::string f_lib        = (fs::path(fix_dir) / "interop" / "runtime_shapes_lib.ta").string();
+  std::string f_client     = (fs::path(fix_dir) / "interop" / "runtime_shapes_client.ta").string();
 
   std::string stub_obj     = (tmp / "allocator_stub.taobj").string();
   std::string alloc_exp    = (tmp / "allocator.v1.taexp").string();

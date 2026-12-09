@@ -13,12 +13,40 @@
 
 struct ta_error_registry_s {
     pthread_mutex_t mu;
-    char          **keys;   /* index (id - 1) -> heap-owned NUL-terminated canonical key */
-    char          **paths;  /* index (id - 1) -> technical path (e.g. "abc::def::err1") */
-    char          **owners; /* index (id - 1) -> technical owner library/module ID */
+    char          **keys;       /* index (id - 1) -> heap-owned NUL-terminated canonical key */
+    char          **paths;      /* index (id - 1) -> technical path (e.g. "abc::def::err1") */
+    char          **owners;     /* index (id - 1) -> technical owner library/module ID */
+    uint32_t       *buckets;    /* open-addressing hash table storing error_id (0 = empty) */
+    uint32_t        bucket_cap; /* always power of 2 (or 0 before first insert) */
     uint32_t        count;
     uint32_t        cap;
 };
+
+static uint64_t fnv1a_str(const char *s) {
+    uint64_t h = 14695981039346656037ULL;
+    for (const unsigned char *p = (const unsigned char *)s; *p; ++p) {
+        h ^= (uint64_t)(*p);
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static int registry_rehash(ta_error_registry_t *reg, uint32_t new_bcap) {
+    uint32_t *nb = calloc(new_bcap, sizeof(uint32_t));
+    if (!nb) return 0;
+    uint32_t mask = new_bcap - 1u;
+    for (uint32_t i = 0; i < reg->count; ++i) {
+        uint32_t slot = (uint32_t)(fnv1a_str(reg->keys[i]) & (uint64_t)mask);
+        while (nb[slot] != 0u) {
+            slot = (slot + 1u) & mask;
+        }
+        nb[slot] = i + 1u;
+    }
+    free(reg->buckets);
+    reg->buckets = nb;
+    reg->bucket_cap = new_bcap;
+    return 1;
+}
 
 ta_error_registry_t *ta_error_registry_create(void) {
     ta_error_registry_t *reg = calloc(1, sizeof(*reg));
@@ -41,9 +69,12 @@ void ta_error_registry_destroy(ta_error_registry_t *reg) {
     free(reg->keys);
     free(reg->paths);
     free(reg->owners);
+    free(reg->buckets);
     reg->keys = NULL;
     reg->paths = NULL;
     reg->owners = NULL;
+    reg->buckets = NULL;
+    reg->bucket_cap = 0;
     reg->count = 0;
     reg->cap = 0;
     pthread_mutex_unlock(&reg->mu);
@@ -69,11 +100,18 @@ ta_status_t ta_error_intern_with_meta(ta_error_registry_t *reg,
     }
 
     pthread_mutex_lock(&reg->mu);
-    for (uint32_t i = 0; i < reg->count; ++i) {
-        if (strcmp(reg->keys[i], canonical_key) == 0) {
-            *out_error_id = i + 1u;
-            pthread_mutex_unlock(&reg->mu);
-            return TA_OK;
+    uint64_t h = fnv1a_str(canonical_key);
+    if (reg->bucket_cap > 0u) {
+        uint32_t mask = reg->bucket_cap - 1u;
+        uint32_t slot = (uint32_t)(h & (uint64_t)mask);
+        while (reg->buckets[slot] != 0u) {
+            uint32_t id = reg->buckets[slot];
+            if (strcmp(reg->keys[id - 1u], canonical_key) == 0) {
+                *out_error_id = id;
+                pthread_mutex_unlock(&reg->mu);
+                return TA_OK;
+            }
+            slot = (slot + 1u) & mask;
         }
     }
 
@@ -82,8 +120,20 @@ ta_status_t ta_error_intern_with_meta(ta_error_registry_t *reg,
         return TA_ERR_OUT_OF_MEMORY;
     }
 
+    if (reg->bucket_cap == 0u || (uint64_t)(reg->count + 1u) * 10u >= (uint64_t)reg->bucket_cap * 7u) {
+        uint32_t nbc = reg->bucket_cap ? reg->bucket_cap * 2u : 64u;
+        if (nbc < reg->bucket_cap || !registry_rehash(reg, nbc)) {
+            pthread_mutex_unlock(&reg->mu);
+            return TA_ERR_OUT_OF_MEMORY;
+        }
+    }
+
     if (reg->count == reg->cap) {
         uint32_t ncap = reg->cap ? reg->cap * 2u : 32u;
+        if (ncap < reg->cap) {
+            pthread_mutex_unlock(&reg->mu);
+            return TA_ERR_OUT_OF_MEMORY;
+        }
         char **nkeys   = realloc(reg->keys,   (size_t)ncap * sizeof(char *));
         char **npaths  = realloc(reg->paths,  (size_t)ncap * sizeof(char *));
         char **nowners = realloc(reg->owners, (size_t)ncap * sizeof(char *));
@@ -112,10 +162,18 @@ ta_status_t ta_error_intern_with_meta(ta_error_registry_t *reg,
         return TA_ERR_OUT_OF_MEMORY;
     }
     uint32_t idx = reg->count++;
+    uint32_t new_id = idx + 1u;
     reg->keys[idx]   = kcopy;
     reg->paths[idx]  = pcopy;
     reg->owners[idx] = ocopy;
-    *out_error_id = idx + 1u;
+
+    uint32_t mask = reg->bucket_cap - 1u;
+    uint32_t slot = (uint32_t)(h & (uint64_t)mask);
+    while (reg->buckets[slot] != 0u) {
+        slot = (slot + 1u) & mask;
+    }
+    reg->buckets[slot] = new_id;
+    *out_error_id = new_id;
 
     pthread_mutex_unlock(&reg->mu);
     return TA_OK;

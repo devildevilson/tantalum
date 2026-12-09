@@ -41,6 +41,7 @@ enum class token_kind {
   kw_default,
   kw_delete,
   kw_class,
+  kw_union,
   kw_interface,
   kw_from,
   kw_impl,
@@ -48,6 +49,9 @@ enum class token_kind {
   kw_ref,
   kw_move,
   kw_const,
+  kw_static,
+  kw_unsafe,
+  kw_fn_ptr,
   kw_any,
   kw_type,
   kw_meta,
@@ -74,8 +78,11 @@ enum class token_kind {
   kw_return,
   kw_break,
   kw_continue,
+  kw_defer,
+  kw_errdefer,
   kw_true,
   kw_false,
+  kw_null,
   kw_self,
   kw_this,
   kw_test,
@@ -114,6 +121,7 @@ enum class token_kind {
   slash,      // /
   slash_eq,   // /=
   percent,    // %
+  percent_eq, // %=
   amp,        // &
   amp_eq,     // &=
   amp_amp,    // &&
@@ -123,7 +131,9 @@ enum class token_kind {
   caret,      // ^
   caret_eq,   // ^=
   shl,        // <<
-  shr         // >>
+  shl_eq,     // <<=
+  shr,        // >>
+  shr_eq      // >>=
 };
 
 struct token {

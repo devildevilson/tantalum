@@ -13,7 +13,7 @@ add_test(NAME conformance_format_v0 COMMAND test_format_v0)
 
 # Freestanding PIC native fixture compiled without libc / init_array / IFUNC
 add_library(sample_lib_raw SHARED
-    fixtures/sample_lib.c
+    fixtures/abi_linking/sample_lib.c
 )
 set_target_properties(sample_lib_raw PROPERTIES
     PREFIX ""
@@ -62,9 +62,9 @@ if(TA_BUILD_TOOLS)
     )
 
     # Stage 2B freestanding PIC object fixtures for .taobj / .talib / ta link
-    add_library(link_fix_c OBJECT fixtures/link_lib_c.c)
-    add_library(link_fix_b OBJECT fixtures/link_lib_b.c)
-    add_library(link_fix_app OBJECT fixtures/link_app.c)
+    add_library(link_fix_c OBJECT fixtures/abi_linking/link_lib_c.c)
+    add_library(link_fix_b OBJECT fixtures/abi_linking/link_lib_b.c)
+    add_library(link_fix_app OBJECT fixtures/abi_linking/link_app.c)
     foreach(t link_fix_c link_fix_b link_fix_app)
         target_compile_options(${t} PRIVATE
             -fPIC
@@ -105,7 +105,7 @@ if(TA_BUILD_TOOLS)
         NAME conformance_stage3_compiler
         COMMAND test_stage3_compiler
           $<TARGET_FILE:ta>
-          "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/math_demo.ta"
+          "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/core/math.ta"
       )
 
       add_executable(test_stage3_imports
@@ -135,7 +135,7 @@ if(TA_BUILD_TOOLS)
         NAME conformance_stage3_templates_views
         COMMAND test_stage3_templates_views
           $<TARGET_FILE:ta>
-          "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/templates_views_demo.ta"
+          "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/templates/templates_views.ta"
       )
 
       add_executable(test_stage3_variadics_variant
@@ -150,10 +150,10 @@ if(TA_BUILD_TOOLS)
         NAME conformance_stage3_variadics_variant
         COMMAND test_stage3_variadics_variant
           $<TARGET_FILE:ta>
-          "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/variadics_variant_demo.ta"
+          "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/templates/variadics_variant.ta"
       )
 
-      add_library(budget_alloc_obj OBJECT fixtures/budget_alloc.c)
+      add_library(budget_alloc_obj OBJECT fixtures/abi_linking/budget_alloc.c)
       target_compile_options(budget_alloc_obj PRIVATE
         -fPIC
         -fno-plt
@@ -206,7 +206,7 @@ if(TA_BUILD_TOOLS)
         NAME conformance_stage3_ctor_defaults
         COMMAND test_stage3_ctor_defaults
           $<TARGET_FILE:ta>
-          "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/ctor_defaults_demo.ta"
+          "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/ownership/ctor_defaults.ta"
       )
 
       add_executable(test_stage5a
@@ -221,7 +221,7 @@ if(TA_BUILD_TOOLS)
         NAME conformance_stage5a
         COMMAND test_stage5a
           $<TARGET_FILE:ta>
-          "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/stage5a_demo.ta"
+          "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/templates/overloads_tuples.ta"
       )
 
       add_executable(test_stage5b
@@ -236,8 +236,8 @@ if(TA_BUILD_TOOLS)
         NAME conformance_stage5b
         COMMAND test_stage5b
           $<TARGET_FILE:ta>
-          "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/stage5b_demo.ta"
-          "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/stage5b_base.tavl"
+          "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/meta/reflection_tavl.ta"
+          "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/meta/reflection_base.tavl"
       )
 
       add_executable(test_stage6a
@@ -284,7 +284,7 @@ if(TA_BUILD_TOOLS)
         NAME conformance_stage7a
         COMMAND test_stage7a
           $<TARGET_FILE:ta>
-          "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/stage7a_demo.ta"
+          "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/core/strings_errors_or.ta"
       )
 
       add_executable(test_stage7b
@@ -299,7 +299,7 @@ if(TA_BUILD_TOOLS)
         NAME conformance_stage7b
         COMMAND test_stage7b
           $<TARGET_FILE:ta>
-          "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/stage7b_demo.ta"
+          "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/core/refs_operators_iterators.ta"
       )
 
       add_executable(test_stage7c
@@ -313,6 +313,36 @@ if(TA_BUILD_TOOLS)
       add_test(
         NAME conformance_stage7c
         COMMAND test_stage7c
+          $<TARGET_FILE:ta>
+          "${CMAKE_CURRENT_SOURCE_DIR}/fixtures"
+      )
+
+      add_executable(test_stage7g1
+        test_stage7g1.cpp
+      )
+      target_link_libraries(test_stage7g1 PRIVATE ta_compiler ta_runtime)
+      target_compile_features(test_stage7g1 PRIVATE cxx_std_20)
+      target_compile_options(test_stage7g1 PRIVATE -Wall -Wextra -Wpedantic -Werror)
+      add_dependencies(test_stage7g1 ta)
+
+      add_test(
+        NAME conformance_stage7g1
+        COMMAND test_stage7g1
+          $<TARGET_FILE:ta>
+          "${CMAKE_CURRENT_SOURCE_DIR}/fixtures"
+      )
+
+      add_executable(test_stage7g2
+        test_stage7g2.cpp
+      )
+      target_link_libraries(test_stage7g2 PRIVATE ta_compiler ta_runtime)
+      target_compile_features(test_stage7g2 PRIVATE cxx_std_20)
+      target_compile_options(test_stage7g2 PRIVATE -Wall -Wextra -Wpedantic -Werror)
+      add_dependencies(test_stage7g2 ta)
+
+      add_test(
+        NAME conformance_stage7g2
+        COMMAND test_stage7g2
           $<TARGET_FILE:ta>
           "${CMAKE_CURRENT_SOURCE_DIR}/fixtures"
       )
