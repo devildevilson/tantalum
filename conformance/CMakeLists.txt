@@ -406,6 +406,21 @@ if(TA_BUILD_TOOLS)
           "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/regressions"
       )
 
+      # MIR lowering: golden printouts and the validator over the fixture corpus
+      add_executable(test_mir
+        test_mir.cpp
+      )
+      target_link_libraries(test_mir PRIVATE ta_compiler ta_runtime)
+      target_compile_features(test_mir PRIVATE cxx_std_20)
+      target_compile_options(test_mir PRIVATE -Wall -Wextra -Wpedantic -Werror)
+
+      add_test(
+        NAME conformance_mir
+        COMMAND test_mir
+          "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/mir"
+          "${CMAKE_CURRENT_SOURCE_DIR}/fixtures"
+      )
+
       add_library(shadow_lib_obj OBJECT fixtures/regressions/shadow_lib.c)
       add_library(shadow_app_obj OBJECT fixtures/regressions/shadow_app.c)
       add_library(shadow_app_hidden_obj OBJECT fixtures/regressions/shadow_app.c)

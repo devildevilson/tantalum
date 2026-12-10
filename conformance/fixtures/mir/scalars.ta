@@ -1,0 +1,66 @@
+// Scalar subset of the MIR lowering: arithmetic with explicit checks, short-circuit logic,
+// casts, loops with break / continue, direct calls.
+
+fn add(a : i32, b : i32) : i32 {
+  return a + b;
+}
+
+fn checked(a : i64, b : i64, s : u32) : i64 {
+  q := a / b;
+  r := a % b;
+  return (q + r) << i64(s);
+}
+
+fn logic(x : u8, y : bool) : bool {
+  return x > u8(10) && y || !(x == u8(0));
+}
+
+fn casts(x : i32, f : f64) : f64 {
+  wide := i64(x);
+  narrow := u8(x);
+  back := f64(wide) + f64(narrow);
+  return back * f + f64(i32(f));
+}
+
+fn loops(n : i64) : i64 {
+  s : mut = i64(0);
+  for i := i64(0)..n {
+    if i % 3 == 0 && i != 6 { continue; }
+    s += i;
+  }
+  for j := i64(1)..=n {
+    s -= j;
+    if s < -100 { break; }
+  }
+  k : mut = 0;
+  while true {
+    k = add(k, 1);
+    if k >= 5 { break; }
+  }
+  for c : mut = 0; c < 3; c += 1 {
+    s *= 2;
+  }
+  return s + i64(k);
+}
+
+fn nothing(x : i32) {
+  y := x * 2;
+  if y > 0 {
+    return;
+  }
+}
+
+fn calls(x : i32) : i32 {
+  nothing(x);
+  return add(add(x, 1), add(2, x));
+}
+
+fn not_yet(s : view(c8)) : usize {
+  return s.len;
+}
+
+test "scalar test body" {
+  s := loops(10);
+  t : mut = calls(i32(s % 7) + 1);
+  t <<= 1;
+}

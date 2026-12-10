@@ -4,6 +4,7 @@
 #include "ta_compiler/compiler.hpp"
 
 #include "codegen_llvm.hpp"
+#include "mir/mir.hpp"
 #include "lexer.hpp"
 #include "parser.hpp"
 #include "sema.hpp"
@@ -365,7 +366,22 @@ compile_output compile_source(const std::string &source, const compile_options &
     return out;
   }
 
-  return emit_llvm_taobj(sema, opts);
+  std::string mir_text;
+  if (opts.emit_mir) {
+    auto m = mir::lower_module(sema);
+    for (const auto &b : m.bodies) {
+      std::string verr;
+      if (!mir::validate(sema, b, verr)) {
+        out.error = "internal error: invalid MIR for " + sema.functions[b.fn_index].source_name + ": " + verr;
+        return out;
+      }
+    }
+    mir_text = mir::print_module(sema, m);
+  }
+
+  auto res = emit_llvm_taobj(sema, opts);
+  res.mir_text = std::move(mir_text);
+  return res;
 }
 
 } // namespace ta_comp

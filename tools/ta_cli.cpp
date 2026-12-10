@@ -200,7 +200,7 @@ void print_usage() {
         << "                 [--bind <scope>:<alias>=<prov>]... [--export-exp <file.taexp>]\n"
         << "  ta compile     <in.ta> -o <out.taobj> [--emit-exp <blk>=<out.taexp>]...\n"
         << "                 [--import-exp <lib>::<blk>=<file.taexp>]... [--import-mod <mod>=<file.ta>]...\n"
-        << "                 [-I <dir>]... [--dep <lib_id>]... [--emit-llvm] [--target <triplet>]\n"
+        << "                 [-I <dir>]... [--dep <lib_id>]... [--emit-llvm] [--emit-mir] [--target <triplet>]\n"
         << "  ta test        <in.ta> [-I <dir>]... [--import-mod <mod>=<file.ta>]...\n"
         << "  ta inspect     <file.taexp | file.taobj | file.talib | file.tadyn | file.tatrust | file.tapkg>\n"
         << "  ta verify      <file.taexp | file.taobj | file.talib | file.tadyn | file.tatrust | file.tapkg>\n"
@@ -1200,6 +1200,7 @@ int cmd_compile(int argc, char **argv) {
         std::string_view arg = argv[i];
         if ((arg == "-o" || arg == "--out") && i + 1 < argc) out_path = argv[++i];
         else if (arg == "--emit-llvm") opts.emit_llvm_ir = true;
+        else if (arg == "--emit-mir") opts.emit_mir = true;
         else if (arg == "-O0" || arg == "-O1" || arg == "-O2" || arg == "-O3" ||
                  arg == "-Os" || arg == "-Oz") {
             opts.opt_level = std::string(arg.substr(1));
@@ -1291,6 +1292,9 @@ int cmd_compile(int argc, char **argv) {
     if (!res.ok()) {
         std::cerr << (res.error_file.empty() ? in_path : res.error_file) << ":" << res.error << "\n";
         return 1;
+    }
+    if (opts.emit_mir) {
+        std::cout << res.mir_text;
     }
     if (opts.emit_llvm_ir) {
         std::cout << res.llvm_ir << "\n";

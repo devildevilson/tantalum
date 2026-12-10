@@ -29,6 +29,7 @@ struct compile_options {
   std::string opt_level = "O0"; // "O0", "O1", "O2", "O3", "Os", "Oz"
   bool include_tests = false;
   bool emit_llvm_ir = false;
+  bool emit_mir = false; // lower to MIR, validate and print it (functions outside the supported subset are listed)
   std::vector<imported_export_input> library_exports;
   std::vector<imported_module_input> source_modules;
   std::vector<std::string> sys_roots;    // system search roots (searched first)
@@ -57,6 +58,7 @@ struct compile_output {
   std::vector<uint8_t> taobj_bytes;
   std::vector<emitted_export_block> exports;
   std::string llvm_ir;
+  std::string mir_text;
   std::vector<compiled_test_entry> tests;
   std::string error;
   std::string error_file;

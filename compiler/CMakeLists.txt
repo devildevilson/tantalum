@@ -53,6 +53,8 @@ add_library(ta_compiler STATIC
   src/codegen_stmt.cpp
   src/codegen_expr.cpp
   src/compiler.cpp
+  src/mir/mir.cpp
+  src/mir/mir_build.cpp
 )
 
 target_include_directories(ta_compiler
