@@ -1,0 +1,86 @@
+// Owners and callables: unique / shared under an allocator, payload access, lambdas with
+// value and reference captures, functors, runtime interfaces.
+
+error call_err {
+  full
+}
+
+class pool {
+  used : i32 = 0
+
+  fn allocate(this : mut self, size : usize, align : usize) : variant(pointer, error) {
+    return call_err::full;
+  }
+
+  fn free(this : mut self, ptr : pointer, size : usize, align : usize) : error {
+    return error(0);
+  }
+}
+
+class point {
+  x : i32
+  y : i32
+
+  fn sum(this : self) : i32 {
+    return this.x + this.y;
+  }
+}
+
+interface shape {
+  tag : i32
+  fn area(this : self) : i32
+}
+
+class square : shape {
+  side : i32
+  tag : i32
+
+  fn area(this : self) : i32 {
+    return this.side * this.side;
+  }
+}
+
+class adder {
+  base : i32
+
+  fn operator()(x : i32) : i32 {
+    return base + x;
+  }
+}
+
+fn boxed(p : mut pool) : i32 {
+  with allocator = p {
+    u : mut unique point = unique(point, {1, 2}) or return -1;
+    u.x = 5;
+    return u.sum();
+  }
+}
+
+fn counted(p : mut pool) : u64 {
+  with allocator = p {
+    s := shared(point, {1, 2}) or return u64(0);
+    t := s.clone();
+    return t.strong_count();
+  }
+}
+
+fn captures(k : i32) : i32 {
+  total : mut i32 = 0;
+  add := fn [&total, k](x : i32) {
+    total += x + k;
+  };
+  add(1);
+  return total;
+}
+
+fn call_functor(a : adder) : i32 {
+  return a(2);
+}
+
+fn via_runtime(s : runtime shape) : i32 {
+  return s.area() + s.tag;
+}
+
+fn borrow_square(q : square) : i32 {
+  return via_runtime(q);
+}

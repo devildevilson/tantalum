@@ -72,22 +72,40 @@ bool llvm_emitter::emit_mir_body(const sem_fn &sf, const mir::body &b) {
           ptr = em.module_const_vals_.at(em.sema_.module_consts[p.index].global_sym);
           tid = em.sema_.module_consts[p.index].type_id;
           break;
-        default:
-          fail("global functor places not supported yet");
-          return nullptr;
+        case base_kind::global_functor:
+          ptr = em.global_functor_vals_.at(em.sema_.global_functors[p.index].global_sym);
+          tid = em.sema_.global_functors[p.index].class_tid;
+          break;
       }
       LLVMBuilderRef B = bld();
       for (const auto &pe : p.proj) {
         switch (pe.kind) {
           case proj_kind::field:
             ptr = LLVMBuildStructGEP2(B, lty(tid), ptr, pe.a, "");
+            // A lambda's reference capture holds the address of the captured place.
+            if (type(tid).kind == sem_type_kind::class_t && type(tid).fields[pe.a].is_ref_capture) {
+              ptr = LLVMBuildLoad2(B, em.ptr_type(), ptr, "");
+            }
             break;
           case proj_kind::deref:
+            // `ref T` is a pointer, `unique T` starts with the payload pointer, `shared T`
+            // points to its control block with the payload at a fixed offset.
             ptr = LLVMBuildLoad2(B, em.ptr_type(), ptr, "");
+            if (type(tid).kind == sem_type_kind::shared_t) {
+              LLVMValueRef off = LLVMConstInt(LLVMInt64TypeInContext(em.ctx_), type(tid).shared_payload_off, 0);
+              ptr = LLVMBuildGEP2(B, LLVMInt8TypeInContext(em.ctx_), ptr, &off, 1, "");
+            }
             break;
           case proj_kind::downcast:
             ptr = em.emit_variant_payload_ptr(ptr, tid);
             break;
+          case proj_kind::dyn_field: {
+            LLVMValueRef rv = LLVMBuildLoad2(B, lty(tid), ptr, "");
+            LLVMValueRef data = nullptr, wit = nullptr;
+            em.runtime_data_and_wit(rv, tid, data, wit);
+            ptr = em.runtime_field_ptr(data, wit, static_cast<uint32_t>(pe.c));
+            break;
+          }
           case proj_kind::index:
           case proj_kind::const_index: {
             LLVMValueRef idx = pe.kind == proj_kind::index
@@ -278,14 +296,25 @@ bool llvm_emitter::emit_mir_body(const sem_fn &sf, const mir::body &b) {
 
     LLVMValueRef aggregate(const rvalue &rv, bool &ok) {
       if (rv.ak == aggregate_kind::variant) return variant(rv, ok);
-      if (rv.ak != aggregate_kind::tuple && rv.ak != aggregate_kind::class_ && rv.ak != aggregate_kind::array) {
+      if (rv.ak != aggregate_kind::tuple && rv.ak != aggregate_kind::class_ && rv.ak != aggregate_kind::lambda &&
+          rv.ak != aggregate_kind::array) {
         ok = false;
         fail("aggregate kind not supported yet");
         return nullptr;
       }
       if (rv.ops.empty()) return LLVMConstNull(lty(rv.type_id));
       LLVMValueRef agg = LLVMGetUndef(lty(rv.type_id));
+      const auto &at = type(rv.type_id);
       for (unsigned i = 0; i < rv.ops.size(); ++i) {
+        if (at.kind == sem_type_kind::class_t && at.fields[i].is_ref_capture) {
+          LLVMValueRef addr = place_ptr(rv.ops[i].p); // a reference capture stores the address
+          if (!addr) {
+            ok = false;
+            return nullptr;
+          }
+          agg = LLVMBuildInsertValue(bld(), agg, addr, i, "");
+          continue;
+        }
         LLVMValueRef v = value(rv.ops[i], ok);
         if (!ok) return nullptr;
         agg = LLVMBuildInsertValue(bld(), agg, v, i, "");
@@ -331,6 +360,33 @@ bool llvm_emitter::emit_mir_body(const sem_fn &sf, const mir::body &b) {
         }
         case rvalue_kind::error_slot:
           return LLVMBuildLoad2(bld(), lty(rv.type_id), em.err_globals_.at(em.sema_.errors[rv.aux].slot_symbol), "");
+        case rvalue_kind::make_runtime: {
+          const uint32_t st = operand_type(b, em.sema_, rv.ops[0]);
+          LLVMValueRef src = nullptr;
+          if (type(st).kind == sem_type_kind::class_t) {
+            src = place_ptr(rv.ops[0].p); // borrowed by address
+          } else {
+            src = value(rv.ops[0], ok);
+          }
+          if (!ok || !src) {
+            ok = false;
+            return nullptr;
+          }
+          return em.make_runtime_value(src, st, rv.type_id);
+        }
+        case rvalue_kind::intrinsic: {
+          LLVMValueRef v = value(rv.ops[0], ok);
+          if (!ok) return nullptr;
+          const uint32_t st = operand_type(b, em.sema_, rv.ops[0]);
+          switch (static_cast<intrinsic_id>(rv.aux)) {
+            case intrinsic_id::shared_clone: return em.emit_shared_clone(v, st);
+            case intrinsic_id::strong_count: return em.emit_shared_strong_count(v, st);
+            default: break;
+          }
+          ok = false;
+          fail("intrinsic not supported");
+          return nullptr;
+        }
         default:
           ok = false;
           fail("rvalue kind not supported yet");
@@ -387,6 +443,8 @@ bool llvm_emitter::emit_mir_body(const sem_fn &sf, const mir::body &b) {
           return true;
         }
         case terminator_kind::call: {
+          if (t.ck == callee_kind::intrinsic) return intrinsic_call(t);
+          if (t.ck == callee_kind::virtual_) return virtual_call(t);
           if (t.ck != callee_kind::direct) return fail("indirect calls not supported yet");
           const sem_fn &callee = em.sema_.functions[t.fn];
           std::vector<LLVMValueRef> args;
@@ -437,10 +495,7 @@ bool llvm_emitter::emit_mir_body(const sem_fn &sf, const mir::body &b) {
           return true;
         case terminator_kind::drop: {
           // The first error of a fallible destructor goes to the body's drop-error local.
-          LLVMValueRef derr = nullptr;
-          for (size_t i = 0; i < b.locals.size(); ++i) {
-            if (b.locals[i].kind == local_kind::drop_error) derr = slots[i];
-          }
+          LLVMValueRef derr = drop_error_slot();
           em.emit_drop_in_place(place_ptr(t.drop_place), place_type(b, em.sema_, t.drop_place), derr);
           LLVMBuildBr(B, bbs[t.target]);
           return true;
@@ -449,6 +504,72 @@ bool llvm_emitter::emit_mir_body(const sem_fn &sf, const mir::body &b) {
           return fail("block without terminator");
       }
       return fail("terminator");
+    }
+
+    LLVMValueRef drop_error_slot() const {
+      for (size_t i = 0; i < b.locals.size(); ++i) {
+        if (b.locals[i].kind == local_kind::drop_error) return slots[i];
+      }
+      return nullptr;
+    }
+
+    bool virtual_call(const mir::terminator &t) {
+      bool ok = true;
+      LLVMValueRef recv = value(t.callee, ok);
+      if (!ok) return false;
+      LLVMValueRef data = nullptr, wit = nullptr;
+      em.runtime_data_and_wit(recv, operand_type(b, em.sema_, t.callee), data, wit);
+      const auto &m = em.sema_.ifaces[t.iface].methods[t.method];
+      std::vector<LLVMValueRef> args;
+      std::vector<bool> by_ptr;
+      for (size_t i = 0; i < t.args.size(); ++i) {
+        const bool p = iface_param_passed_by_ptr(m.param_is_mut[i], m.param_is_copy[i], m.param_is_move[i], type(m.param_types[i]));
+        by_ptr.push_back(p);
+        LLVMValueRef a = p ? place_ptr(t.args[i].p) : value(t.args[i], ok);
+        if (!ok || !a) return false;
+        args.push_back(a);
+      }
+      LLVMValueRef rv = em.emit_virtual_call(data, wit, t.iface, t.method, args, by_ptr);
+      if (!is_void(m.ret_type)) {
+        LLVMValueRef dp = place_ptr(t.dest);
+        if (!dp) return false;
+        store_value(rv, dp, m.ret_type);
+      }
+      LLVMBuildBr(bld(), bbs[t.target]);
+      return true;
+    }
+
+    bool intrinsic_call(const mir::terminator &t) {
+      const auto id = static_cast<intrinsic_id>(t.fn);
+      if (id != intrinsic_id::make_unique && id != intrinsic_id::make_shared) return fail("intrinsic call");
+      const uint32_t et = t.type_args[0];
+      const bool with = t.type_args[1] != 0;
+      bool ok = true;
+      LLVMValueRef init = nullptr;
+      if (type(et).kind != sem_type_kind::unit) {
+        init = value(t.args[0], ok);
+        if (!ok) return false;
+      }
+      llvm_emitter::smart_alloc_desc wa;
+      if (with) {
+        const place &ap = t.args.back().p;
+        wa.ctx = place_ptr(ap);
+        if (!wa.ctx) return false;
+        wa.alloc_tid = place_type(b, em.sema_, ap);
+        uint32_t af = 0, ff = 0;
+        if (!allocator_fns(em.sema_, wa.alloc_tid, af, ff)) return fail("allocator methods");
+        wa.alloc_ret_tid = em.sema_.functions[af].ret_type_id;
+        wa.alloc_sym = em.sema_.functions[af].elf_symbol;
+        wa.free_sym = em.sema_.functions[ff].elf_symbol;
+      }
+      const uint32_t rt = place_type(b, em.sema_, t.dest);
+      LLVMValueRef v = em.emit_make_smart(id == intrinsic_id::make_unique, et, rt, init, with ? &wa : nullptr,
+                                          drop_error_slot());
+      LLVMValueRef dp = place_ptr(t.dest);
+      if (!v || !dp) return false;
+      LLVMBuildStore(bld(), v, dp);
+      LLVMBuildBr(bld(), bbs[t.target]);
+      return true;
     }
 
     bool run() {

@@ -1103,163 +1103,30 @@ LLVMValueRef llvm_emitter::emit_expr(const expr *e) {
         uint32_t stid = cur_einfo_->at(e->lhs->lhs.get()).type_id;
         LLVMValueRef sval = emit_expr(e->lhs->lhs.get());
         if (!sval) return nullptr;
-        LLVMValueRef blk = (sema_.types[stid].kind == sem_type_kind::runtime_iface_t)
-                               ? LLVMBuildExtractValue(builder_, sval, 0, "rs.blk")
-                               : sval;
-        LLVMTypeRef i64_ty = LLVMInt64TypeInContext(ctx_);
-        LLVMValueRef rmw = LLVMBuildAtomicRMW(builder_, LLVMAtomicRMWBinOpAdd, blk,
-                                              LLVMConstInt(i64_ty, 1, 0),
-                                              LLVMAtomicOrderingMonotonic, 0);
-        LLVMSetAlignment(rmw, 8);
-        return sval;
+        return emit_shared_clone(sval, stid);
       }
       if (ei.builtin == expr_builtin_op::shared_strong_count) {
         uint32_t stid = cur_einfo_->at(e->lhs->lhs.get()).type_id;
         LLVMValueRef sval = emit_expr(e->lhs->lhs.get());
         if (!sval) return nullptr;
-        LLVMValueRef blk = (sema_.types[stid].kind == sem_type_kind::runtime_iface_t)
-                               ? LLVMBuildExtractValue(builder_, sval, 0, "rs.blk")
-                               : sval;
-        LLVMValueRef ld = LLVMBuildLoad2(builder_, LLVMInt64TypeInContext(ctx_), blk, "s.cnt");
-        LLVMSetAlignment(ld, 8);
-        LLVMSetOrdering(ld, LLVMAtomicOrderingAcquire);
-        return ld;
+        return emit_shared_strong_count(sval, stid);
       }
       if (ei.builtin == expr_builtin_op::make_unique || ei.builtin == expr_builtin_op::make_shared) {
-        bool is_u = (ei.builtin == expr_builtin_op::make_unique);
         uint32_t elem_tid = ei.target_elem_tid;
-        const auto &et = sema_.types[elem_tid];
-        const auto &ret_vt = sema_.types[ei.type_id];
-        uint32_t owner_tid = ret_vt.variant_alts[0];
-        uint32_t err_tid   = ret_vt.variant_alts[1];
-
-        LLVMValueRef init_val = (et.kind != sem_type_kind::unit)
+        LLVMValueRef init_val = (sema_.types[elem_tid].kind != sem_type_kind::unit)
                                     ? emit_expr_coerced(e->elems[1].get(), elem_tid)
                                     : nullptr;
-        if (!init_val && et.kind != sem_type_kind::unit) return nullptr;
-
-        uint64_t alloc_sz = 0, alloc_al = 0;
-        uint32_t uw_hdr_off = 0, sw_ctx_off = 0;
-        if (is_u) {
-          uint32_t eal = et.align ? et.align : 1u;
-          uint32_t hdr_align = (eal > 8u) ? eal : 8u;
-          uw_hdr_off = ei.uses_with_alloc ? round_up_u32(16u, hdr_align)
-                                          : round_up_u32(8u, hdr_align);
-          alloc_sz = round_up_u32(uw_hdr_off + (et.size ? et.size : 1u), hdr_align);
-          alloc_al = hdr_align;
-        } else {
-          uint32_t base_blk_sz = sema_.types[owner_tid].shared_block_size;
-          uint32_t blk_al = sema_.types[owner_tid].shared_block_align;
-          if (ei.uses_with_alloc) {
-            sw_ctx_off = round_up_u32(base_blk_sz, 8u);
-            alloc_sz = round_up_u32(sw_ctx_off + 8u, blk_al);
-            alloc_al = blk_al;
-          } else {
-            alloc_sz = base_blk_sz;
-            alloc_al = blk_al;
-          }
-        }
-
-        LLVMTypeRef i64_ty = LLVMInt64TypeInContext(ctx_);
-        LLVMTypeRef i32_ty = LLVMInt32TypeInContext(ctx_);
-        uint32_t alloc_ret_tid = ei.uses_with_alloc ? ei.with_alloc_ret_tid : sema_.alloc_ret_tid;
-        LLVMValueRef a_res = nullptr;
+        if (!init_val && sema_.types[elem_tid].kind != sem_type_kind::unit) return nullptr;
+        smart_alloc_desc wa;
         if (ei.uses_with_alloc) {
-          LLVMValueRef a_args[3] = {
-              with_alloc_ptrs_.back(),
-              LLVMConstInt(i64_ty, alloc_sz, 0),
-              LLVMConstInt(i64_ty, alloc_al, 0)
-          };
-          a_res = LLVMBuildCall2(builder_, fn_types_.at(ei.with_alloc_fn_sym),
-                                 fn_vals_.at(ei.with_alloc_fn_sym), a_args, 3, "alloc.res");
-        } else {
-          LLVMValueRef a_args[2] = {LLVMConstInt(i64_ty, alloc_sz, 0), LLVMConstInt(i64_ty, alloc_al, 0)};
-          a_res = LLVMBuildCall2(builder_, fn_types_.at(sema_.alloc_fn_sym),
-                                 fn_vals_.at(sema_.alloc_fn_sym), a_args, 2, "alloc.res");
+          wa.ctx = with_alloc_ptrs_.back();
+          wa.alloc_tid = ei.with_alloc_tid;
+          wa.alloc_ret_tid = ei.with_alloc_ret_tid;
+          wa.alloc_sym = ei.with_alloc_fn_sym;
+          wa.free_sym = ei.with_free_fn_sym;
         }
-        LLVMValueRef a_slot = create_entry_alloca(alloc_ret_tid, "alloc.slot");
-        LLVMBuildStore(builder_, a_res, a_slot);
-
-        const auto &avt = sema_.types[alloc_ret_tid];
-        uint32_t ptr_alt = 0, err_alt = 1;
-        for (uint32_t a = 0; a < avt.variant_alts.size(); ++a) {
-          if (sema_.types[avt.variant_alts[a]].kind == sem_type_kind::pointer) ptr_alt = a;
-          if (sema_.types[avt.variant_alts[a]].kind == sem_type_kind::error_t) err_alt = a;
-        }
-
-        LLVMValueRef atag = emit_variant_read_tag(a_slot, alloc_ret_tid);
-        LLVMValueRef is_ok = LLVMBuildICmp(builder_, LLVMIntEQ, atag,
-                                           LLVMConstInt(i32_ty, ptr_alt, 0), "alloc.ok");
-        LLVMValueRef res_slot = create_entry_alloca(ei.type_id, "mk.res");
-
-        LLVMBasicBlockRef ok_bb   = LLVMAppendBasicBlockInContext(ctx_, cur_llvm_fn_, "mk.ok");
-        LLVMBasicBlockRef oom_bb  = LLVMAppendBasicBlockInContext(ctx_, cur_llvm_fn_, "mk.oom");
-        LLVMBasicBlockRef done_bb = LLVMAppendBasicBlockInContext(ctx_, cur_llvm_fn_, "mk.done");
-        LLVMBuildCondBr(builder_, is_ok, ok_bb, oom_bb);
-
-        LLVMPositionBuilderAtEnd(builder_, ok_bb);
-        LLVMValueRef raw_ptr = emit_variant_extract_payload(a_slot, alloc_ret_tid,
-                                                            avt.variant_alts[ptr_alt]);
-        if (is_u) {
-          LLVMValueRef off_v = LLVMConstInt(i64_ty, uw_hdr_off, 0);
-          LLVMValueRef data_ptr = LLVMBuildGEP2(builder_, LLVMInt8TypeInContext(ctx_), raw_ptr, &off_v, 1, "u.data");
-          LLVMValueRef del_fn = nullptr;
-          if (ei.uses_with_alloc) {
-            LLVMBuildStore(builder_, with_alloc_ptrs_.back(), raw_ptr);
-            del_fn = get_or_emit_unique_with_deleter(ei.with_alloc_tid, ei.with_free_fn_sym, elem_tid);
-          } else {
-            del_fn = get_or_emit_unique_deleter(elem_tid);
-          }
-          // Store deleter right before payload at *(data_ptr - 8) so 16B `unique runtime I` can drop uniformly
-          LLVMValueRef neg8 = LLVMConstInt(i64_ty, static_cast<unsigned long long>(-8LL), 1);
-          LLVMValueRef del_hdr = LLVMBuildGEP2(builder_, LLVMInt8TypeInContext(ctx_), data_ptr, &neg8, 1, "u.dhdr");
-          LLVMBuildStore(builder_, del_fn, del_hdr);
-          if (et.kind != sem_type_kind::unit) {
-            LLVMBuildStore(builder_, init_val, data_ptr);
-          }
-          LLVMValueRef uval = LLVMGetUndef(unique_struct_type());
-          uval = LLVMBuildInsertValue(builder_, uval, data_ptr, 0, "u.p");
-          uval = LLVMBuildInsertValue(builder_, uval, del_fn, 1, "u.d");
-          LLVMValueRef wrapped = maybe_wrap_variant(uval, owner_tid, ei.type_id);
-          LLVMBuildStore(builder_, wrapped, res_slot);
-        } else {
-          // [strong_count : u64 (0) | deleter : ptr (8) | pad | T (shared_payload_off) | (optional ctx_ptr)]
-          LLVMBuildStore(builder_, LLVMConstInt(i64_ty, 1, 0), raw_ptr);
-          LLVMValueRef off8 = LLVMConstInt(i64_ty, 8, 0);
-          LLVMValueRef del_slot = LLVMBuildGEP2(builder_, LLVMInt8TypeInContext(ctx_), raw_ptr, &off8, 1, "s.dslot");
-          LLVMValueRef del_fn = ei.uses_with_alloc
-                                    ? get_or_emit_shared_with_deleter(ei.with_alloc_tid, ei.with_free_fn_sym, elem_tid)
-                                    : get_or_emit_shared_deleter(elem_tid);
-          LLVMBuildStore(builder_, del_fn, del_slot);
-          if (et.kind != sem_type_kind::unit) {
-            LLVMValueRef offp = LLVMConstInt(i64_ty, sema_.types[owner_tid].shared_payload_off, 0);
-            LLVMValueRef pay_ptr = LLVMBuildGEP2(builder_, LLVMInt8TypeInContext(ctx_), raw_ptr, &offp, 1, "s.pay");
-            LLVMBuildStore(builder_, init_val, pay_ptr);
-          }
-          if (ei.uses_with_alloc) {
-            LLVMValueRef offc = LLVMConstInt(i64_ty, sw_ctx_off, 0);
-            LLVMValueRef ctx_slot = LLVMBuildGEP2(builder_, LLVMInt8TypeInContext(ctx_), raw_ptr, &offc, 1, "sw.cslot");
-            LLVMBuildStore(builder_, with_alloc_ptrs_.back(), ctx_slot);
-          }
-          LLVMValueRef wrapped = maybe_wrap_variant(raw_ptr, owner_tid, ei.type_id);
-          LLVMBuildStore(builder_, wrapped, res_slot);
-        }
-        LLVMBuildBr(builder_, done_bb);
-
-        LLVMPositionBuilderAtEnd(builder_, oom_bb);
-        if (et.needs_drop && init_val) {
-          LLVMValueRef dtmp = create_entry_alloca(elem_tid, "oom.drop");
-          LLVMBuildStore(builder_, init_val, dtmp);
-          emit_drop_in_place(dtmp, elem_tid, fn_drop_err_slot_);
-        }
-        LLVMValueRef err_code = emit_variant_extract_payload(a_slot, alloc_ret_tid,
-                                                             avt.variant_alts[err_alt]);
-        LLVMValueRef wrapped_err = maybe_wrap_variant(err_code, err_tid, ei.type_id);
-        LLVMBuildStore(builder_, wrapped_err, res_slot);
-        LLVMBuildBr(builder_, done_bb);
-
-        LLVMPositionBuilderAtEnd(builder_, done_bb);
-        return LLVMBuildLoad2(builder_, llvm_types_[ei.type_id], res_slot, "mk.out");
+        return emit_make_smart(ei.builtin == expr_builtin_op::make_unique, elem_tid, ei.type_id, init_val,
+                               ei.uses_with_alloc ? &wa : nullptr, fn_drop_err_slot_);
       }
 
       // Explicit scalar cast `i64(x)` / `f64(x)` / `usize(ptr)` / `pointer(addr)` ...
@@ -1381,17 +1248,15 @@ LLVMValueRef llvm_emitter::emit_expr(const expr *e) {
         const auto &meth = ifc.methods[ei.field_index];
 
         std::vector<LLVMValueRef> args;
-        std::vector<LLVMTypeRef> ptypes;
+        std::vector<bool> by_ptr;
         std::vector<std::pair<LLVMValueRef, uint32_t>> temp_drops;
-        args.push_back(dptr);
-        ptypes.push_back(ptr_type());
 
         for (size_t k = 0; k < ei.runtime_arg_indices.size(); ++k) {
           uint32_t aidx = ei.runtime_arg_indices[k];
           uint32_t pt = meth.param_types[k];
           bool pass_mut = (k < ei.runtime_arg_is_mut.size()) && ei.runtime_arg_is_mut[k];
+          by_ptr.push_back(pass_mut);
           if (pass_mut) {
-            ptypes.push_back(ptr_type());
             uint32_t ltid = 0;
             LLVMValueRef aptr = emit_lvalue_ptr(e->elems[aidx].get(), ltid);
             if (!aptr) {
@@ -1403,27 +1268,13 @@ LLVMValueRef llvm_emitter::emit_expr(const expr *e) {
             }
             args.push_back(aptr);
           } else {
-            ptypes.push_back(llvm_types_[pt]);
             LLVMValueRef av = emit_expr_coerced(e->elems[aidx].get(), pt);
             if (!av) return nullptr;
             args.push_back(av);
           }
         }
 
-        LLVMTypeRef i64_ty = LLVMInt64TypeInContext(ctx_);
-        LLVMValueRef off24 = LLVMConstInt(i64_ty, 24u, 0);
-        LLVMValueRef moff_p = LLVMBuildGEP2(builder_, LLVMInt8TypeInContext(ctx_), wptr, &off24, 1, "rm.moff.p");
-        LLVMValueRef m_base = LLVMBuildLoad2(builder_, i64_ty, moff_p, "rm.mbase");
-        LLVMValueRef m_pos = LLVMBuildAdd(builder_, m_base, LLVMConstInt(i64_ty, 8u * ei.field_index, 0), "rm.pos");
-        LLVMValueRef m_slot = LLVMBuildGEP2(builder_, LLVMInt8TypeInContext(ctx_), wptr, &m_pos, 1, "rm.slot");
-        LLVMValueRef fn_ptr = LLVMBuildLoad2(builder_, ptr_type(), m_slot, "rm.fn");
-        abi_slot_desc rabi = compute_std_ret_abi(meth.ret_type);
-        LLVMTypeRef fty = LLVMFunctionType(abi_ret_llvm_type(rabi),
-                                           ptypes.data(), static_cast<unsigned>(ptypes.size()), 0);
-        const char *res_name = (sema_.types[ei.type_id].kind == sem_type_kind::unit) ? "" : "rcall";
-        LLVMValueRef call_ret = LLVMBuildCall2(builder_, fty, fn_ptr,
-                                               args.data(), static_cast<unsigned>(args.size()), res_name);
-        call_ret = uncoerce_abi_ret(call_ret, meth.ret_type, rabi);
+        LLVMValueRef call_ret = emit_virtual_call(dptr, wptr, ei.runtime_iface_idx, ei.field_index, args, by_ptr);
         for (size_t i = temp_drops.size(); i > 0; --i) {
           emit_drop_in_place(temp_drops[i - 1].first, temp_drops[i - 1].second, fn_drop_err_slot_);
         }
@@ -1661,5 +1512,156 @@ LLVMValueRef llvm_emitter::emit_expr(const expr *e) {
   }
 }
 
+LLVMValueRef llvm_emitter::emit_shared_clone(LLVMValueRef sval, uint32_t stid) {
+  LLVMValueRef blk = (sema_.types[stid].kind == sem_type_kind::runtime_iface_t)
+                         ? LLVMBuildExtractValue(builder_, sval, 0, "rs.blk")
+                         : sval;
+  LLVMTypeRef i64_ty = LLVMInt64TypeInContext(ctx_);
+  LLVMValueRef rmw = LLVMBuildAtomicRMW(builder_, LLVMAtomicRMWBinOpAdd, blk,
+                                        LLVMConstInt(i64_ty, 1, 0),
+                                        LLVMAtomicOrderingMonotonic, 0);
+  LLVMSetAlignment(rmw, 8);
+  return sval;
+}
+
+LLVMValueRef llvm_emitter::emit_shared_strong_count(LLVMValueRef sval, uint32_t stid) {
+  LLVMValueRef blk = (sema_.types[stid].kind == sem_type_kind::runtime_iface_t)
+                         ? LLVMBuildExtractValue(builder_, sval, 0, "rs.blk")
+                         : sval;
+  LLVMValueRef ld = LLVMBuildLoad2(builder_, LLVMInt64TypeInContext(ctx_), blk, "s.cnt");
+  LLVMSetAlignment(ld, 8);
+  LLVMSetOrdering(ld, LLVMAtomicOrderingAcquire);
+  return ld;
+}
+
+LLVMValueRef llvm_emitter::emit_make_smart(bool is_u, uint32_t elem_tid, uint32_t res_tid, LLVMValueRef init_val,
+                                           const smart_alloc_desc *wa, LLVMValueRef drop_err_slot) {
+  const auto &et = sema_.types[elem_tid];
+  const auto &ret_vt = sema_.types[res_tid];
+  uint32_t owner_tid = ret_vt.variant_alts[0];
+  uint32_t err_tid   = ret_vt.variant_alts[1];
+
+  uint64_t alloc_sz = 0, alloc_al = 0;
+  uint32_t uw_hdr_off = 0, sw_ctx_off = 0;
+  if (is_u) {
+    uint32_t eal = et.align ? et.align : 1u;
+    uint32_t hdr_align = (eal > 8u) ? eal : 8u;
+    uw_hdr_off = wa ? round_up_u32(16u, hdr_align) : round_up_u32(8u, hdr_align);
+    alloc_sz = round_up_u32(uw_hdr_off + (et.size ? et.size : 1u), hdr_align);
+    alloc_al = hdr_align;
+  } else {
+    uint32_t base_blk_sz = sema_.types[owner_tid].shared_block_size;
+    uint32_t blk_al = sema_.types[owner_tid].shared_block_align;
+    if (wa) {
+      sw_ctx_off = round_up_u32(base_blk_sz, 8u);
+      alloc_sz = round_up_u32(sw_ctx_off + 8u, blk_al);
+      alloc_al = blk_al;
+    } else {
+      alloc_sz = base_blk_sz;
+      alloc_al = blk_al;
+    }
+  }
+
+  LLVMTypeRef i64_ty = LLVMInt64TypeInContext(ctx_);
+  LLVMTypeRef i32_ty = LLVMInt32TypeInContext(ctx_);
+  uint32_t alloc_ret_tid = wa ? wa->alloc_ret_tid : sema_.alloc_ret_tid;
+  LLVMValueRef a_res = nullptr;
+  if (wa) {
+    LLVMValueRef a_args[3] = {
+        wa->ctx,
+        LLVMConstInt(i64_ty, alloc_sz, 0),
+        LLVMConstInt(i64_ty, alloc_al, 0)
+    };
+    a_res = LLVMBuildCall2(builder_, fn_types_.at(wa->alloc_sym),
+                           fn_vals_.at(wa->alloc_sym), a_args, 3, "alloc.res");
+  } else {
+    LLVMValueRef a_args[2] = {LLVMConstInt(i64_ty, alloc_sz, 0), LLVMConstInt(i64_ty, alloc_al, 0)};
+    a_res = LLVMBuildCall2(builder_, fn_types_.at(sema_.alloc_fn_sym),
+                           fn_vals_.at(sema_.alloc_fn_sym), a_args, 2, "alloc.res");
+  }
+  LLVMValueRef a_slot = create_entry_alloca(alloc_ret_tid, "alloc.slot");
+  LLVMBuildStore(builder_, a_res, a_slot);
+
+  const auto &avt = sema_.types[alloc_ret_tid];
+  uint32_t ptr_alt = 0, err_alt = 1;
+  for (uint32_t a = 0; a < avt.variant_alts.size(); ++a) {
+    if (sema_.types[avt.variant_alts[a]].kind == sem_type_kind::pointer) ptr_alt = a;
+    if (sema_.types[avt.variant_alts[a]].kind == sem_type_kind::error_t) err_alt = a;
+  }
+
+  LLVMValueRef atag = emit_variant_read_tag(a_slot, alloc_ret_tid);
+  LLVMValueRef is_ok = LLVMBuildICmp(builder_, LLVMIntEQ, atag,
+                                     LLVMConstInt(i32_ty, ptr_alt, 0), "alloc.ok");
+  LLVMValueRef res_slot = create_entry_alloca(res_tid, "mk.res");
+
+  LLVMBasicBlockRef ok_bb   = LLVMAppendBasicBlockInContext(ctx_, cur_llvm_fn_, "mk.ok");
+  LLVMBasicBlockRef oom_bb  = LLVMAppendBasicBlockInContext(ctx_, cur_llvm_fn_, "mk.oom");
+  LLVMBasicBlockRef done_bb = LLVMAppendBasicBlockInContext(ctx_, cur_llvm_fn_, "mk.done");
+  LLVMBuildCondBr(builder_, is_ok, ok_bb, oom_bb);
+
+  LLVMPositionBuilderAtEnd(builder_, ok_bb);
+  LLVMValueRef raw_ptr = emit_variant_extract_payload(a_slot, alloc_ret_tid,
+                                                      avt.variant_alts[ptr_alt]);
+  if (is_u) {
+    LLVMValueRef off_v = LLVMConstInt(i64_ty, uw_hdr_off, 0);
+    LLVMValueRef data_ptr = LLVMBuildGEP2(builder_, LLVMInt8TypeInContext(ctx_), raw_ptr, &off_v, 1, "u.data");
+    LLVMValueRef del_fn = nullptr;
+    if (wa) {
+      LLVMBuildStore(builder_, wa->ctx, raw_ptr);
+      del_fn = get_or_emit_unique_with_deleter(wa->alloc_tid, wa->free_sym, elem_tid);
+    } else {
+      del_fn = get_or_emit_unique_deleter(elem_tid);
+    }
+    // Store deleter right before payload at *(data_ptr - 8) so 16B `unique runtime I` can drop uniformly
+    LLVMValueRef neg8 = LLVMConstInt(i64_ty, static_cast<unsigned long long>(-8LL), 1);
+    LLVMValueRef del_hdr = LLVMBuildGEP2(builder_, LLVMInt8TypeInContext(ctx_), data_ptr, &neg8, 1, "u.dhdr");
+    LLVMBuildStore(builder_, del_fn, del_hdr);
+    if (et.kind != sem_type_kind::unit) {
+      LLVMBuildStore(builder_, init_val, data_ptr);
+    }
+    LLVMValueRef uval = LLVMGetUndef(unique_struct_type());
+    uval = LLVMBuildInsertValue(builder_, uval, data_ptr, 0, "u.p");
+    uval = LLVMBuildInsertValue(builder_, uval, del_fn, 1, "u.d");
+    LLVMValueRef wrapped = maybe_wrap_variant(uval, owner_tid, res_tid);
+    LLVMBuildStore(builder_, wrapped, res_slot);
+  } else {
+    // [strong_count : u64 (0) | deleter : ptr (8) | pad | T (shared_payload_off) | (optional ctx_ptr)]
+    LLVMBuildStore(builder_, LLVMConstInt(i64_ty, 1, 0), raw_ptr);
+    LLVMValueRef off8 = LLVMConstInt(i64_ty, 8, 0);
+    LLVMValueRef del_slot = LLVMBuildGEP2(builder_, LLVMInt8TypeInContext(ctx_), raw_ptr, &off8, 1, "s.dslot");
+    LLVMValueRef del_fn = wa
+                              ? get_or_emit_shared_with_deleter(wa->alloc_tid, wa->free_sym, elem_tid)
+                              : get_or_emit_shared_deleter(elem_tid);
+    LLVMBuildStore(builder_, del_fn, del_slot);
+    if (et.kind != sem_type_kind::unit) {
+      LLVMValueRef offp = LLVMConstInt(i64_ty, sema_.types[owner_tid].shared_payload_off, 0);
+      LLVMValueRef pay_ptr = LLVMBuildGEP2(builder_, LLVMInt8TypeInContext(ctx_), raw_ptr, &offp, 1, "s.pay");
+      LLVMBuildStore(builder_, init_val, pay_ptr);
+    }
+    if (wa) {
+      LLVMValueRef offc = LLVMConstInt(i64_ty, sw_ctx_off, 0);
+      LLVMValueRef ctx_slot = LLVMBuildGEP2(builder_, LLVMInt8TypeInContext(ctx_), raw_ptr, &offc, 1, "sw.cslot");
+      LLVMBuildStore(builder_, wa->ctx, ctx_slot);
+    }
+    LLVMValueRef wrapped = maybe_wrap_variant(raw_ptr, owner_tid, res_tid);
+    LLVMBuildStore(builder_, wrapped, res_slot);
+  }
+  LLVMBuildBr(builder_, done_bb);
+
+  LLVMPositionBuilderAtEnd(builder_, oom_bb);
+  if (et.needs_drop && init_val) {
+    LLVMValueRef dtmp = create_entry_alloca(elem_tid, "oom.drop");
+    LLVMBuildStore(builder_, init_val, dtmp);
+    emit_drop_in_place(dtmp, elem_tid, drop_err_slot);
+  }
+  LLVMValueRef err_code = emit_variant_extract_payload(a_slot, alloc_ret_tid,
+                                                       avt.variant_alts[err_alt]);
+  LLVMValueRef wrapped_err = maybe_wrap_variant(err_code, err_tid, res_tid);
+  LLVMBuildStore(builder_, wrapped_err, res_slot);
+  LLVMBuildBr(builder_, done_bb);
+
+  LLVMPositionBuilderAtEnd(builder_, done_bb);
+  return LLVMBuildLoad2(builder_, llvm_types_[res_tid], res_slot, "mk.out");
+}
 
 } // namespace ta_comp

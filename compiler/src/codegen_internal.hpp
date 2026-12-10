@@ -219,8 +219,35 @@ private:
   void emit_abi_ret(LLVMValueRef val, uint32_t ret_tid);
   void emit_ret_merging_drop_err(LLVMValueRef ret_val, uint32_t ret_tid);
   LLVMValueRef emit_smart_payload_ptr(const expr *smart_e);
+  // `unique(T, init)` / `shared(T, init)`: allocates, stores `init` (dropped into `drop_err_slot`
+  // when the allocation fails) and returns the `variant(owner, error)` value.
+  struct smart_alloc_desc {
+    LLVMValueRef ctx = nullptr; // the allocator of `with allocator = a`
+    uint32_t alloc_tid = 0;
+    uint32_t alloc_ret_tid = 0;
+    std::string alloc_sym;
+    std::string free_sym;
+  };
+  LLVMValueRef emit_make_smart(bool is_unique, uint32_t elem_tid, uint32_t res_tid, LLVMValueRef init_val,
+                               const smart_alloc_desc *with_alloc, LLVMValueRef drop_err_slot);
+  // `s.clone()` / `s.strong_count()` on a `shared T` or `shared runtime I` value.
+  LLVMValueRef emit_shared_clone(LLVMValueRef sval, uint32_t stid);
+  LLVMValueRef emit_shared_strong_count(LLVMValueRef sval, uint32_t stid);
   LLVMValueRef lookup_witness(uint32_t class_tid, uint32_t iface_idx);
   bool emit_runtime_data_and_wit(const expr *rt_e, LLVMValueRef &out_data, LLVMValueRef &out_wit);
+  // The data pointer and witness of the `runtime I` value `rv` of type `rtid`.
+  void runtime_data_and_wit(LLVMValueRef rv, uint32_t rtid, LLVMValueRef &out_data, LLVMValueRef &out_wit);
+  // The `runtime I` value from a data pointer (or control block) and a witness.
+  LLVMValueRef pack_runtime(LLVMValueRef data, LLVMValueRef wit);
+  // The `runtime I` value of type `target_tid` made from `src` of type `actual_tid`: for a class
+  // borrowed as `runtime I`, `src` is the address of the object.
+  LLVMValueRef make_runtime_value(LLVMValueRef src, uint32_t actual_tid, uint32_t target_tid);
+  // Method `method` of interface `iface` through a witness; `args` follow the receiver, those of
+  // parameters passed by pointer as addresses.
+  LLVMValueRef emit_virtual_call(LLVMValueRef data, LLVMValueRef wit, uint32_t iface, uint32_t method,
+                                 const std::vector<LLVMValueRef> &args, const std::vector<bool> &by_ptr);
+  // Address of field `field_index` of interface data through a witness.
+  LLVMValueRef runtime_field_ptr(LLVMValueRef data, LLVMValueRef wit, uint32_t field_index);
   LLVMValueRef emit_coerce_to_runtime(const expr *src_e, uint32_t actual_tid, uint32_t target_tid);
   LLVMValueRef maybe_deref_ref(LLVMValueRef v, uint32_t &tid);
   LLVMValueRef emit_expr_coerced(const expr *src_e, uint32_t expected_tid);

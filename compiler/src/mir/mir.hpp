@@ -48,7 +48,7 @@ enum class base_kind : uint8_t { local, static_var, module_const, global_functor
 
 enum class proj_kind : uint8_t {
   deref,       // through ref T / view data pointer / unique / shared payload
-  field,       // a = field index
+  field,       // a = field index; a lambda's reference capture is the captured place itself
   index,       // a = local holding the index
   const_index, // c = constant index
   downcast,    // a = variant alternative
@@ -148,6 +148,25 @@ enum class borrow_kind : uint8_t { shared, mut };
 
 enum class aggregate_kind : uint8_t { tuple, class_, array, variant, lambda };
 
+// Built-in operations: `rvalue intrinsic` (aux = id) without control flow, and
+// `call(intrinsic)` (fn = id) for those that allocate or may run user code.
+enum class intrinsic_id : uint32_t {
+  // call: args = the initial value (none for `unit`), then, under `with allocator = a`, the
+  // place of `a` (its address is passed); type_args = {T, 1 under `with` else 0}.
+  // Result: variant(unique T / shared T, error).
+  make_unique,
+  make_shared,
+  // rvalue: ops = a `shared T` / `shared runtime I` value. `shared_clone` adds a strong
+  // reference and gives the same value; `strong_count` reads the count (u64).
+  shared_clone,
+  strong_count,
+};
+
+const char *intrinsic_name(intrinsic_id id);
+
+// The `allocate` / `free` methods of the allocator class `class_tid` (`with allocator = a`).
+bool allocator_fns(const sema_result &sema, uint32_t class_tid, uint32_t &alloc_fn, uint32_t &free_fn);
+
 enum class rvalue_kind : uint8_t {
   use,
   binary,
@@ -227,7 +246,7 @@ struct terminator {
   uint32_t method = 0;          // virtual: method index
   operand callee;               // fn_ptr: pointer; virtual: receiver
   std::vector<operand> args;
-  std::vector<uint32_t> type_args; // intrinsic type arguments
+  std::vector<uint32_t> type_args; // intrinsic arguments (see intrinsic_id)
   place dest;                   // call result
   // drop
   place drop_place;

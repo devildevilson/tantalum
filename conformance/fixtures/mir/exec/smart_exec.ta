@@ -1,0 +1,152 @@
+// SPDX-FileCopyrightText: 2026 Tantalum Project Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+module mir_smart_exec
+
+error smart_err {
+  arena_full
+}
+
+static drops : mut i32 = 0
+
+class arena {
+  buf : array(u8, 512)
+  offset : usize = 0
+  limit : usize = 512
+  allocs : i32 = 0
+  frees : i32 = 0
+
+  fn allocate(this : mut self, size : usize, align : usize) : variant(pointer, error) {
+    v := this.buf.view_mut()
+    base := usize(v.ptr)
+    cur := base + this.offset
+    mask := align - 1
+    aligned := (cur + mask) & (usize(0) - align)
+    next_off := (aligned - base) + size
+    if next_off > this.limit {
+      return smart_err::arena_full
+    }
+    this.offset = next_off
+    this.allocs += 1
+    return pointer(aligned)
+  }
+
+  fn free(this : mut self, ptr : pointer, size : usize, align : usize) : error {
+    this.frees += 1
+    return error(0)
+  }
+}
+
+class point {
+  x : i32
+  y : i32
+
+  fn sum(this : self) : i32 {
+    return this.x + this.y
+  }
+
+  fn scale(this : mut self, k : i32) {
+    this.x = this.x * k
+    this.y = this.y * k
+  }
+}
+
+class noisy {
+  id : i32
+
+  dtor(this : mut self) {
+    drops = drops * 10 + this.id
+  }
+}
+
+fn read_unique(u : unique point) : i32 {
+  return u.x * 10 + u.y
+}
+
+fn make_scaled(a : mut arena, x : i32, y : i32, k : i32) : variant(unique point, error) {
+  with allocator = a {
+    r : mut = unique(point, {x, y})
+    if r is unique point {
+      r.scale(k)
+      return move r
+    } else {
+      return r
+    }
+  }
+}
+
+fn uniques(a : mut arena) : i32 {
+  with allocator = a {
+    u : mut unique point = unique(point, {3, 4}) or return -1
+    if u.sum() != 7 { return -2 }
+    u.x = 10
+    u.scale(2)
+    if u.x != 20 || u.y != 8 { return -3 }
+    p := u.get()
+    if p.x != 20 { return -4 }
+    if read_unique(u) != 208 { return -5 }
+    v := move u
+    if v.sum() != 28 { return -6 }
+  }
+  return 0
+}
+
+fn shareds(a : mut arena) : i32 {
+  with allocator = a {
+    s := shared(point, {1, 2}) or return -1
+    if s.strong_count() != u64(1) { return -2 }
+    do {
+      t := s.clone()
+      if s.strong_count() != u64(2) || t.y != 2 { return -3 }
+    }
+    if s.strong_count() != u64(1) { return -4 }
+    return s.sum()
+  }
+}
+
+fn drops_payload(a : mut arena) : i32 {
+  with allocator = a {
+    do {
+      u := unique(noisy, {1}) or return -1
+      s := shared(noisy, {2}) or return -2
+      s2 := s.clone()
+    }
+  }
+  return drops
+}
+
+fn out_of_memory(a : mut arena) : i32 {
+  a.limit = a.offset
+  with allocator = a {
+    r := unique(noisy, {7})
+    if r is error {
+      return drops
+    }
+  }
+  return -1
+}
+
+test "unique: fields, methods, get, moves" {
+  a : mut arena = {}
+  assert(uniques(a) == 0)
+  assert(a.allocs == 1 && a.frees == 1)
+  r := make_scaled(a, 2, 3, 5)
+  assert(r is unique point)
+  assert(a.allocs == 2)
+}
+
+test "shared: clone and strong count" {
+  a : mut arena = {}
+  assert(shareds(a) == 3)
+  assert(a.allocs == 1 && a.frees == 1)
+}
+
+test "payload destructors and out of memory" {
+  a : mut arena = {}
+  drops = 0
+  assert(drops_payload(a) == 21)
+  assert(a.allocs == 2 && a.frees == 2)
+  drops = 0
+  assert(out_of_memory(a) == 7)
+  assert(a.allocs == 2)
+}

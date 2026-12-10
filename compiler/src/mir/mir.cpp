@@ -6,6 +6,8 @@
 
 #include "mir.hpp"
 
+#include "ta/format_v0.h"
+
 #include <charconv>
 #include <sstream>
 #include <string_view>
@@ -172,6 +174,19 @@ private:
     uint32_t cur = place_type(b_, sema_, place{p.base, p.index, {}});
     for (const auto &pe : p.proj) {
       if (pe.type_id >= sema_.types.size()) return fail(err, "projection with invalid type");
+      if (pe.kind == proj_kind::deref) {
+        const auto &rt = sema_.types[cur];
+        const bool through = rt.kind == sem_type_kind::ref_t || rt.kind == sem_type_kind::unique_t ||
+                             rt.kind == sem_type_kind::shared_t;
+        if (!through || rt.elem_type_id != pe.type_id) return fail(err, "deref of " + tname(cur) + " to " + tname(pe.type_id));
+      }
+      if (pe.kind == proj_kind::dyn_field) {
+        const auto &rt = sema_.types[cur];
+        if (rt.kind != sem_type_kind::runtime_iface_t || rt.runtime_iface_idx != pe.a || pe.a >= sema_.ifaces.size() ||
+            pe.c >= sema_.ifaces[pe.a].fields.size() || sema_.ifaces[pe.a].fields[pe.c].type_id != pe.type_id) {
+          return fail(err, "dyn_field of " + tname(cur));
+        }
+      }
       if (pe.kind == proj_kind::downcast) {
         const auto &vt = sema_.types[cur];
         if (vt.kind != sem_type_kind::variant_t || pe.a >= vt.variant_alts.size() || vt.variant_alts[pe.a] != pe.type_id) {
@@ -229,10 +244,60 @@ private:
       case rvalue_kind::cast:
         if (rv.ops.size() != 1) return fail(err, "cast needs one operand");
         return true;
+      case rvalue_kind::make_runtime: {
+        const auto &rt = sema_.types[rv.type_id];
+        if (rt.kind != sem_type_kind::runtime_iface_t || rt.runtime_iface_idx != rv.aux2) return fail(err, "make_runtime type");
+        if (rv.ops.size() != 1) return fail(err, "make_runtime needs one operand");
+        const uint32_t ot = operand_type(b_, sema_, rv.ops[0]);
+        const auto &st = sema_.types[ot];
+        const bool borrow = rt.runtime_own == TA_OWN_BORROW || rt.runtime_own == TA_OWN_MUT_BORROW;
+        if (st.kind == sem_type_kind::class_t) {
+          if (!borrow || rv.ops[0].kind == operand_kind::constant || rv.aux != ot) {
+            return fail(err, "make_runtime of a class needs its place");
+          }
+        } else if (st.kind == sem_type_kind::runtime_iface_t) {
+          if (rv.aux != UINT32_MAX || !(borrow || st.runtime_own == rt.runtime_own)) return fail(err, "make_runtime of " + tname(ot));
+        } else if (st.kind == sem_type_kind::ref_t || st.kind == sem_type_kind::unique_t || st.kind == sem_type_kind::shared_t) {
+          if (rv.aux != st.elem_type_id) return fail(err, "make_runtime witness class");
+          if (!borrow && !((st.kind == sem_type_kind::unique_t && rt.runtime_own == TA_OWN_UNIQUE) ||
+                           (st.kind == sem_type_kind::shared_t && rt.runtime_own == TA_OWN_SHARED))) {
+            return fail(err, "make_runtime of " + tname(ot) + " as " + tname(rv.type_id));
+          }
+        } else {
+          return fail(err, "make_runtime of " + tname(ot));
+        }
+        return true;
+      }
+      case rvalue_kind::intrinsic: {
+        const auto id = static_cast<intrinsic_id>(rv.aux);
+        if (id != intrinsic_id::shared_clone && id != intrinsic_id::strong_count) {
+          return fail(err, "intrinsic " + std::to_string(rv.aux) + " is not an rvalue");
+        }
+        if (rv.ops.size() != 1) return fail(err, std::string(intrinsic_name(id)) + " needs one operand");
+        const uint32_t ot = operand_type(b_, sema_, rv.ops[0]);
+        const auto &st = sema_.types[ot];
+        if (st.kind != sem_type_kind::shared_t &&
+            !(st.kind == sem_type_kind::runtime_iface_t && st.runtime_own == TA_OWN_SHARED)) {
+          return fail(err, std::string(intrinsic_name(id)) + " of " + tname(ot));
+        }
+        if (id == intrinsic_id::shared_clone && rv.type_id != ot) return fail(err, "shared_clone has wrong result type");
+        if (id == intrinsic_id::strong_count && sema_.types[rv.type_id].kind != sem_type_kind::u64) {
+          return fail(err, "strong_count has wrong result type");
+        }
+        return true;
+      }
       case rvalue_kind::aggregate: {
         const auto &t = sema_.types[rv.type_id];
         if (t.kind == sem_type_kind::tuple_t || t.kind == sem_type_kind::class_t) {
           if (rv.ops.size() != t.fields.size()) return fail(err, "aggregate " + t.name + ": field count");
+          if ((rv.ak == aggregate_kind::lambda) != (t.kind == sem_type_kind::class_t && t.is_lambda_class)) {
+            return fail(err, "aggregate " + t.name + ": lambda kind");
+          }
+          for (size_t i = 0; i < rv.ops.size(); ++i) {
+            if (t.kind == sem_type_kind::class_t && t.fields[i].is_ref_capture && rv.ops[i].kind == operand_kind::constant) {
+              return fail(err, "aggregate " + t.name + ": reference capture " + std::to_string(i) + " needs a place");
+            }
+          }
           for (size_t i = 0; i < rv.ops.size(); ++i) {
             if (operand_type(b_, sema_, rv.ops[i]) != t.fields[i].type_id) {
               return fail(err, "aggregate " + t.name + ": field " + std::to_string(i) + " type");
@@ -333,6 +398,54 @@ private:
           if (!check_operand(a, err)) return false;
         }
         if (!check_place(t.dest, err)) return false;
+        if (t.ck == callee_kind::virtual_) {
+          if (!check_operand(t.callee, err)) return false;
+          const auto &rt = sema_.types[operand_type(b_, sema_, t.callee)];
+          if (rt.kind != sem_type_kind::runtime_iface_t || rt.runtime_iface_idx != t.iface || t.iface >= sema_.ifaces.size() ||
+              t.method >= sema_.ifaces[t.iface].methods.size()) {
+            return fail(err, "virtual call receiver");
+          }
+          const auto &m = sema_.ifaces[t.iface].methods[t.method];
+          if (m.param_types.size() != t.args.size()) return fail(err, "virtual call of " + m.name + ": argument count");
+          for (size_t i = 0; i < t.args.size(); ++i) {
+            if (operand_type(b_, sema_, t.args[i]) != m.param_types[i]) {
+              return fail(err, "virtual call of " + m.name + ": argument " + std::to_string(i) + " type");
+            }
+            const bool by_ptr = iface_param_passed_by_ptr(m.param_is_mut[i], m.param_is_copy[i], m.param_is_move[i],
+                                                          sema_.types[m.param_types[i]]);
+            if (by_ptr && t.args[i].kind == operand_kind::constant) {
+              return fail(err, "virtual call of " + m.name + ": argument " + std::to_string(i) + " must be a place");
+            }
+          }
+          if (place_type(b_, sema_, t.dest) != m.ret_type) return fail(err, "virtual call of " + m.name + ": destination type");
+        }
+        if (t.ck == callee_kind::intrinsic) {
+          const auto id = static_cast<intrinsic_id>(t.fn);
+          if (id != intrinsic_id::make_unique && id != intrinsic_id::make_shared) {
+            return fail(err, "intrinsic " + std::to_string(t.fn) + " is not a call");
+          }
+          if (t.type_args.size() != 2 || t.type_args[0] >= sema_.types.size()) {
+            return fail(err, std::string(intrinsic_name(id)) + ": type arguments");
+          }
+          const uint32_t et = t.type_args[0];
+          const bool unit = sema_.types[et].kind == sem_type_kind::unit;
+          const bool with = t.type_args[1] != 0;
+          if (t.args.size() != (unit ? 0u : 1u) + (with ? 1u : 0u)) return fail(err, std::string(intrinsic_name(id)) + ": arguments");
+          if (!unit && operand_type(b_, sema_, t.args[0]) != et) return fail(err, std::string(intrinsic_name(id)) + ": initial value type");
+          if (with) {
+            uint32_t af = 0, ff = 0;
+            if (t.args.back().kind == operand_kind::constant ||
+                !allocator_fns(sema_, operand_type(b_, sema_, t.args.back()), af, ff)) {
+              return fail(err, std::string(intrinsic_name(id)) + ": allocator");
+            }
+          }
+          const auto &vt = sema_.types[place_type(b_, sema_, t.dest)];
+          const sem_type_kind ok = id == intrinsic_id::make_unique ? sem_type_kind::unique_t : sem_type_kind::shared_t;
+          if (vt.kind != sem_type_kind::variant_t || vt.variant_alts.size() != 2 || sema_.types[vt.variant_alts[0]].kind != ok ||
+              sema_.types[vt.variant_alts[0]].elem_type_id != et || sema_.types[vt.variant_alts[1]].kind != sem_type_kind::error_t) {
+            return fail(err, std::string(intrinsic_name(id)) + ": destination type");
+          }
+        }
         if (t.ck == callee_kind::direct) {
           if (t.fn >= sema_.functions.size()) return fail(err, "call of unknown function");
           const auto &f = sema_.functions[t.fn];
@@ -369,6 +482,35 @@ private:
 };
 
 } // namespace
+
+const char *intrinsic_name(intrinsic_id id) {
+  switch (id) {
+    case intrinsic_id::make_unique: return "make_unique";
+    case intrinsic_id::make_shared: return "make_shared";
+    case intrinsic_id::shared_clone: return "shared_clone";
+    case intrinsic_id::strong_count: return "strong_count";
+  }
+  return "?";
+}
+
+bool allocator_fns(const sema_result &sema, uint32_t class_tid, uint32_t &alloc_fn, uint32_t &free_fn) {
+  if (class_tid >= sema.types.size()) return false;
+  const std::string &cname = sema.types[class_tid].name;
+  bool have_alloc = false;
+  bool have_free = false;
+  for (uint32_t i = 0; i < sema.functions.size(); ++i) {
+    const auto &f = sema.functions[i];
+    if (f.params.empty() || f.params[0].type_id != class_tid || !f.params[0].is_this) continue;
+    if (f.source_name == cname + "::allocate") {
+      alloc_fn = i;
+      have_alloc = true;
+    } else if (f.source_name == cname + "::free") {
+      free_fn = i;
+      have_free = true;
+    }
+  }
+  return have_alloc && have_free;
+}
 
 bool validate(const sema_result &sema, const body &b, std::string &err) {
   validator v(sema, b);
@@ -555,19 +697,39 @@ private:
           os_ << " as " << tname(sema_.types[rv.type_id].variant_alts[rv.aux]);
         }
         os_ << " {";
-        operands_str(rv.ops);
+        for (size_t i = 0; i < rv.ops.size(); ++i) {
+          if (i) os_ << ", ";
+          const auto &at = sema_.types[rv.type_id];
+          if (at.kind == sem_type_kind::class_t && i < at.fields.size() && at.fields[i].is_ref_capture &&
+              rv.ops[i].kind != operand_kind::constant) {
+            os_ << "ref "; // a reference capture holds the address of the place
+            place_str(rv.ops[i].p);
+            continue;
+          }
+          operand_str(rv.ops[i]);
+        }
         os_ << "}";
         break;
       case rvalue_kind::make_runtime:
         os_ << "make_runtime " << tname(rv.type_id) << "(";
-        operands_str(rv.ops);
+        if (rv.ops.size() == 1 && rv.ops[0].kind != operand_kind::constant &&
+            sema_.types[operand_type(b_, sema_, rv.ops[0])].kind == sem_type_kind::class_t) {
+          os_ << "ref "; // a class is borrowed by address
+          place_str(rv.ops[0].p);
+        } else {
+          operands_str(rv.ops);
+        }
         os_ << ")";
         break;
       case rvalue_kind::error_slot: os_ << "error_slot " << sema_.errors[rv.aux].source_name; break;
       case rvalue_kind::link_id: os_ << "link_id #" << rv.aux; break;
       case rvalue_kind::size_of: os_ << "size_of " << tname(rv.aux); break;
       case rvalue_kind::align_of: os_ << "align_of " << tname(rv.aux); break;
-      case rvalue_kind::intrinsic: os_ << "intrinsic #" << rv.aux << "("; operands_str(rv.ops); os_ << ")"; break;
+      case rvalue_kind::intrinsic:
+        os_ << intrinsic_name(static_cast<intrinsic_id>(rv.aux)) << "(";
+        operands_str(rv.ops);
+        os_ << ")";
+        break;
     }
   }
 
@@ -605,10 +767,19 @@ private:
         switch (t.ck) {
           case callee_kind::direct: os_ << sema_.functions[t.fn].source_name; break;
           case callee_kind::fn_ptr: os_ << "fn_ptr "; operand_str(t.callee); break;
-          case callee_kind::virtual_: os_ << "virtual #" << t.iface << "." << t.method; break;
-          case callee_kind::intrinsic: os_ << "intrinsic #" << t.fn; break;
+          case callee_kind::virtual_:
+            os_ << "virtual " << sema_.ifaces[t.iface].name << "::" << sema_.ifaces[t.iface].methods[t.method].name;
+            break;
+          case callee_kind::intrinsic:
+            os_ << intrinsic_name(static_cast<intrinsic_id>(t.fn));
+            if (!t.type_args.empty()) os_ << "<" << tname(t.type_args[0]) << ">";
+            break;
         }
         os_ << "(";
+        if (t.ck == callee_kind::virtual_) {
+          operand_str(t.callee); // the receiver
+          if (!t.args.empty()) os_ << ", ";
+        }
         for (size_t i = 0; i < t.args.size(); ++i) {
           if (i) os_ << ", ";
           // An argument for a parameter passed by pointer is borrowed for the call.
@@ -621,6 +792,19 @@ private:
               place_str(t.args[i].p);
               continue;
             }
+          }
+          if (t.ck == callee_kind::virtual_ && t.args[i].kind != operand_kind::constant) {
+            const auto &m = sema_.ifaces[t.iface].methods[t.method];
+            if (iface_param_passed_by_ptr(m.param_is_mut[i], m.param_is_copy[i], m.param_is_move[i], sema_.types[m.param_types[i]])) {
+              os_ << (m.param_is_mut[i] ? "ref mut " : "ref ");
+              place_str(t.args[i].p);
+              continue;
+            }
+          }
+          if (t.ck == callee_kind::intrinsic && t.type_args.size() == 2 && t.type_args[1] != 0 && i + 1 == t.args.size()) {
+            os_ << "ref mut "; // the allocator, by address
+            place_str(t.args[i].p);
+            continue;
           }
           operand_str(t.args[i]);
         }

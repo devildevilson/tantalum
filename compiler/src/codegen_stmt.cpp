@@ -239,12 +239,8 @@ LLVMValueRef llvm_emitter::emit_lvalue_ptr(const expr *e, uint32_t &out_tid) {
     if (ei.is_runtime_field) {
       LLVMValueRef dptr = nullptr, wptr = nullptr;
       if (!emit_runtime_data_and_wit(e->lhs.get(), dptr, wptr)) return nullptr;
-      LLVMTypeRef i64_ty = LLVMInt64TypeInContext(ctx_);
-      LLVMValueRef off_pos = LLVMConstInt(i64_ty, 32u + 8u * ei.field_index, 0);
-      LLVMValueRef off_slot = LLVMBuildGEP2(builder_, LLVMInt8TypeInContext(ctx_), wptr, &off_pos, 1, "rf.off.p");
-      LLVMValueRef byte_off = LLVMBuildLoad2(builder_, i64_ty, off_slot, "rf.off");
       out_tid = ei.type_id;
-      LLVMValueRef rptr = LLVMBuildGEP2(builder_, LLVMInt8TypeInContext(ctx_), dptr, &byte_off, 1, "rf.ptr");
+      LLVMValueRef rptr = runtime_field_ptr(dptr, wptr, ei.field_index);
       if (sema_.types[out_tid].kind == sem_type_kind::ref_t) {
         out_tid = sema_.types[out_tid].elem_type_id;
         return LLVMBuildLoad2(builder_, ptr_type(), rptr, "rf.ref");

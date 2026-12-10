@@ -769,13 +769,18 @@ LLVMValueRef llvm_emitter::lookup_witness(uint32_t class_tid, uint32_t iface_idx
 
 bool llvm_emitter::emit_runtime_data_and_wit(const expr *rt_e, LLVMValueRef &out_data, LLVMValueRef &out_wit) {
   uint32_t rtid = cur_einfo_->at(rt_e).type_id;
-  const auto &rt = sema_.types[rtid];
   LLVMValueRef rv = emit_expr(rt_e);
   if (!rv) return false;
+  runtime_data_and_wit(rv, rtid, out_data, out_wit);
+  return true;
+}
+
+void llvm_emitter::runtime_data_and_wit(LLVMValueRef rv, uint32_t rtid, LLVMValueRef &out_data, LLVMValueRef &out_wit) {
+  const auto &rt = sema_.types[rtid];
   if (rt.runtime_own == TA_OWN_UNIQUE) {
     out_data = LLVMBuildExtractValue(builder_, rv, 0, "rt.data");
     out_wit  = LLVMBuildExtractValue(builder_, rv, 1, "rt.wit");
-    return true;
+    return;
   }
   if (rt.runtime_own == TA_OWN_SHARED) {
     LLVMValueRef blk = LLVMBuildExtractValue(builder_, rv, 0, "rt.blk");
@@ -787,90 +792,104 @@ bool llvm_emitter::emit_runtime_data_and_wit(const expr *rt_e, LLVMValueRef &out
     LLVMValueRef poff32 = LLVMBuildLoad2(builder_, i32_ty, pslot, "rt.poff32");
     LLVMValueRef poff64 = LLVMBuildZExt(builder_, poff32, i64_ty, "rt.poff64");
     out_data = LLVMBuildGEP2(builder_, LLVMInt8TypeInContext(ctx_), blk, &poff64, 1, "rt.data");
-    return true;
+    return;
   }
   // TA_OWN_BORROW / TA_OWN_MUT_BORROW
   out_data = LLVMBuildExtractValue(builder_, rv, 0, "rt.data");
   out_wit  = LLVMBuildExtractValue(builder_, rv, 1, "rt.wit");
-  return true;
+}
+
+LLVMValueRef llvm_emitter::pack_runtime(LLVMValueRef a, LLVMValueRef b) {
+  LLVMValueRef v = LLVMGetUndef(unique_struct_type());
+  v = LLVMBuildInsertValue(builder_, v, a, 0, "rt.f0");
+  v = LLVMBuildInsertValue(builder_, v, b, 1, "rt.f1");
+  return v;
+}
+
+LLVMValueRef llvm_emitter::make_runtime_value(LLVMValueRef src, uint32_t actual_tid, uint32_t target_tid) {
+  const auto &at = sema_.types[actual_tid];
+  const auto &et = sema_.types[target_tid];
+  const uint32_t ti = et.runtime_iface_idx;
+  const uint8_t town = et.runtime_own;
+  if (town == TA_OWN_BORROW || town == TA_OWN_MUT_BORROW) {
+    if (at.kind == sem_type_kind::class_t) return pack_runtime(src, lookup_witness(actual_tid, ti));
+    if (at.kind == sem_type_kind::ref_t) return pack_runtime(src, lookup_witness(at.elem_type_id, ti));
+    if (at.kind == sem_type_kind::unique_t) {
+      return pack_runtime(LLVMBuildExtractValue(builder_, src, 0, "u.p"), lookup_witness(at.elem_type_id, ti));
+    }
+    if (at.kind == sem_type_kind::shared_t) {
+      LLVMValueRef off_v = LLVMConstInt(LLVMInt64TypeInContext(ctx_), at.shared_payload_off, 0);
+      LLVMValueRef dptr = LLVMBuildGEP2(builder_, LLVMInt8TypeInContext(ctx_), src, &off_v, 1, "s.p");
+      return pack_runtime(dptr, lookup_witness(at.elem_type_id, ti));
+    }
+    if (at.kind == sem_type_kind::runtime_iface_t) {
+      LLVMValueRef dptr = nullptr, wptr = nullptr;
+      runtime_data_and_wit(src, actual_tid, dptr, wptr);
+      return pack_runtime(dptr, wptr);
+    }
+  }
+  if (town == TA_OWN_UNIQUE && at.kind == sem_type_kind::unique_t) {
+    return pack_runtime(LLVMBuildExtractValue(builder_, src, 0, "u.p"), lookup_witness(at.elem_type_id, ti));
+  }
+  if (town == TA_OWN_SHARED && at.kind == sem_type_kind::shared_t) {
+    return pack_runtime(src, lookup_witness(at.elem_type_id, ti));
+  }
+  return src; // a `runtime` value of the same ownership: the witness prefix is reused
+}
+
+LLVMValueRef llvm_emitter::emit_virtual_call(LLVMValueRef dptr, LLVMValueRef wptr, uint32_t iface, uint32_t method,
+                                             const std::vector<LLVMValueRef> &rest, const std::vector<bool> &by_ptr) {
+  const auto &meth = sema_.ifaces[iface].methods[method];
+  std::vector<LLVMValueRef> args;
+  std::vector<LLVMTypeRef> ptypes;
+  args.push_back(dptr);
+  ptypes.push_back(ptr_type());
+  for (size_t k = 0; k < rest.size(); ++k) {
+    ptypes.push_back(by_ptr[k] ? ptr_type() : llvm_types_[meth.param_types[k]]);
+    args.push_back(rest[k]);
+  }
+  LLVMTypeRef i64_ty = LLVMInt64TypeInContext(ctx_);
+  LLVMValueRef off24 = LLVMConstInt(i64_ty, 24u, 0);
+  LLVMValueRef moff_p = LLVMBuildGEP2(builder_, LLVMInt8TypeInContext(ctx_), wptr, &off24, 1, "rm.moff.p");
+  LLVMValueRef m_base = LLVMBuildLoad2(builder_, i64_ty, moff_p, "rm.mbase");
+  LLVMValueRef m_pos = LLVMBuildAdd(builder_, m_base, LLVMConstInt(i64_ty, 8u * method, 0), "rm.pos");
+  LLVMValueRef m_slot = LLVMBuildGEP2(builder_, LLVMInt8TypeInContext(ctx_), wptr, &m_pos, 1, "rm.slot");
+  LLVMValueRef fn_ptr = LLVMBuildLoad2(builder_, ptr_type(), m_slot, "rm.fn");
+  abi_slot_desc rabi = compute_std_ret_abi(meth.ret_type);
+  LLVMTypeRef fty = LLVMFunctionType(abi_ret_llvm_type(rabi), ptypes.data(), static_cast<unsigned>(ptypes.size()), 0);
+  const char *res_name = (sema_.types[meth.ret_type].kind == sem_type_kind::unit) ? "" : "rcall";
+  LLVMValueRef call_ret = LLVMBuildCall2(builder_, fty, fn_ptr, args.data(), static_cast<unsigned>(args.size()), res_name);
+  return uncoerce_abi_ret(call_ret, meth.ret_type, rabi);
+}
+
+LLVMValueRef llvm_emitter::runtime_field_ptr(LLVMValueRef dptr, LLVMValueRef wptr, uint32_t field_index) {
+  LLVMTypeRef i64_ty = LLVMInt64TypeInContext(ctx_);
+  LLVMValueRef off_pos = LLVMConstInt(i64_ty, 32u + 8u * field_index, 0);
+  LLVMValueRef off_slot = LLVMBuildGEP2(builder_, LLVMInt8TypeInContext(ctx_), wptr, &off_pos, 1, "rf.off.p");
+  LLVMValueRef byte_off = LLVMBuildLoad2(builder_, i64_ty, off_slot, "rf.off");
+  return LLVMBuildGEP2(builder_, LLVMInt8TypeInContext(ctx_), dptr, &byte_off, 1, "rf.ptr");
 }
 
 
 LLVMValueRef llvm_emitter::emit_coerce_to_runtime(const expr *src_e, uint32_t actual_tid, uint32_t target_tid) {
   if (actual_tid == target_tid) return emit_expr(src_e);
   const auto &at = sema_.types[actual_tid];
-  const auto &et = sema_.types[target_tid];
-  uint32_t ti = et.runtime_iface_idx;
-  uint8_t town = et.runtime_own;
-
-  auto pack2 = [&](LLVMValueRef a, LLVMValueRef b) -> LLVMValueRef {
-    LLVMValueRef v = LLVMGetUndef(unique_struct_type());
-    v = LLVMBuildInsertValue(builder_, v, a, 0, "rt.f0");
-    v = LLVMBuildInsertValue(builder_, v, b, 1, "rt.f1");
-    return v;
-  };
-
-  if (town == TA_OWN_BORROW || town == TA_OWN_MUT_BORROW) {
-    if (at.kind == sem_type_kind::class_t) {
-      uint32_t ltid = 0;
-      LLVMValueRef dptr = emit_lvalue_ptr(src_e, ltid);
-      if (!dptr) {
-        LLVMValueRef oval = emit_expr(src_e);
-        if (!oval) return nullptr;
-        dptr = create_entry_alloca(actual_tid, "rt.tmp");
-        LLVMBuildStore(builder_, oval, dptr);
-      }
-      return pack2(dptr, lookup_witness(actual_tid, ti));
+  const uint8_t town = sema_.types[target_tid].runtime_own;
+  if ((town == TA_OWN_BORROW || town == TA_OWN_MUT_BORROW) && at.kind == sem_type_kind::class_t) {
+    // A class is borrowed by address: its own place, or a temporary holding its value.
+    uint32_t ltid = 0;
+    LLVMValueRef dptr = emit_lvalue_ptr(src_e, ltid);
+    if (!dptr) {
+      LLVMValueRef oval = emit_expr(src_e);
+      if (!oval) return nullptr;
+      dptr = create_entry_alloca(actual_tid, "rt.tmp");
+      LLVMBuildStore(builder_, oval, dptr);
     }
-    if (at.kind == sem_type_kind::ref_t) {
-      LLVMValueRef rptr = emit_expr(src_e);
-      if (!rptr) return nullptr;
-      return pack2(rptr, lookup_witness(at.elem_type_id, ti));
-    }
-    if (at.kind == sem_type_kind::unique_t) {
-      LLVMValueRef uval = emit_expr(src_e);
-      if (!uval) return nullptr;
-      return pack2(LLVMBuildExtractValue(builder_, uval, 0, "u.p"),
-                   lookup_witness(at.elem_type_id, ti));
-    }
-    if (at.kind == sem_type_kind::shared_t) {
-      LLVMValueRef blk = emit_expr(src_e);
-      if (!blk) return nullptr;
-      LLVMValueRef off_v = LLVMConstInt(LLVMInt64TypeInContext(ctx_), at.shared_payload_off, 0);
-      LLVMValueRef dptr = LLVMBuildGEP2(builder_, LLVMInt8TypeInContext(ctx_), blk, &off_v, 1, "s.p");
-      return pack2(dptr, lookup_witness(at.elem_type_id, ti));
-    }
-    if (at.kind == sem_type_kind::runtime_iface_t) {
-      LLVMValueRef dptr = nullptr, wptr = nullptr;
-      if (!emit_runtime_data_and_wit(src_e, dptr, wptr)) return nullptr;
-      return pack2(dptr, wptr);
-    }
+    return make_runtime_value(dptr, actual_tid, target_tid);
   }
-
-  if (town == TA_OWN_UNIQUE) {
-    if (at.kind == sem_type_kind::unique_t) {
-      LLVMValueRef uval = emit_expr(src_e);
-      if (!uval) return nullptr;
-      return pack2(LLVMBuildExtractValue(builder_, uval, 0, "u.p"),
-                   lookup_witness(at.elem_type_id, ti));
-    }
-    if (at.kind == sem_type_kind::runtime_iface_t && at.runtime_own == TA_OWN_UNIQUE) {
-      return emit_expr(src_e); // prefix witness reuse
-    }
-  }
-
-  if (town == TA_OWN_SHARED) {
-    if (at.kind == sem_type_kind::shared_t) {
-      LLVMValueRef blk = emit_expr(src_e);
-      if (!blk) return nullptr;
-      return pack2(blk, lookup_witness(at.elem_type_id, ti));
-    }
-    if (at.kind == sem_type_kind::runtime_iface_t && at.runtime_own == TA_OWN_SHARED) {
-      return emit_expr(src_e); // prefix witness reuse
-    }
-  }
-
-  return emit_expr(src_e);
+  LLVMValueRef v = emit_expr(src_e);
+  if (!v) return nullptr;
+  return make_runtime_value(v, actual_tid, target_tid);
 }
 
 

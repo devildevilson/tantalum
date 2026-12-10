@@ -1,0 +1,233 @@
+fn boxed(_1 : pool [by pointer]) : i32 {
+  let mut _2 : unique point  // u
+  let mut _3 : variant(unique point,error)
+  let mut _4 : point
+  let mut _5 : u32
+  let mut _6 : bool
+  let _7 : error  // err
+  let mut _8 : bool  // drop flag
+
+  bb0: {
+    storage_live(_2)
+    _4 = aggregate point {const 1 : i32, const 2 : i32}
+    _3 = call make_unique<point>(move _4, ref mut _1) -> bb1
+  }
+
+  bb1: {
+    _5 = discriminant(_3)
+    _6 = eq(copy _5, const 1 : u32)
+    switch_int(copy _6) [0 -> bb2] otherwise bb3
+  }
+
+  bb2: {
+    _2 = move (_3 as unique point)
+    goto bb4
+  }
+
+  bb3: {
+    storage_live(_7)
+    _7 = copy (_3 as error)
+    _0 = const -1 : i32
+    storage_dead(_7)
+    storage_dead(_2)
+    return
+  }
+
+  bb4: {
+    _8 = const true : bool
+    (*_2).0 = const 5 : i32
+    _0 = call point::sum(ref (*_2)) -> bb5
+  }
+
+  bb5: {
+    switch_int(copy _8) [0 -> bb7] otherwise bb6
+  }
+
+  bb6: {
+    _8 = const false : bool
+    drop(_2) -> bb7
+  }
+
+  bb7: {
+    storage_dead(_2)
+    return
+  }
+}
+
+fn counted(_1 : pool [by pointer]) : u64 {
+  let _2 : shared point  // s
+  let mut _3 : variant(shared point,error)
+  let mut _4 : point
+  let mut _5 : u32
+  let mut _6 : bool
+  let _7 : error  // err
+  let mut _8 : bool  // drop flag
+  let _9 : shared point  // t
+  let mut _10 : bool  // drop flag
+
+  bb0: {
+    storage_live(_2)
+    _4 = aggregate point {const 1 : i32, const 2 : i32}
+    _3 = call make_shared<point>(move _4, ref mut _1) -> bb1
+  }
+
+  bb1: {
+    _5 = discriminant(_3)
+    _6 = eq(copy _5, const 1 : u32)
+    switch_int(copy _6) [0 -> bb2] otherwise bb3
+  }
+
+  bb2: {
+    _2 = move (_3 as shared point)
+    goto bb4
+  }
+
+  bb3: {
+    storage_live(_7)
+    _7 = copy (_3 as error)
+    _0 = const 0 : u64
+    storage_dead(_7)
+    storage_dead(_2)
+    return
+  }
+
+  bb4: {
+    _8 = const true : bool
+    storage_live(_9)
+    _9 = shared_clone(copy _2)
+    _10 = const true : bool
+    _0 = strong_count(copy _9)
+    switch_int(copy _10) [0 -> bb6] otherwise bb5
+  }
+
+  bb5: {
+    _10 = const false : bool
+    drop(_9) -> bb6
+  }
+
+  bb6: {
+    switch_int(copy _8) [0 -> bb8] otherwise bb7
+  }
+
+  bb7: {
+    _8 = const false : bool
+    drop(_2) -> bb8
+  }
+
+  bb8: {
+    storage_dead(_9)
+    storage_dead(_2)
+    return
+  }
+}
+
+fn captures(_1 : i32) : i32 {
+  let mut _2 : i32  // total
+  let _3 : __lambda_0  // add
+  let mut _4 : void
+
+  bb0: {
+    storage_live(_2)
+    _2 = const 0 : i32
+    storage_live(_3)
+    _3 = aggregate __lambda_0 {ref _2, copy _1}
+    _4 = call __lambda_0::operator()(ref _3, const 1 : i32) -> bb1
+  }
+
+  bb1: {
+    _0 = copy _2
+    storage_dead(_3)
+    storage_dead(_2)
+    return
+  }
+}
+
+fn call_functor(_1 : adder [by pointer]) : i32 {
+
+  bb0: {
+    _0 = call adder::operator()(ref _1, const 2 : i32) -> bb1
+  }
+
+  bb1: {
+    return
+  }
+}
+
+fn via_runtime(_1 : runtime shape) : i32 {
+  let mut _2 : i32
+
+  bb0: {
+    _2 = call virtual shape::area(copy _1) -> bb1
+  }
+
+  bb1: {
+    _0 = add(copy _2, copy _1.dyn0)
+    return
+  }
+}
+
+fn borrow_square(_1 : square [by pointer]) : i32 {
+  let mut _2 : runtime shape
+
+  bb0: {
+    _2 = make_runtime runtime shape(ref _1)
+    _0 = call via_runtime(copy _2) -> bb1
+  }
+
+  bb1: {
+    return
+  }
+}
+
+fn pool::allocate(_1 : pool [by pointer], _2 : usize, _3 : usize) : variant(pointer,error) {
+  let mut _4 : error
+
+  bb0: {
+    _4 = error_slot call_err::full
+    _0 = aggregate variant(pointer,error) as error {copy _4}
+    return
+  }
+}
+
+fn pool::free(_1 : pool [by pointer], _2 : pointer, _3 : usize, _4 : usize) : error {
+
+  bb0: {
+    _0 = const 0 : error
+    return
+  }
+}
+
+fn point::sum(_1 : point [by pointer]) : i32 {
+
+  bb0: {
+    _0 = add(copy _1.0, copy _1.1)
+    return
+  }
+}
+
+fn square::area(_1 : square [by pointer]) : i32 {
+
+  bb0: {
+    _0 = mul(copy _1.0, copy _1.0)
+    return
+  }
+}
+
+fn adder::operator()(_1 : adder [by pointer], _2 : i32) : i32 {
+
+  bb0: {
+    _0 = add(copy _1.0, copy _2)
+    return
+  }
+}
+
+fn __lambda_0::operator()(_1 : __lambda_0 [by pointer], _2 : i32) : void {
+  let mut _3 : i32
+
+  bb0: {
+    _3 = add(copy _2, copy _1.1)
+    _1.0 = add(copy _1.0, copy _3)
+    return
+  }
+}
+

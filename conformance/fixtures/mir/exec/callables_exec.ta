@@ -1,0 +1,249 @@
+// SPDX-FileCopyrightText: 2026 Tantalum Project Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+module mir_callables_exec
+
+error call_err {
+  arena_full
+}
+
+static drops : mut i32 = 0
+
+class arena {
+  buf : array(u8, 512)
+  offset : usize = 0
+  allocs : i32 = 0
+  frees : i32 = 0
+
+  fn allocate(this : mut self, size : usize, align : usize) : variant(pointer, error) {
+    v := this.buf.view_mut()
+    base := usize(v.ptr)
+    cur := base + this.offset
+    mask := align - 1
+    aligned := (cur + mask) & (usize(0) - align)
+    next_off := (aligned - base) + size
+    if next_off > 512 {
+      return call_err::arena_full
+    }
+    this.offset = next_off
+    this.allocs += 1
+    return pointer(aligned)
+  }
+
+  fn free(this : mut self, ptr : pointer, size : usize, align : usize) : error {
+    this.frees += 1
+    return error(0)
+  }
+}
+
+fn twice(x : i32) : i32 {
+  return x * 2
+}
+
+fn apply(f : fn(i32) : i32, x : i32) : i32 {
+  return f(x)
+}
+
+fn apply_mut(f : mut fn(i32) : i32, a : i32, b : i32) : i32 {
+  _ := f(a)
+  return f(b)
+}
+
+fn apply_rt(cb : runtime fn(i32) : i32, x : i32) : i32 {
+  return cb(x)
+}
+
+fn tick(cb : runtime mut fn() : i32) : i32 {
+  return cb() + cb()
+}
+
+fn global_seq [mut seq : i32 = 10] () : i32 {
+  seq += 1
+  return seq
+}
+
+class adder {
+  base : i32 = 0
+
+  fn operator()(x : i32) : i32 {
+    return base + x
+  }
+}
+
+class counter {
+  total : mut i32 = 0
+
+  fn operator()(x : i32) : i32 {
+    total += x
+    return total
+  }
+}
+
+class token {
+  id : i32
+
+  dtor(this : mut self) {
+    drops = drops * 10 + this.id
+  }
+}
+
+interface shape {
+  tag : i32
+  fn area(this : self) : i32
+  fn grow(this : mut self, k : i32)
+}
+
+class square : shape {
+  side : i32
+  tag : i32
+
+  fn area(this : self) : i32 {
+    return this.side * this.side
+  }
+
+  fn grow(this : mut self, k : i32) {
+    this.side = this.side + k
+  }
+}
+
+class rect : shape {
+  w : i32
+  h : i32
+  tag : i32
+
+  fn area(this : self) : i32 {
+    return this.w * this.h
+  }
+
+  fn grow(this : mut self, k : i32) {
+    this.w = this.w + k
+  }
+
+  dtor(this : mut self) {
+    drops = drops * 10 + this.tag
+  }
+}
+
+fn area_of(s : runtime shape) : i32 {
+  return s.area() * 100 + s.tag
+}
+
+fn grow_it(s : runtime mut shape, k : i32) {
+  s.grow(k)
+}
+
+fn lambdas() : i32 {
+  k : i32 = 7
+  add_k := fn [k](x : i32) : i32 { return x + k }
+  if add_k(5) != 12 || add_k.k != 7 { return -1 }
+  step : mut = fn [mut n := 0](d : i32) : i32 {
+    n += d
+    return n
+  }
+  if step(3) != 3 || step(4) != 7 || step.n != 7 { return -2 }
+  p : i32 = 3
+  q : i32 = 5
+  lin := fn [=](x : i32) : i32 { return x * p + q }
+  if lin(4) != 17 { return -3 }
+  total : mut i32 = 0
+  push := fn [&total, k](x : i32) {
+    total += x + k
+  }
+  push(1)
+  push(2)
+  if total != 17 { return -4 }
+  all_ref := fn [&](x : i32) {
+    total += x * p
+  }
+  all_ref(10)
+  if total != 47 { return -5 }
+  if apply(add_k, 1) != 8 || apply(twice, 4) != 8 { return -6 }
+  return 0
+}
+
+fn moved_capture() : i32 {
+  drops = 0
+  do {
+    t : token = {5}
+    read_t := fn [move t]() : i32 {
+      return t.id
+    }
+    if read_t() != 5 || drops != 0 { return -1 }
+  }
+  return drops
+}
+
+fn functors() : i32 {
+  a : adder = {10}
+  if a(5) != 15 || apply(a, 6) != 16 { return -1 }
+  c : mut counter = {0}
+  if c(4) != 4 || apply_mut(c, 5, 7) != 16 || c.total != 16 { return -2 }
+  fn local_cnt [mut n : i32 = 0] () : i32 {
+    n += 1
+    return n
+  }
+  if local_cnt() != 1 || local_cnt() != 2 || local_cnt.n != 2 { return -3 }
+  global_seq.seq = 10
+  if global_seq() != 11 || global_seq.seq != 11 { return -4 }
+  return 0
+}
+
+fn runtime_callables() : i32 {
+  a : adder = {10}
+  k : i32 = 100
+  lam := fn [k](x : i32) : i32 { return x + k }
+  if apply_rt(twice, 5) != 10 || apply_rt(a, 5) != 15 || apply_rt(lam, 5) != 105 { return -1 }
+  cb : runtime fn(i32) : i32 = lam
+  if cb(1) != 101 { return -2 }
+  fn cnt [mut n : i32 = 0] () : i32 {
+    n += 1
+    return n
+  }
+  if tick(cnt) != 3 || cnt.n != 2 { return -3 }
+  return 0
+}
+
+fn interfaces() : i32 {
+  s : mut square = {3, 7}
+  r : rect = {2, 5, 4}
+  if area_of(s) != 907 || area_of(r) != 1004 { return -1 }
+  grow_it(s, 2)
+  if s.side != 5 { return -2 }
+  rs : runtime shape = s
+  if rs.tag != 7 || rs.area() != 25 { return -3 }
+  return 0
+}
+
+fn owned_interfaces(a : mut arena) : i32 {
+  drops = 0
+  with allocator = a {
+    u : mut unique runtime shape = unique(rect, {3, 4, 6}) or return -1
+    if area_of(u) != 1206 || u.tag != 6 { return -2 }
+    u.grow(1)
+    if u.area() != 16 { return -3 }
+    sh : shared runtime shape = shared(square, {2, 9}) or return -4
+    sh2 := sh.clone()
+    if sh.strong_count() != u64(2) || sh2.area() != 4 { return -5 }
+  }
+  return drops
+}
+
+test "lambdas and captures" {
+  assert(lambdas() == 0)
+  assert(moved_capture() == 5)
+}
+
+test "functors, local and global" {
+  assert(functors() == 0)
+}
+
+test "runtime callables" {
+  assert(runtime_callables() == 0)
+}
+
+test "interfaces: borrowed and owned" {
+  assert(interfaces() == 0)
+  a : mut arena = {}
+  assert(owned_interfaces(a) == 6)
+  assert(a.allocs == 2 && a.frees == 2)
+}
