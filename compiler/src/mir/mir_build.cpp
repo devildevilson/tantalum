@@ -31,6 +31,7 @@ struct module_ctx {
   std::unordered_map<std::string, uint32_t> fns;     // elf_symbol -> sema_result::functions
   std::unordered_map<std::string, uint32_t> statics; // global_sym -> sema_result::static_vars
   std::unordered_map<std::string, uint32_t> consts;  // global_sym -> sema_result::module_consts
+  std::unordered_map<std::string, uint32_t> errors;  // slot_symbol -> sema_result::errors
 };
 
 const char *expr_kind_name(expr_kind k) {
@@ -68,6 +69,7 @@ public:
     tid_bool_ = find_kind(sem_type_kind::bool_t);
     tid_unit_ = find_kind(sem_type_kind::unit);
     tid_usize_ = find_kind(sem_type_kind::usize);
+    tid_u32_ = find_kind(sem_type_kind::u32);
 
     source_loc fn_loc = fn_.body && !fn_.body->empty() ? fn_.body->front()->loc : source_loc{};
     if (fn_.is_copy || fn_.is_move || fn_.is_swap) throw unsupported{"special member", fn_loc};
@@ -85,7 +87,7 @@ public:
       std::string name = p.is_this ? std::string("this") : p.name;
       local_id l = new_local(p.type_id, local_kind::arg, name, p.is_mut, fn_loc);
       b_.locals[l].is_ref_param = param_passed_by_ptr(p, pt, fn_.is_copy, fn_.export_abi == "C");
-      scopes_.back().names.emplace_back(name, l);
+      scopes_.back().names.emplace_back(name, place::local(l));
     }
     b_.arg_count = static_cast<uint32_t>(fn_.params.size());
 
@@ -95,7 +97,7 @@ public:
       require_plain(fn_.ctor_class_tid, fn_loc);
       for (size_t fi = 0; fi < fn_.ctor_field_auto_default.size(); ++fi) {
         if (!fn_.ctor_field_auto_default[fi]) continue;
-        place p = place::local(lookup("this", fn_loc));
+        place p = lookup("this", fn_loc);
         push_field(p, static_cast<uint32_t>(fi), sema_.types[fn_.ctor_class_tid].fields[fi].type_id, fn_loc);
         operand v = field_default(fn_.ctor_class_tid, fi, fn_loc);
         assign(std::move(p), use_of(std::move(v)), fn_loc);
@@ -129,11 +131,12 @@ private:
   uint32_t tid_bool_ = UINT32_MAX;
   uint32_t tid_unit_ = UINT32_MAX;
   uint32_t tid_usize_ = UINT32_MAX;
+  uint32_t tid_u32_ = UINT32_MAX; // the type of a variant discriminant
   block_id cur_ = no_block;
   mutable std::unordered_map<uint32_t, bool> plain_cache_;
 
   struct scope {
-    std::vector<std::pair<std::string, local_id>> names;
+    std::vector<std::pair<std::string, place>> names; // a narrowed variant is a projection
     std::vector<local_id> storage; // user locals with storage_live in this scope
   };
   std::vector<scope> scopes_;
@@ -200,6 +203,15 @@ private:
           break;
         case sem_type_kind::ref_t:
           r = true; // a pointer; what is read through it is checked where it is read
+          break;
+        case sem_type_kind::unit:
+        case sem_type_kind::enum_t:
+        case sem_type_kind::pointer:
+          r = true;
+          break;
+        case sem_type_kind::variant_t:
+          r = true;
+          for (uint32_t a : t.variant_alts) r = r && is_plain(a);
           break;
         default:
           break;
@@ -356,7 +368,7 @@ private:
   // -------------------------------------------------------------------------
   // Scopes
 
-  local_id lookup(const std::string &name, source_loc loc) const {
+  place lookup(const std::string &name, source_loc loc) const {
     for (size_t si = scopes_.size(); si > 0; --si) {
       const auto &names = scopes_[si - 1].names;
       for (size_t i = names.size(); i > 0; --i) {
@@ -375,8 +387,11 @@ private:
     }
   }
 
-  void lower_block(const std::vector<stmt_ptr> &stmts) {
+  // A block in its own scope; `bind` names a place in it (a narrowed variant).
+  void lower_block(const std::vector<stmt_ptr> &stmts, const std::string &name = {},
+                   std::optional<place> bind = std::nullopt) {
     scopes_.emplace_back();
+    if (bind) scopes_.back().names.emplace_back(name, std::move(*bind));
     for (const auto &s : stmts) lower_stmt(s.get());
     if (!terminated()) {
       source_loc loc = stmts.empty() ? source_loc{} : stmts.back()->loc;
@@ -393,6 +408,7 @@ private:
   // the value it had at its own point of evaluation.
   bool has_call(const expr *e) const {
     if (!e) return false;
+    if (e->kind == expr_kind::or_else) return true; // its fallback may run any statement
     if (e->kind == expr_kind::call) {
       const auto &ei = info(e);
       if (!ei.is_scalar_cast && ei.builtin != expr_builtin_op::view_from_agg) return true;
@@ -418,9 +434,10 @@ private:
   std::optional<place> lower_place(const expr *e) {
     switch (e->kind) {
       case expr_kind::this_expr:
-        return place::local(lookup("this", e->loc));
+        return lookup("this", e->loc);
       case expr_kind::ident: {
         const auto &ei = info(e);
+        if (ei.is_error_slot) return std::nullopt; // a value read from its slot
         if (ei.is_static_var || ei.is_module_const) {
           const auto &table = ei.is_static_var ? mod_.statics : mod_.consts;
           auto it = table.find(ei.resolved_symbol);
@@ -435,13 +452,13 @@ private:
         if (ei.is_global_functor) throw unsupported{"global functor '" + e->text + "'", e->loc};
         if (ei.resolved_symbol == "__implicit_this_field") {
           if (ei.is_ref_capture_field) throw unsupported{"captured reference", e->loc};
-          place p = place::local(lookup("this", e->loc));
+          place p = lookup("this", e->loc);
           push_field(p, ei.field_index, ei.type_id, e->loc);
           return p;
         }
-        local_id l = lookup(e->text, e->loc);
-        if (b_.locals[l].type_id != ei.type_id) throw unsupported{"name with a converted type", e->loc};
-        return place::local(l);
+        place p = lookup(e->text, e->loc);
+        if (place_type(b_, sema_, p) != ei.type_id) throw unsupported{"name with a converted type", e->loc};
+        return p;
       }
       case expr_kind::field: {
         const auto &ei = info(e);
@@ -540,16 +557,19 @@ private:
   // -------------------------------------------------------------------------
   // Expressions
 
+  // A folded value, when it is of the expression's own type (sema also keeps the folded value
+  // of a constant initializer on a name converted to a wider type, such as a variant).
   std::optional<operand> constant_of(const expr_info &ei) const {
     const_value c;
     c.type_id = ei.type_id;
-    if (ei.is_const_bool) {
+    const sem_type_kind k = sema_.types[ei.type_id].kind;
+    if (ei.is_const_bool && k == sem_type_kind::bool_t) {
       c.kind = const_kind::bool_;
       c.b = ei.const_bool;
-    } else if (ei.is_const_int && is_scalar(ei.type_id)) {
+    } else if (ei.is_const_int && (is_int_type(k) || is_char_type(k) || k == sem_type_kind::enum_t)) {
       c.kind = const_kind::int_;
       c.i = ei.const_int;
-    } else if (ei.is_const_float) {
+    } else if (ei.is_const_float && is_float_type(k)) {
       c.kind = const_kind::float_;
       c.f = ei.const_float;
     } else {
@@ -610,6 +630,11 @@ private:
       assign(place::local(t), use_of(operand::copy_of(std::move(p))), e->loc);
       return operand::copy_of(place::local(t));
     }
+    if (wt.kind == sem_type_kind::variant_t) {
+      local_id t = new_temp(want, e->loc);
+      assign(place::local(t), wrap_variant(e, want), e->loc);
+      return operand::copy_of(place::local(t));
+    }
     if (ht.kind == sem_type_kind::tuple_t && wt.kind == sem_type_kind::tuple_t && ht.fields.size() == wt.fields.size()) {
       place p = place_or_temp(e);
       std::vector<operand> ops;
@@ -622,6 +647,201 @@ private:
       return aggregate_temp(aggregate_kind::tuple, want, std::move(ops), e->loc);
     }
     throw unsupported{"conversion " + ht.name + " -> " + wt.name, e->loc};
+  }
+
+  // -------------------------------------------------------------------------
+  // Variants
+
+  rvalue variant_rv(uint32_t vtid, uint32_t alt, std::optional<operand> payload) const {
+    rvalue rv;
+    rv.kind = rvalue_kind::aggregate;
+    rv.ak = aggregate_kind::variant;
+    rv.type_id = vtid;
+    rv.aux = alt;
+    if (payload) rv.ops.push_back(std::move(*payload));
+    return rv;
+  }
+
+  static std::optional<uint32_t> alt_index(const sem_type &vt, uint32_t tid) {
+    for (uint32_t i = 0; i < vt.variant_alts.size(); ++i) {
+      if (vt.variant_alts[i] == tid) return i;
+    }
+    return std::nullopt;
+  }
+
+  // `e` as an alternative of the variant `want`, chosen the way the AST code generator chooses:
+  // the alternative of `e`'s own type; a reference alternative (`ref mut T` -> `ref T`, a place
+  // `T` -> `ref T`); the alternative `e` refers to.
+  rvalue wrap_variant(const expr *e, uint32_t want) {
+    const auto &vt = sema_.types[want];
+    uint32_t have = info(e).type_id;
+    const auto &ht = sema_.types[have];
+    if (auto a = alt_index(vt, have)) {
+      if (ht.kind == sem_type_kind::unit) {
+        lower_effect(e);
+        return variant_rv(want, *a, std::nullopt);
+      }
+      return variant_rv(want, *a, lower_operand(e));
+    }
+    for (uint32_t i = 0; i < vt.variant_alts.size(); ++i) {
+      const auto &alt = sema_.types[vt.variant_alts[i]];
+      if (alt.kind != sem_type_kind::ref_t) continue;
+      if (ht.kind == sem_type_kind::ref_t && ht.elem_type_id == alt.elem_type_id) {
+        return variant_rv(want, i, lower_operand(e));
+      }
+      if (ht.kind != sem_type_kind::ref_t && have == alt.elem_type_id) {
+        local_id t = new_temp(vt.variant_alts[i], e->loc);
+        assign(place::local(t), ref_to(e, vt.variant_alts[i]), e->loc);
+        return variant_rv(want, i, operand::copy_of(place::local(t)));
+      }
+    }
+    if (ht.kind == sem_type_kind::ref_t) {
+      if (auto a = alt_index(vt, strip_ref(have))) return variant_rv(want, *a, coerce(e, strip_ref(have)));
+    }
+    throw unsupported{"conversion " + ht.name + " -> " + vt.name, e->loc};
+  }
+
+  rvalue discriminant_of(place p) const {
+    rvalue rv;
+    rv.kind = rvalue_kind::discriminant;
+    rv.type_id = tid_u32_;
+    rv.p = std::move(p);
+    return rv;
+  }
+
+  // The payload place of alternative `alt` of the variant at `p`.
+  place downcast(place p, uint32_t alt) const {
+    uint32_t vtid = place_type(b_, sema_, p);
+    projection_elem pe;
+    pe.kind = proj_kind::downcast;
+    pe.a = alt;
+    pe.type_id = sema_.types[vtid].variant_alts[alt];
+    p.proj.push_back(pe);
+    return p;
+  }
+
+  // A bool temporary: whether the variant at `p` holds alternative `alt`.
+  operand holds(const place &p, uint32_t alt, source_loc loc) {
+    local_id d = new_temp(tid_u32_, loc);
+    assign(place::local(d), discriminant_of(p), loc);
+    local_id c = new_temp(tid_bool_, loc);
+    assign(place::local(c), binary_rv(binop::eq, operand::copy_of(place::local(d)), int_const(tid_u32_, alt), tid_bool_),
+           loc);
+    return operand::copy_of(place::local(c));
+  }
+
+  void lower_is(const expr *e, const expr_info &ei, const place &dst) {
+    if (!ei.is_runtime_variant_is) {
+      const_value c;
+      c.kind = const_kind::bool_;
+      c.type_id = tid_bool_;
+      c.b = ei.const_bool;
+      assign(dst, use_of(operand::constant_of(std::move(c))), e->loc);
+      return;
+    }
+    uint32_t vtid = info(e->lhs.get()).type_id;
+    if (sema_.types[vtid].kind != sem_type_kind::variant_t) throw unsupported{"is on " + sema_.types[vtid].name, e->loc};
+    place p = place_or_temp(e->lhs.get());
+    local_id d = new_temp(tid_u32_, e->loc);
+    assign(place::local(d), discriminant_of(std::move(p)), e->loc);
+    assign(dst, binary_rv(binop::eq, operand::copy_of(place::local(d)), int_const(tid_u32_, ei.variant_alt_index), tid_bool_),
+           e->loc);
+  }
+
+  rvalue error_slot_rv(const std::string &sym, uint32_t tid, source_loc loc) const {
+    auto it = mod_.errors.find(sym);
+    if (it == mod_.errors.end()) throw unsupported{"unknown error", loc};
+    rvalue rv;
+    rv.kind = rvalue_kind::error_slot;
+    rv.type_id = tid;
+    rv.aux = it->second;
+    return rv;
+  }
+
+  // `src or ...`: the success payload, or on failure (`err` bound to the error) a return, a
+  // block yielding the value or leaving, or a fallback value.
+  void lower_or(const expr *e, const expr_info &ei, const place &dst) {
+    const uint32_t src_tid = ei.or_src_tid;
+    if (info(e->lhs.get()).type_id != src_tid) throw unsupported{"or source conversion", e->loc};
+    require_plain(src_tid, e->loc);
+    const bool unit_res = sema_.types[ei.type_id].kind == sem_type_kind::unit;
+    const bool bare = ei.or_src_is_bare_err;
+    std::optional<place> vp;
+    operand bare_v;
+    operand failed;
+    if (bare) {
+      bare_v = materialize(e->lhs.get());
+      local_id c = new_temp(tid_bool_, e->loc);
+      assign(place::local(c), binary_rv(binop::ne, bare_v, int_const(src_tid, 0), tid_bool_), e->loc);
+      failed = operand::copy_of(place::local(c));
+    } else {
+      vp = place_or_temp(e->lhs.get());
+      failed = holds(*vp, ei.or_err_alt, e->loc);
+    }
+    block_id ok_bb = new_block();
+    block_id err_bb = new_block();
+    block_id done = new_block();
+    branch(std::move(failed), err_bb, ok_bb, e->loc);
+
+    cur_ = ok_bb;
+    if (!bare && !unit_res) {
+      place pay = downcast(*vp, ei.or_ok_alt);
+      if (place_type(b_, sema_, pay) != ei.type_id) deref_all(pay);
+      if (place_type(b_, sema_, pay) != ei.type_id) throw unsupported{"or result conversion", e->loc};
+      assign(dst, use_of(operand::copy_of(std::move(pay))), e->loc);
+    }
+    goto_block(done, e->loc);
+
+    cur_ = err_bb;
+    scopes_.emplace_back();
+    const uint32_t err_tid = bare ? src_tid : sema_.types[src_tid].variant_alts[ei.or_err_alt];
+    std::optional<local_id> err_l;
+    if (!ei.or_src_is_void_opt) {
+      err_l = new_local(err_tid, local_kind::user, "err", false, e->loc);
+      storage(statement_kind::storage_live, *err_l, e->loc);
+      scopes_.back().storage.push_back(*err_l);
+      operand ev = bare ? bare_v : operand::copy_of(downcast(*vp, ei.or_err_alt));
+      assign(place::local(*err_l), use_of(std::move(ev)), e->loc);
+      scopes_.back().names.emplace_back("err", place::local(*err_l));
+    }
+    if (e->or_is_return) {
+      const uint32_t rt = fn_.ret_type_id;
+      if (e->rhs) {
+        coerce_into(e->rhs.get(), rt, place::local(return_local));
+      } else if (err_l) {
+        if (rt == err_tid) {
+          assign(place::local(return_local), use_of(operand::copy_of(place::local(*err_l))), e->loc);
+        } else if (auto a = alt_index(sema_.types[rt], err_tid); a && sema_.types[rt].kind == sem_type_kind::variant_t) {
+          assign(place::local(return_local), variant_rv(rt, *a, operand::copy_of(place::local(*err_l))), e->loc);
+        } else {
+          throw unsupported{"or return conversion", e->loc};
+        }
+      } else if (sema_.types[rt].kind != sem_type_kind::unit) {
+        throw unsupported{"or return without a value", e->loc};
+      }
+      if (!terminated()) {
+        exit_scopes(0, e->loc);
+        terminate_kind(terminator_kind::return_, e->loc);
+      }
+    } else if (e->or_is_block) {
+      const size_t n = e->or_body.size();
+      const size_t limit = ei.or_block_yield_expr ? n - 1 : n;
+      for (size_t k = 0; k < limit && !terminated(); ++k) lower_stmt(e->or_body[k].get());
+      if (!terminated()) {
+        if (ei.or_block_yield_expr && !unit_res) coerce_into(ei.or_block_yield_expr, ei.type_id, dst);
+        exit_scopes(scopes_.size() - 1, e->loc);
+        goto_block(done, e->loc);
+      }
+    } else {
+      if (unit_res) lower_effect(e->rhs.get());
+      else coerce_into(e->rhs.get(), ei.type_id, dst);
+      if (!terminated()) {
+        exit_scopes(scopes_.size() - 1, e->loc);
+        goto_block(done, e->loc);
+      }
+    }
+    scopes_.pop_back();
+    cur_ = done;
   }
 
   // `ref [mut] T` to the place of `e` (a `T`, or a reference to one: a reborrow).
@@ -660,6 +880,10 @@ private:
     }
     if (sema_.types[want].kind == sem_type_kind::ref_t) {
       assign(dst, ref_to(e, want), e->loc);
+      return;
+    }
+    if (sema_.types[want].kind == sem_type_kind::variant_t) {
+      assign(dst, wrap_variant(e, want), e->loc);
       return;
     }
     assign(dst, use_of(coerce(e, want)), e->loc);
@@ -707,6 +931,26 @@ private:
       case expr_kind::ternary:
         lower_ternary(e, ei, dst);
         return;
+      case expr_kind::is_type:
+        lower_is(e, ei, dst);
+        return;
+      case expr_kind::null_lit: {
+        if (sema_.types[ei.type_id].kind != sem_type_kind::pointer) throw unsupported{"null of " + sema_.types[ei.type_id].name, e->loc};
+        const_value c;
+        c.kind = const_kind::null;
+        c.type_id = ei.type_id;
+        assign(dst, use_of(operand::constant_of(std::move(c))), e->loc);
+        return;
+      }
+      case expr_kind::or_else:
+        lower_or(e, ei, dst);
+        return;
+      case expr_kind::ident:
+        if (ei.is_error_slot) {
+          assign(dst, error_slot_rv(ei.resolved_symbol, ei.type_id, e->loc), e->loc);
+          return;
+        }
+        throw unsupported{"name form", e->loc};
       default:
         throw unsupported{expr_kind_name(e->kind), e->loc};
     }
@@ -747,6 +991,12 @@ private:
   operand default_operand(uint32_t tid, source_loc loc) {
     require_plain(tid, loc);
     const auto &t = sema_.types[tid];
+    if (t.kind == sem_type_kind::unit) {
+      const_value c;
+      c.kind = const_kind::unit;
+      c.type_id = tid;
+      return operand::constant_of(std::move(c));
+    }
     if (t.kind == sem_type_kind::class_t) {
       if (t.has_custom_default_ctor) throw unsupported{"default constructor of " + t.name, loc};
       if (t.fields.empty()) return zero_of(tid);
@@ -927,7 +1177,12 @@ private:
     auto op = map_binop(e->op);
     if (!op) throw unsupported{"binary operator", e->loc};
     uint32_t lt = strip_ref(info(e->lhs.get()).type_id);
-    if (strip_ref(info(e->rhs.get()).type_id) != lt || !is_scalar(lt)) throw unsupported{"operand types", e->loc};
+    // Enums and raw pointers are compared only for equality.
+    const sem_type_kind lk = sema_.types[lt].kind;
+    const bool eq_only = (lk == sem_type_kind::enum_t || lk == sem_type_kind::pointer) && (*op == binop::eq || *op == binop::ne);
+    if (strip_ref(info(e->rhs.get()).type_id) != lt || !(is_scalar(lt) || eq_only)) {
+      throw unsupported{"operand types", e->loc};
+    }
     auto ops = coerce_all({e->lhs.get(), e->rhs.get()}, {lt, lt});
     rvalue rv = (*op >= binop::eq) ? binary_rv(*op, std::move(ops[0]), std::move(ops[1]), tid_bool_)
                                    : checked_arith(*op, std::move(ops[0]), std::move(ops[1]), lt, e->loc);
@@ -993,13 +1248,24 @@ private:
       assign(dst, use_of(std::move(src)), e->loc);
       return;
     }
-    sem_type_kind sk = cast_kind_of(sema_.types[stid].kind);
-    sem_type_kind dk = cast_kind_of(sema_.types[ei.type_id].kind);
+    // An enum converts as its underlying integer.
+    auto as_int = [&](uint32_t t) {
+      const auto &ty = sema_.types[t];
+      return cast_kind_of(ty.kind == sem_type_kind::enum_t ? sema_.types[ty.underlying_tid].kind : ty.kind);
+    };
+    const bool s_enum = sema_.types[stid].kind == sem_type_kind::enum_t;
+    const bool d_enum = sema_.types[ei.type_id].kind == sem_type_kind::enum_t;
+    sem_type_kind sk = as_int(stid);
+    sem_type_kind dk = as_int(ei.type_id);
     rvalue rv;
     rv.kind = rvalue_kind::cast;
     rv.type_id = ei.type_id;
-    if (dk == sem_type_kind::bool_t && is_int_type(sk)) rv.ck = cast_kind::int_to_bool;
-    else if (is_int_type(sk) && is_int_type(dk)) rv.ck = cast_kind::int_to_int;
+    if (sk == sem_type_kind::pointer && is_int_type(dk)) rv.ck = cast_kind::ptr_to_int;
+    else if (is_int_type(sk) && dk == sem_type_kind::pointer) rv.ck = cast_kind::int_to_ptr;
+    else if (dk == sem_type_kind::bool_t && (is_int_type(sk) || sk == sem_type_kind::pointer)) rv.ck = cast_kind::int_to_bool;
+    else if (is_int_type(sk) && is_int_type(dk)) {
+      rv.ck = s_enum && !d_enum ? cast_kind::enum_to_int : d_enum && !s_enum ? cast_kind::int_to_enum : cast_kind::int_to_int;
+    }
     else if (sk == sem_type_kind::bool_t && is_int_type(dk)) rv.ck = cast_kind::bool_to_int;
     else if (is_int_type(sk) && is_float_type(dk)) rv.ck = cast_kind::int_to_float;
     else if (is_float_type(sk) && is_int_type(dk)) rv.ck = cast_kind::float_to_int;
@@ -1137,6 +1403,7 @@ private:
       case stmt_kind::expr_stmt: lower_expr_stmt(s); return;
       case stmt_kind::return_stmt: lower_return(s); return;
       case stmt_kind::if_stmt: lower_if(s); return;
+      case stmt_kind::match_stmt: lower_match(s); return;
       case stmt_kind::while_stmt: lower_while(s); return;
       case stmt_kind::for_range: lower_for_range(s); return;
       case stmt_kind::for_c: lower_for_c(s); return;
@@ -1161,7 +1428,7 @@ private:
     storage(statement_kind::storage_live, l, s->loc);
     scopes_.back().storage.push_back(l);
     coerce_into(s->expr1.get(), tid, place::local(l));
-    scopes_.back().names.emplace_back(s->name, l); // visible only after its initializer
+    scopes_.back().names.emplace_back(s->name, place::local(l)); // visible only after its initializer
   }
 
   void lower_assign(const stmt *s) {
@@ -1197,15 +1464,18 @@ private:
     assign(*dst, std::move(rv), s->loc);
   }
 
-  void lower_expr_stmt(const stmt *s) {
-    const expr *e = s->expr1.get();
+  void lower_expr_stmt(const stmt *s) { lower_effect(s->expr1.get()); }
+
+  // `e` evaluated only for its effects.
+  void lower_effect(const expr *e) {
     const auto &ei = info(e);
     if (e->kind == expr_kind::call && ei.is_assert) {
       lower_assert(e);
       return;
     }
+    if (e->kind == expr_kind::tuple_lit && e->elems.empty()) return;
     if (ei.type_id == tid_unit_ && e->kind == expr_kind::call && !ei.is_scalar_cast) {
-      local_id t = new_temp(tid_unit_, s->loc);
+      local_id t = new_temp(tid_unit_, e->loc);
       lower_call(e, ei, place::local(t));
       return;
     }
@@ -1232,21 +1502,133 @@ private:
       else lower_block(s->else_body);
       return;
     }
-    if (si && !si->narrow_var.empty()) throw unsupported{"variant narrowing", s->loc};
     operand c = coerce(s->expr1.get(), tid_bool_);
+    // `if v is T`: in the branches `v` names the payload of the alternative it holds there.
+    std::optional<place> then_bind;
+    std::optional<place> else_bind;
+    if (si && !si->narrow_var.empty()) {
+      place var = lookup(si->narrow_var, s->loc);
+      if (place_type(b_, sema_, var) != si->narrow_src_tid) throw unsupported{"narrowing a converted name", s->loc};
+      if (sema_.types[si->narrow_then_tid].kind != sem_type_kind::unit) then_bind = downcast(var, si->narrow_then_alt);
+      if (si->has_else_narrow && sema_.types[si->narrow_else_tid].kind != sem_type_kind::unit) {
+        else_bind = downcast(var, si->narrow_else_alt);
+      }
+    }
+    const std::string bind_name = si ? si->narrow_var : std::string();
     block_id then_bb = new_block();
     block_id else_bb = s->else_body.empty() ? no_block : new_block();
     block_id join = new_block();
     branch(std::move(c), then_bb, else_bb == no_block ? join : else_bb, s->loc);
     cur_ = then_bb;
-    lower_block(s->body);
+    lower_block(s->body, bind_name, then_bind);
     if (!terminated()) goto_block(join, s->loc);
     if (else_bb != no_block) {
       cur_ = else_bb;
-      lower_block(s->else_body);
+      lower_block(s->else_body, bind_name, else_bind);
       if (!terminated()) goto_block(join, s->loc);
     }
     cur_ = join;
+  }
+
+  void switch_to(operand discr, std::vector<switch_case> cases, block_id otherwise, source_loc loc) {
+    terminator t;
+    t.kind = terminator_kind::switch_int;
+    t.discr = std::move(discr);
+    t.cases = std::move(cases);
+    t.otherwise = otherwise;
+    t.loc = loc;
+    terminate(std::move(t));
+  }
+
+  void lower_match(const stmt *s) {
+    const stmt_info *si = sinfo(s);
+    if (!si || si->match_arms.size() != s->match_arms.size()) throw unsupported{"match form", s->loc};
+    const auto &arms = si->match_arms;
+    block_id end = new_block();
+    if (si->is_error_match) {
+      // Errors are compared one by one with the slots of the named errors.
+      operand ev = materialize(s->expr1.get());
+      if (sema_.types[operand_type(b_, sema_, ev)].kind != sem_type_kind::error_t) throw unsupported{"error match", s->loc};
+      int else_idx = -1;
+      for (size_t i = 0; i < arms.size(); ++i) {
+        if (arms[i].is_else) {
+          else_idx = static_cast<int>(i);
+          continue;
+        }
+        uint32_t et = operand_type(b_, sema_, ev);
+        local_id slot = new_temp(et, s->loc);
+        assign(place::local(slot), error_slot_rv(arms[i].error_sym, et, s->loc), s->loc);
+        local_id c = new_temp(tid_bool_, s->loc);
+        assign(place::local(c), binary_rv(binop::eq, ev, operand::copy_of(place::local(slot)), tid_bool_), s->loc);
+        block_id hit = new_block();
+        block_id next = new_block();
+        branch(operand::copy_of(place::local(c)), hit, next, s->loc);
+        cur_ = hit;
+        lower_block(s->match_arms[i].body);
+        if (!terminated()) goto_block(end, s->loc);
+        cur_ = next;
+      }
+      if (else_idx >= 0) lower_block(s->match_arms[static_cast<size_t>(else_idx)].body);
+      if (!terminated()) goto_block(end, s->loc);
+      cur_ = end;
+      return;
+    }
+
+    operand discr;
+    std::optional<place> vp;
+    if (si->is_enum_match || si->is_int_match) {
+      discr = coerce(s->expr1.get(), si->match_src_tid);
+    } else {
+      if (sema_.types[si->match_src_tid].kind != sem_type_kind::variant_t) throw unsupported{"match form", s->loc};
+      if (!si->match_var.empty()) {
+        vp = lookup(si->match_var, s->loc);
+        if (place_type(b_, sema_, *vp) != si->match_src_tid) throw unsupported{"match on a converted name", s->loc};
+      } else {
+        if (info(s->expr1.get()).type_id != si->match_src_tid) throw unsupported{"match source conversion", s->loc};
+        vp = place_or_temp(s->expr1.get());
+      }
+      local_id d = new_temp(tid_u32_, s->loc);
+      assign(place::local(d), discriminant_of(*vp), s->loc);
+      discr = operand::copy_of(place::local(d));
+    }
+
+    std::vector<block_id> arm_bbs;
+    std::vector<switch_case> cases;
+    block_id otherwise = no_block;
+    for (size_t i = 0; i < arms.size(); ++i) {
+      arm_bbs.push_back(new_block());
+      if (arms[i].is_else) {
+        otherwise = arm_bbs.back();
+      } else {
+        cases.push_back({vp ? static_cast<int64_t>(arms[i].alt_index) : arms[i].enum_val, arm_bbs.back()});
+      }
+    }
+    // Without `else` an integer match falls through; an enum or variant match is exhaustive.
+    block_id unreach = no_block;
+    if (otherwise == no_block) {
+      if (si->is_int_match) {
+        otherwise = end;
+      } else {
+        unreach = new_block();
+        otherwise = unreach;
+      }
+    }
+    switch_to(std::move(discr), std::move(cases), otherwise, s->loc);
+    for (size_t i = 0; i < arms.size(); ++i) {
+      cur_ = arm_bbs[i];
+      std::optional<place> bind;
+      if (vp && !arms[i].is_else && !si->match_var.empty() && sema_.types[arms[i].arm_tid].kind != sem_type_kind::unit) {
+        bind = downcast(*vp, arms[i].alt_index);
+        if (place_type(b_, sema_, *bind) != arms[i].arm_tid) throw unsupported{"match arm type", s->loc};
+      }
+      lower_block(s->match_arms[i].body, si->match_var, bind);
+      if (!terminated()) goto_block(end, s->loc);
+    }
+    if (unreach != no_block) {
+      cur_ = unreach;
+      terminate_kind(terminator_kind::unreachable, s->loc);
+    }
+    cur_ = end;
   }
 
   void loop_body(const std::vector<stmt_ptr> &stmts, block_id cont, block_id brk, block_id after_body,
@@ -1304,7 +1686,7 @@ private:
     local_id var = new_local(tid, local_kind::user, s->name, s->is_mut, s->loc);
     storage(statement_kind::storage_live, var, s->loc);
     scopes_.back().storage.push_back(var);
-    scopes_.back().names.emplace_back(s->name, var);
+    scopes_.back().names.emplace_back(s->name, place::local(var));
     assign(place::local(var), use_of(operand::copy_of(place::local(idx))), s->loc);
     loops_.push_back({step_bb, exit_bb, scopes_.size() - 1});
     lower_block(s->body);
@@ -1372,6 +1754,7 @@ module_ctx build_module_ctx(const sema_result &sema) {
   for (uint32_t i = 0; i < sema.functions.size(); ++i) m.fns.emplace(sema.functions[i].elf_symbol, i);
   for (uint32_t i = 0; i < sema.static_vars.size(); ++i) m.statics.emplace(sema.static_vars[i].global_sym, i);
   for (uint32_t i = 0; i < sema.module_consts.size(); ++i) m.consts.emplace(sema.module_consts[i].global_sym, i);
+  for (uint32_t i = 0; i < sema.errors.size(); ++i) m.errors.emplace(sema.errors[i].slot_symbol, i);
   return m;
 }
 

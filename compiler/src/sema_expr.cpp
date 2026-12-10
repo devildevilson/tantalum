@@ -1237,7 +1237,10 @@ expr_info analyzer::check_expr(const expr *e, uint32_t expected_tid) {
           ri = check_expr(e->rhs.get(), eff_ltid);
           eff_rtid = strip_ref(ri.type_id);
         } else if ((e->op == token_kind::eq_eq || e->op == token_kind::bang_eq) &&
-                   (types_assignable(eff_ltid, eff_rtid) || types_assignable(eff_rtid, eff_ltid))) {
+                   ((res_.types[eff_ltid].kind == sem_type_kind::flags_t &&
+                     res_.types[eff_ltid].elem_type_id == eff_rtid) ||
+                    (res_.types[eff_rtid].kind == sem_type_kind::flags_t &&
+                     res_.types[eff_rtid].elem_type_id == eff_ltid))) {
           // Allow `flags(E) == E` / `E == flags(E)` comparison
         } else {
           fail(e->loc, "binary operator requires matching explicit types: " +

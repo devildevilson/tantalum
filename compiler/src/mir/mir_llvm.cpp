@@ -85,6 +85,9 @@ bool llvm_emitter::emit_mir_body(const sem_fn &sf, const mir::body &b) {
           case proj_kind::deref:
             ptr = LLVMBuildLoad2(B, em.ptr_type(), ptr, "");
             break;
+          case proj_kind::downcast:
+            ptr = em.emit_variant_payload_ptr(ptr, tid);
+            break;
           case proj_kind::index:
           case proj_kind::const_index: {
             LLVMValueRef idx = pe.kind == proj_kind::index
@@ -142,7 +145,8 @@ bool llvm_emitter::emit_mir_body(const sem_fn &sf, const mir::body &b) {
         case const_kind::float_: return LLVMConstReal(lty(c.type_id), c.f);
         case const_kind::bool_: return LLVMConstInt(i1(), c.b ? 1 : 0, 0);
         case const_kind::unit: return nullptr;
-        case const_kind::zero: return LLVMConstNull(lty(c.type_id));
+        case const_kind::zero:
+        case const_kind::null: return LLVMConstNull(lty(c.type_id));
         default:
           ok = false;
           fail("constant kind not supported yet");
@@ -232,6 +236,8 @@ bool llvm_emitter::emit_mir_body(const sem_fn &sf, const mir::body &b) {
       LLVMTypeRef dty = lty(dtid);
       LLVMBuilderRef B = bld();
       switch (rv.ck) {
+        case cast_kind::enum_to_int:
+        case cast_kind::int_to_enum:
         case cast_kind::int_to_int: {
           uint32_t sb = type(stid).size * 8u;
           uint32_t db = type(dtid).size * 8u;
@@ -239,7 +245,9 @@ bool llvm_emitter::emit_mir_body(const sem_fn &sf, const mir::body &b) {
           if (db > sb) return is_signed_int(sk) ? LLVMBuildSExt(B, v, dty, "") : LLVMBuildZExt(B, v, dty, "");
           return v;
         }
-        case cast_kind::int_to_bool: return LLVMBuildICmp(B, LLVMIntNE, v, LLVMConstInt(LLVMTypeOf(v), 0, 0), "");
+        case cast_kind::int_to_bool: return LLVMBuildICmp(B, LLVMIntNE, v, LLVMConstNull(LLVMTypeOf(v)), "");
+        case cast_kind::ptr_to_int: return LLVMBuildPtrToInt(B, v, dty, "");
+        case cast_kind::int_to_ptr: return LLVMBuildIntToPtr(B, v, dty, "");
         case cast_kind::bool_to_int: return LLVMBuildZExt(B, v, dty, "");
         case cast_kind::int_to_float:
           return is_signed_int(sk) ? LLVMBuildSIToFP(B, v, dty, "") : LLVMBuildUIToFP(B, v, dty, "");
@@ -254,7 +262,22 @@ bool llvm_emitter::emit_mir_body(const sem_fn &sf, const mir::body &b) {
       }
     }
 
+    // A variant value: zeroed, then its tag and payload, as the AST code generator builds it.
+    LLVMValueRef variant(const rvalue &rv, bool &ok) {
+      const auto &vt = type(rv.type_id);
+      LLVMValueRef pay = rv.ops.empty() ? nullptr : value(rv.ops[0], ok);
+      if (!ok) return nullptr;
+      LLVMValueRef slot = em.create_entry_alloca(rv.type_id, "var.wrap");
+      LLVMBuildStore(bld(), LLVMConstNull(lty(rv.type_id)), slot);
+      if (vt.variant_tag_bytes > 0) {
+        LLVMBuildStore(bld(), LLVMConstInt(em.variant_tag_llvm_type(vt.variant_tag_bytes), rv.aux, 0), slot);
+      }
+      if (pay) LLVMBuildStore(bld(), pay, em.emit_variant_payload_ptr(slot, rv.type_id));
+      return LLVMBuildLoad2(bld(), lty(rv.type_id), slot, "");
+    }
+
     LLVMValueRef aggregate(const rvalue &rv, bool &ok) {
+      if (rv.ak == aggregate_kind::variant) return variant(rv, ok);
       if (rv.ak != aggregate_kind::tuple && rv.ak != aggregate_kind::class_ && rv.ak != aggregate_kind::array) {
         ok = false;
         fail("aggregate kind not supported yet");
@@ -298,6 +321,16 @@ bool llvm_emitter::emit_mir_body(const sem_fn &sf, const mir::body &b) {
           return ptr;
         }
         case rvalue_kind::make_view: return make_view(rv, ok);
+        case rvalue_kind::discriminant: {
+          LLVMValueRef ptr = place_ptr(rv.p);
+          if (!ptr) {
+            ok = false;
+            return nullptr;
+          }
+          return em.emit_variant_read_tag(ptr, place_type(b, em.sema_, rv.p));
+        }
+        case rvalue_kind::error_slot:
+          return LLVMBuildLoad2(bld(), lty(rv.type_id), em.err_globals_.at(em.sema_.errors[rv.aux].slot_symbol), "");
         default:
           ok = false;
           fail("rvalue kind not supported yet");

@@ -14,7 +14,8 @@
 //     allocated by a local arena; one call cannot get a mutable and a shared view of the same
 //     object; a narrowed variant cannot be retyped through a `ref mut` alias or a `mut` call;
 //   - `&&` / `||` evaluate the right operand only when the left one does not decide the result;
-//   - a failed `assert` outside a test body stops the program (it is not undefined behaviour).
+//   - a failed `assert` outside a test body stops the program (it is not undefined behaviour);
+//   - `==` / `!=` of a variant and one of its alternatives is rejected (only `flags(E)` and `E` mix).
 //
 // Usage: test_compiler_regressions <path/to/ta> <fixtures/regressions>
 
@@ -257,6 +258,16 @@ void test_short_circuit(const std::string &ta, const fs::path &fixtures) {
   expect_fixture_tests_pass(ta, fixtures / "short_circuit.ta", __LINE__);
 }
 
+void test_variant_equality(const std::string &ta, const fs::path &fixtures) {
+  (void)ta;
+  (void)fixtures;
+  // `==` between a variant and one of its alternatives is not defined: narrow first.
+  expect_compile_fail("module m\nerror busy\nfn f(v : variant(i32, error)) : bool {\n  return v == busy\n}\n",
+                      "binary operator requires matching explicit types", __LINE__);
+  expect_compile_fail("module m\nfn f(v : variant(i32, error)) : bool {\n  return 3 != v\n}\n",
+                      "binary operator requires matching explicit types", __LINE__);
+}
+
 void test_assert_outside_test(const std::string &ta, const fs::path &fixtures) {
   expect_fixture_tests_pass(ta, fixtures / "assert_outside_test_ok.ta", __LINE__);
   // The failing assertion must stop the run: `ta test` cannot report success.
@@ -287,6 +298,7 @@ int main(int argc, char **argv) {
   test_borrow_escapes(ta, fixtures);
   test_short_circuit(ta, fixtures);
   test_assert_outside_test(ta, fixtures);
+  test_variant_equality(ta, fixtures);
 
   if (g_failures == 0) {
     std::cout << "COMPILER REGRESSION TESTS PASSED\n";

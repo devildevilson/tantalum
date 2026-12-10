@@ -169,8 +169,16 @@ private:
     if (p.base == base_kind::local && p.index >= b_.locals.size()) {
       return fail(err, "place refers to unknown local _" + std::to_string(p.index));
     }
+    uint32_t cur = place_type(b_, sema_, place{p.base, p.index, {}});
     for (const auto &pe : p.proj) {
       if (pe.type_id >= sema_.types.size()) return fail(err, "projection with invalid type");
+      if (pe.kind == proj_kind::downcast) {
+        const auto &vt = sema_.types[cur];
+        if (vt.kind != sem_type_kind::variant_t || pe.a >= vt.variant_alts.size() || vt.variant_alts[pe.a] != pe.type_id) {
+          return fail(err, "downcast of " + tname(cur) + " to " + tname(pe.type_id));
+        }
+      }
+      cur = pe.type_id;
       if (pe.kind == proj_kind::index && pe.a >= b_.locals.size()) {
         return fail(err, "index projection refers to unknown local");
       }
@@ -230,6 +238,15 @@ private:
               return fail(err, "aggregate " + t.name + ": field " + std::to_string(i) + " type");
             }
           }
+        } else if (t.kind == sem_type_kind::variant_t) {
+          if (rv.ak != aggregate_kind::variant || rv.aux >= t.variant_alts.size()) {
+            return fail(err, "aggregate " + t.name + ": alternative");
+          }
+          uint32_t at = t.variant_alts[rv.aux];
+          const bool unit = sema_.types[at].kind == sem_type_kind::unit;
+          if (rv.ops.size() != (unit ? 0u : 1u) || (!unit && operand_type(b_, sema_, rv.ops[0]) != at)) {
+            return fail(err, "aggregate " + t.name + ": payload of " + tname(at));
+          }
         } else if (t.kind == sem_type_kind::array_t) {
           if (rv.ops.size() != t.array_len) return fail(err, "aggregate " + t.name + ": element count");
           for (const auto &o : rv.ops) {
@@ -247,9 +264,19 @@ private:
         if (rv.bk == borrow_kind::mut && !rt.is_mut_ref) return fail(err, "mutable borrow typed as shared");
         return true;
       }
+      case rvalue_kind::discriminant: {
+        if (!check_place(rv.p, err)) return false;
+        uint32_t vt = place_type(b_, sema_, rv.p);
+        if (sema_.types[vt].kind != sem_type_kind::variant_t) return fail(err, "discriminant of " + tname(vt));
+        if (sema_.types[rv.type_id].kind != sem_type_kind::u32) return fail(err, "discriminant typed as " + tname(rv.type_id));
+        return true;
+      }
+      case rvalue_kind::error_slot:
+        if (rv.aux >= sema_.errors.size()) return fail(err, "unknown error slot");
+        if (sema_.types[rv.type_id].kind != sem_type_kind::error_t) return fail(err, "error slot typed as " + tname(rv.type_id));
+        return true;
       case rvalue_kind::make_view:
       case rvalue_kind::len:
-      case rvalue_kind::discriminant:
         return check_place(rv.p, err);
       default:
         return true;
@@ -523,7 +550,11 @@ private:
       case rvalue_kind::len: os_ << "len("; place_str(rv.p); os_ << ")"; break;
       case rvalue_kind::discriminant: os_ << "discriminant("; place_str(rv.p); os_ << ")"; break;
       case rvalue_kind::aggregate:
-        os_ << "aggregate " << tname(rv.type_id) << " {";
+        os_ << "aggregate " << tname(rv.type_id);
+        if (rv.ak == aggregate_kind::variant && rv.aux < sema_.types[rv.type_id].variant_alts.size()) {
+          os_ << " as " << tname(sema_.types[rv.type_id].variant_alts[rv.aux]);
+        }
+        os_ << " {";
         operands_str(rv.ops);
         os_ << "}";
         break;

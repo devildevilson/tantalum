@@ -1,0 +1,236 @@
+// Every function outside the tests is lowered to MIR: variants, `is`, narrowing, `match` of
+// every kind and `or`.
+
+error io_fail
+error bad_input
+error busy
+
+enum color : u8 {
+  red,
+  green,
+  blue
+}
+
+fn maybe_div(a : i32, b : i32) : variant(i32, error) {
+  if b == 0 {
+    return io_fail;
+  }
+  return a / b;
+}
+
+fn ok_code(fail : bool) : error {
+  if fail {
+    return bad_input;
+  }
+  return error(0);
+}
+
+fn find(arr : view(i32), x : i32) : variant(usize, void) {
+  for i := usize(0)..arr.len {
+    if arr[i] == x {
+      return i;
+    }
+  }
+  return {};
+}
+
+fn find_ref(arr : view(mut i32), x : i32) : variant(ref mut i32, void) {
+  for i := usize(0)..arr.len {
+    if arr[i] == x {
+      return arr[i];
+    }
+  }
+  return {};
+}
+
+fn bump_found(arr : view(mut i32), x : i32) : bool {
+  r := find_ref(arr, x);
+  match r {
+    ref mut i32 {
+      r = r * 10;
+      return true;
+    }
+    void {
+      return false;
+    }
+  }
+}
+
+fn narrow(v : variant(i32, error)) : i32 {
+  if v is i32 {
+    return v;
+  } else {
+    return v == busy ? -2 : -1;
+  }
+}
+
+fn kind_of(v : variant(i32, f64, error)) : i32 {
+  match v {
+    i32 { return v; }
+    f64 { return i32(v * 2.0); }
+    error { return -1; }
+  }
+}
+
+fn kind_or_else(v : variant(i32, f64, error)) : i32 {
+  r : mut = 0;
+  match v {
+    f64 { r = 7; }
+    else { r = 9; }
+  }
+  return r;
+}
+
+fn is_error_value(a : i32, b : i32) : bool {
+  return maybe_div(a, b) is error;
+}
+
+fn or_ret(a : i32, b : i32) : variant(i32, error) {
+  q := maybe_div(a, b) or return err;
+  return q + 1;
+}
+
+fn or_ret_value(a : i32, b : i32) : variant(i32, error) {
+  q := maybe_div(a, b) or return 1000;
+  return q;
+}
+
+fn or_val(a : i32, b : i32) : i32 {
+  return maybe_div(a, b) or -7;
+}
+
+fn or_blk(a : i32, b : i32) : i32 {
+  q := maybe_div(a, b) or {
+    if err == io_fail {
+      return -100;
+    }
+    -5
+  };
+  return q;
+}
+
+fn or_void(arr : view(i32), x : i32) : usize {
+  return find(arr, x) or usize(99);
+}
+
+fn bare(fail : bool) : error {
+  ok_code(fail) or return err;
+  return error(0);
+}
+
+fn code_of(e : error) : i32 {
+  code : mut i32 = 0;
+  match e {
+    io_fail { code = 1; }
+    bad_input { code = 2; }
+    else { code = 9; }
+  }
+  return code;
+}
+
+fn color_code(c : color) : i32 {
+  match c {
+    color::red { return 100; }
+    color::green { return 200; }
+    color::blue { return 300; }
+  }
+}
+
+fn is_red(c : color) : bool {
+  return c == color::red;
+}
+
+fn int_tag(k : i32) : i32 {
+  tag : mut i32 = 0;
+  match k {
+    -1 { tag = 10; }
+    0 { tag = 20; }
+    42 { tag = 30; }
+  }
+  return tag;
+}
+
+fn char_tag(ch : u8) : i32 {
+  match ch {
+    'a' { return 1; }
+    'z' { return 2; }
+    else { return 3; }
+  }
+}
+
+fn bump_alloc(base : usize, size : usize, fail : bool) : variant(pointer, error) {
+  if fail || size == usize(0) {
+    return bad_input;
+  }
+  aligned := (base + usize(7)) & ~usize(7);
+  return pointer(aligned);
+}
+
+fn ptr_bits(p : pointer) : usize {
+  if !bool(p) {
+    return usize(0);
+  }
+  return usize(p);
+}
+
+fn is_null(p : pointer) : bool {
+  n : pointer = null;
+  return p == n;
+}
+
+fn color_of(n : u8) : color {
+  return color(n);
+}
+
+fn color_num(c : color) : i32 {
+  return i32(c) * 10;
+}
+
+test "pointers and enum casts" {
+  p := bump_alloc(usize(4097), usize(8), false) or null;
+  assert(ptr_bits(p) == usize(4104) && !is_null(p));
+  q := bump_alloc(usize(1), usize(0), false) or null;
+  assert(is_null(q) && ptr_bits(q) == usize(0));
+  assert(bump_alloc(usize(1), usize(1), true) is error);
+  assert(color_of(u8(2)) == color::blue && color_num(color::green) == 10);
+}
+
+test "variants" {
+  assert(narrow(maybe_div(10, 2)) == 5);
+  assert(narrow(maybe_div(10, 0)) == -1);
+  b : variant(i32, error) = busy;
+  assert(narrow(b) == -2);
+  assert(ok_code(false) == error(0) && ok_code(true) == bad_input);
+  arr : mut array(i32, 4) = {4, 8, 15, 16};
+  assert(or_void(arr.view(), 15) == usize(2) && or_void(arr.view(), 3) == usize(99));
+  assert(find(arr.view(), 16) is usize && find(arr.view(), 1) is void);
+  assert(bump_found(arr.view_mut(), 8) && arr[1] == 80 && !bump_found(arr.view_mut(), 5));
+  f : variant(i32, f64, error) = 2.5;
+  three : variant(i32, f64, error) = 3;
+  assert(kind_of(f) == 5 && kind_of(three) == 3);
+  e : variant(i32, f64, error) = io_fail;
+  assert(kind_of(e) == -1 && kind_or_else(f) == 7 && kind_or_else(e) == 9);
+  assert(is_error_value(1, 0) && !is_error_value(1, 1));
+}
+
+test "or" {
+  assert((or_ret(9, 3) or -1) == 4);
+  r := or_ret(9, 0);
+  assert(r is error);
+  match r {
+    error { assert(r == io_fail); }
+    else { assert(false); }
+  }
+  assert((or_ret_value(1, 0) or -1) == 1000);
+  assert(or_val(8, 2) == 4 && or_val(8, 0) == -7);
+  assert(or_blk(8, 2) == 4 && or_blk(8, 0) == -100);
+  assert(bare(false) == error(0) && bare(true) == bad_input);
+}
+
+test "match on errors, enums and integers" {
+  assert(code_of(io_fail) == 1 && code_of(bad_input) == 2 && code_of(busy) == 9);
+  assert(color_code(color::green) == 200 && color_code(color::blue) == 300);
+  assert(is_red(color::red) && !is_red(color::blue));
+  assert(int_tag(-1) == 10 && int_tag(42) == 30 && int_tag(7) == 0);
+  assert(char_tag('z') == 2 && char_tag('q') == 3);
+}

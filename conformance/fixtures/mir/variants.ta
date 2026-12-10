@@ -1,0 +1,56 @@
+// Variants: building one, `is`, narrowing, `match` of every kind, `or`.
+
+error io_fail
+
+enum color : u8 {
+  red,
+  green
+}
+
+fn maybe_div(a : i32, b : i32) : variant(i32, error) {
+  if b == 0 {
+    return io_fail;
+  }
+  return a / b;
+}
+
+fn narrow(v : variant(i32, error)) : i32 {
+  if v is i32 {
+    return v;
+  } else {
+    return v == io_fail ? -2 : -1;
+  }
+}
+
+fn kind_of(v : variant(i32, f64, void)) : i32 {
+  match v {
+    i32 { return v; }
+    f64 { return 2; }
+    void { return 3; }
+  }
+}
+
+fn code_of(e : error) : i32 {
+  match e {
+    io_fail { return 1; }
+    else { return 9; }
+  }
+}
+
+fn color_code(c : color) : i32 {
+  match c {
+    color::red { return 100; }
+    color::green { return 200; }
+  }
+}
+
+fn or_forms(a : i32, b : i32) : variant(i32, error) {
+  q := maybe_div(a, b) or return err;
+  r := maybe_div(q, b) or {
+    if err == io_fail {
+      return 0;
+    }
+    -5
+  };
+  return maybe_div(r, 2) or 7;
+}
