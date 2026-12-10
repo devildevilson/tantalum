@@ -1,0 +1,82 @@
+// Every function outside the tests is lowered to MIR: references as locals, parameters and
+// results, reading and writing through them.
+
+class cell {
+  v : i32
+  w : i32 = 1
+
+  fn get(this : self) : i32 {
+    return v * 10 + w;
+  }
+
+  fn slot(this : mut self, second : bool) : ref mut i32 {
+    if second {
+      return this.w;
+    }
+    return this.v;
+  }
+}
+
+fn read_ref(r : ref i32) : i32 {
+  return r + 1;
+}
+
+fn bump_ref(r : ref mut i32, delta : i32) {
+  r += delta;
+}
+
+fn pick(a : ref i32, b : ref i32, take_a : bool) : ref i32 {
+  return take_a ? a : b;
+}
+
+fn locals() : i32 {
+  x : mut i32 = 10;
+  r : ref mut i32 = x;
+  r = 25;
+  r += 5;
+  rr : ref i32 = r;
+  return x + rr;
+}
+
+fn through_params() : i32 {
+  x : mut i32 = 3;
+  bump_ref(x, 4);
+  rm : ref mut = x;
+  bump_ref(rm, 1);
+  return read_ref(x) * 100 + read_ref(rm);
+}
+
+fn chosen(flag : bool) : i32 {
+  a := 12;
+  b := 44;
+  return pick(a, b, flag);
+}
+
+fn object_refs() : i32 {
+  c : mut cell = {v := 2};
+  s := c.slot(true);
+  s = 7;
+  c.slot(false) = 5;
+  rc : ref mut cell = c;
+  rc.v += 1;
+  return rc.get();
+}
+
+fn array_refs() : i32 {
+  arr : mut array(i32, 4) = {1, 2, 3, 4};
+  ra : ref mut array(i32, 4) = arr;
+  ra[usize(2)] = 30;
+  t : mut i32 = 0;
+  for k := usize(0)..usize(4) {
+    t += ra[k];
+  }
+  return t;
+}
+
+test "references" {
+  assert(locals() == 60);
+  assert(through_params() == 909);
+  assert(chosen(true) == 12 && chosen(false) == 44);
+  assert(object_refs() == 67);
+  assert(array_refs() == 37);
+}

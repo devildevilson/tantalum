@@ -13,7 +13,8 @@
 //     by-reference lambda captures, statics, types first built inside a body, or owners
 //     allocated by a local arena; one call cannot get a mutable and a shared view of the same
 //     object; a narrowed variant cannot be retyped through a `ref mut` alias or a `mut` call;
-//   - `&&` / `||` evaluate the right operand only when the left one does not decide the result.
+//   - `&&` / `||` evaluate the right operand only when the left one does not decide the result;
+//   - a failed `assert` outside a test body stops the program (it is not undefined behaviour).
 //
 // Usage: test_compiler_regressions <path/to/ta> <fixtures/regressions>
 
@@ -256,6 +257,20 @@ void test_short_circuit(const std::string &ta, const fs::path &fixtures) {
   expect_fixture_tests_pass(ta, fixtures / "short_circuit.ta", __LINE__);
 }
 
+void test_assert_outside_test(const std::string &ta, const fs::path &fixtures) {
+  expect_fixture_tests_pass(ta, fixtures / "assert_outside_test_ok.ta", __LINE__);
+  // The failing assertion must stop the run: `ta test` cannot report success.
+  for (const char *opt : {"-O0", "-O2"}) {
+    const std::string cmd = "ulimit -c 0; \"" + ta + "\" test \"" + (fixtures / "assert_outside_test_fail.ta").string() +
+                            "\" " + opt + " >/dev/null 2>&1";
+    if (std::system(cmd.c_str()) == 0) {
+      std::cerr << __FILE__ << ":" << __LINE__ << " a failed assert outside a test did not stop the program at "
+                << opt << "\n";
+      ++g_failures;
+    }
+  }
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -271,6 +286,7 @@ int main(int argc, char **argv) {
   test_loop_moves(ta, fixtures);
   test_borrow_escapes(ta, fixtures);
   test_short_circuit(ta, fixtures);
+  test_assert_outside_test(ta, fixtures);
 
   if (g_failures == 0) {
     std::cout << "COMPILER REGRESSION TESTS PASSED\n";

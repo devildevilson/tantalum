@@ -57,17 +57,33 @@ bool llvm_emitter::emit_mir_body(const sem_fn &sf, const mir::body &b) {
     // Places and operands
 
     LLVMValueRef place_ptr(const place &p) {
-      if (p.base != base_kind::local) {
-        fail("global places not supported yet");
-        return nullptr;
+      LLVMValueRef ptr = nullptr;
+      uint32_t tid = 0;
+      switch (p.base) {
+        case base_kind::local:
+          ptr = slots[p.index];
+          tid = b.locals[p.index].type_id;
+          break;
+        case base_kind::static_var:
+          ptr = em.static_var_vals_.at(em.sema_.static_vars[p.index].global_sym);
+          tid = em.sema_.static_vars[p.index].type_id;
+          break;
+        case base_kind::module_const:
+          ptr = em.module_const_vals_.at(em.sema_.module_consts[p.index].global_sym);
+          tid = em.sema_.module_consts[p.index].type_id;
+          break;
+        default:
+          fail("global functor places not supported yet");
+          return nullptr;
       }
-      LLVMValueRef ptr = slots[p.index];
-      uint32_t tid = b.locals[p.index].type_id;
       LLVMBuilderRef B = bld();
       for (const auto &pe : p.proj) {
         switch (pe.kind) {
           case proj_kind::field:
             ptr = LLVMBuildStructGEP2(B, lty(tid), ptr, pe.a, "");
+            break;
+          case proj_kind::deref:
+            ptr = LLVMBuildLoad2(B, em.ptr_type(), ptr, "");
             break;
           case proj_kind::index:
           case proj_kind::const_index: {
@@ -126,6 +142,7 @@ bool llvm_emitter::emit_mir_body(const sem_fn &sf, const mir::body &b) {
         case const_kind::float_: return LLVMConstReal(lty(c.type_id), c.f);
         case const_kind::bool_: return LLVMConstInt(i1(), c.b ? 1 : 0, 0);
         case const_kind::unit: return nullptr;
+        case const_kind::zero: return LLVMConstNull(lty(c.type_id));
         default:
           ok = false;
           fail("constant kind not supported yet");
@@ -275,6 +292,11 @@ bool llvm_emitter::emit_mir_body(const sem_fn &sf, const mir::body &b) {
         case rvalue_kind::unary: return unary(rv, ok);
         case rvalue_kind::cast: return cast(rv, ok);
         case rvalue_kind::aggregate: return aggregate(rv, ok);
+        case rvalue_kind::ref: {
+          LLVMValueRef ptr = place_ptr(rv.p);
+          if (!ptr) ok = false;
+          return ptr;
+        }
         case rvalue_kind::make_view: return make_view(rv, ok);
         default:
           ok = false;

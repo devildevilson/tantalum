@@ -1,0 +1,11 @@
+// A failed `assert` in an ordinary function stops the program like any other run-time check.
+
+fn checked_half(x : i32) : i32 {
+  assert(x > 0);
+  return x / 2;
+}
+
+test "a failed assert outside a test body stops the program" {
+  r := checked_half(-4);
+  assert(r == -2);
+}

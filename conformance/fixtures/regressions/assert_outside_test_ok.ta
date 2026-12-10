@@ -1,0 +1,10 @@
+// A passing `assert` in an ordinary function does not change its result.
+
+fn checked_half(x : i32) : i32 {
+  assert(x > 0);
+  return x / 2;
+}
+
+test "a passing assert outside a test body" {
+  assert(checked_half(8) == 4);
+}

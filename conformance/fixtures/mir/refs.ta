@@ -1,0 +1,34 @@
+// References: taking one, reading and writing through it, reborrowing, returning one.
+
+class cell {
+  v : i32
+  w : i32 = 1
+
+  fn slot(this : mut self, second : bool) : ref mut i32 {
+    if second {
+      return this.w;
+    }
+    return this.v;
+  }
+}
+
+fn bump_ref(r : ref mut i32, delta : i32) {
+  r += delta;
+}
+
+fn pick(a : ref i32, b : ref i32, take_a : bool) : ref i32 {
+  return take_a ? a : b;
+}
+
+fn locals() : i32 {
+  x : mut i32 = 10;
+  r : ref mut i32 = x;
+  r = 25;
+  bump_ref(r, 5);
+  rr : ref i32 = r;
+  return x + rr;
+}
+
+fn write_through_call(c : mut cell) {
+  c.slot(false) = 5;
+}

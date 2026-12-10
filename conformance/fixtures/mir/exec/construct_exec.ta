@@ -1,0 +1,125 @@
+// Every function outside the tests is lowered to MIR: construction with defaults and user
+// constructors, ternaries, statics, module constant arrays and assertions.
+
+static calls : mut i32 = 0
+static limit : i32 = 100
+
+namespace tbl {
+  primes : const array(i32, 5) = {2, 3, 5, 7, 11}
+}
+
+class settings {
+  width : i32 = 80
+  height : i32 = 24
+  scale : f64 = 1.5
+  flag : bool
+}
+
+class pair_t {
+  lo : i32 = 4
+  hi : i32
+
+  ctor() {
+    hi = 2;
+  }
+
+  ctor(v : i32) {
+    hi = lo + v;
+  }
+}
+
+class holder {
+  s : settings
+  n : u8 = u8(9)
+}
+
+fn default_settings() : settings {
+  return settings{};
+}
+
+fn named_settings(w : i32) : settings {
+  return {height := w * 2, width := w};
+}
+
+fn positional(w : i32, h : i32) : settings {
+  return settings{w, h, 2.0, true};
+}
+
+fn built(v : i32) : pair_t {
+  return pair_t{v};
+}
+
+fn built_default() : pair_t {
+  return pair_t{};
+}
+
+fn pair_forms() : i32 {
+  a : pair_t = {};
+  b : pair_t = {3, 7};
+  c : pair_t = {hi := 9};
+  d : pair_t = {5};
+  e := pair_t{hi := 8, lo := 6};
+  return a.lo * 10000 + a.hi * 1000 + b.lo * 100 + b.hi * 10 + c.hi + d.hi + e.lo + e.hi;
+}
+
+fn nested_default() : holder {
+  return holder{};
+}
+
+fn empty_tuple_default() : {i32, f64} {
+  t : {i32, f64} = {};
+  return t;
+}
+
+fn clamp(x : i32, lo : i32, hi : i32) : i32 {
+  return x < lo ? lo : x > hi ? hi : x;
+}
+
+fn count_call() : i32 {
+  calls += 1;
+  return calls;
+}
+
+fn under_limit(x : i32) : bool {
+  return x < limit;
+}
+
+fn prime_sum() : i32 {
+  s : mut = 0;
+  for i := usize(0)..tbl::primes.len {
+    s += tbl::primes[i];
+  }
+  return s;
+}
+
+fn checked_half(x : i32) : i32 {
+  assert(x > 0);
+  return x / 2;
+}
+
+test "construction" {
+  d := default_settings();
+  assert(d.width == 80 && d.height == 24 && d.scale == 1.5 && !d.flag);
+  n := named_settings(10);
+  assert(n.width == 10 && n.height == 20 && n.scale == 1.5);
+  p := positional(1, 2);
+  assert(p.width == 1 && p.height == 2 && p.scale == 2.0 && p.flag);
+  b := built(5);
+  assert(b.lo == 4 && b.hi == 9);
+  c := built_default();
+  assert(c.lo == 4 && c.hi == 2);
+  assert(pair_forms() == 40000 + 2000 + 300 + 70 + 9 + 9 + 6 + 8);
+  h := nested_default();
+  assert(h.s.width == 80 && h.n == u8(9));
+  t := empty_tuple_default();
+  assert(t.0 == 0 && t.1 == 0.0);
+}
+
+test "ternaries, statics, constants and asserts" {
+  assert(clamp(-5, 0, 10) == 0 && clamp(50, 0, 10) == 10 && clamp(7, 0, 10) == 7);
+  assert(count_call() == 1 && count_call() == 2);
+  assert(calls == 2);
+  assert(under_limit(99) && !under_limit(100));
+  assert(prime_sum() == 28);
+  assert(checked_half(10) == 5);
+}

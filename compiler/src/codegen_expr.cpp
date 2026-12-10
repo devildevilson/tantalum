@@ -662,7 +662,7 @@ LLVMValueRef llvm_emitter::emit_expr(const expr *e) {
         if (cur_fn_->is_test) {
           LLVMBuildRet(builder_, LLVMConstInt(LLVMInt32TypeInContext(ctx_), 1, 0));
         } else {
-          LLVMBuildUnreachable(builder_);
+          emit_runtime_trap("assert"); // outside a test a failed assertion stops the program
         }
 
         LLVMPositionBuilderAtEnd(builder_, ok_bb);

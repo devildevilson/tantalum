@@ -1,0 +1,85 @@
+fn bump_ref(_1 : ref mut i32, _2 : i32) : void {
+
+  bb0: {
+    (*_1) = add(copy (*_1), copy _2)
+    return
+  }
+}
+
+fn pick(_1 : ref i32, _2 : ref i32, _3 : bool) : ref i32 {
+
+  bb0: {
+    switch_int(copy _3) [0 -> bb2] otherwise bb1
+  }
+
+  bb1: {
+    _0 = copy _1
+    goto bb3
+  }
+
+  bb2: {
+    _0 = copy _2
+    goto bb3
+  }
+
+  bb3: {
+    return
+  }
+}
+
+fn locals() : i32 {
+  let mut _1 : i32  // x
+  let _2 : ref mut i32  // r
+  let mut _3 : void
+  let _4 : ref i32  // rr
+
+  bb0: {
+    storage_live(_1)
+    _1 = const 10 : i32
+    storage_live(_2)
+    _2 = ref mut _1
+    (*_2) = const 25 : i32
+    _3 = call bump_ref(copy _2, const 5 : i32) -> bb1
+  }
+
+  bb1: {
+    storage_live(_4)
+    _4 = ref (*_2)
+    _0 = add(copy _1, copy (*_4))
+    storage_dead(_4)
+    storage_dead(_2)
+    storage_dead(_1)
+    return
+  }
+}
+
+fn write_through_call(_1 : cell [by pointer]) : void {
+  let mut _2 : ref mut i32
+
+  bb0: {
+    _2 = call cell::slot(ref mut _1, const false : bool) -> bb1
+  }
+
+  bb1: {
+    (*_2) = const 5 : i32
+    return
+  }
+}
+
+fn cell::slot(_1 : cell [by pointer], _2 : bool) : ref mut i32 {
+
+  bb0: {
+    switch_int(copy _2) [0 -> bb2] otherwise bb1
+  }
+
+  bb1: {
+    _0 = ref mut _1.1
+    return
+  }
+
+  bb2: {
+    _0 = ref mut _1.0
+    return
+  }
+}
+

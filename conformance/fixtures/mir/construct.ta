@@ -1,0 +1,38 @@
+// Construction: field defaults, all-fields literals, user constructors, ternaries, globals.
+
+static calls : mut i32 = 0
+
+namespace tbl {
+  primes : const array(i32, 3) = {2, 3, 5}
+}
+
+class pair_t {
+  lo : i32 = 4
+  hi : i32
+
+  ctor(v : i32) {
+    hi = lo + v;
+  }
+}
+
+fn by_fields(h : i32) : pair_t {
+  return {hi := h};
+}
+
+fn by_ctor(v : i32) : pair_t {
+  return pair_t{v};
+}
+
+fn clamp(x : i32, lo : i32, hi : i32) : i32 {
+  return x < lo ? lo : x > hi ? hi : x;
+}
+
+fn count_call() : i32 {
+  calls += 1;
+  return calls + tbl::primes[usize(1)];
+}
+
+fn checked(x : i32) : i32 {
+  assert(x > 0);
+  return x;
+}

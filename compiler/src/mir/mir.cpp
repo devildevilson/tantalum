@@ -238,7 +238,15 @@ private:
         }
         return true;
       }
-      case rvalue_kind::ref:
+      case rvalue_kind::ref: {
+        if (!check_place(rv.p, err)) return false;
+        const auto &rt = sema_.types[rv.type_id];
+        if (rt.kind != sem_type_kind::ref_t || rt.elem_type_id != place_type(b_, sema_, rv.p)) {
+          return fail(err, "ref of " + tname(place_type(b_, sema_, rv.p)) + " as " + tname(rv.type_id));
+        }
+        if (rv.bk == borrow_kind::mut && !rt.is_mut_ref) return fail(err, "mutable borrow typed as shared");
+        return true;
+      }
       case rvalue_kind::make_view:
       case rvalue_kind::len:
       case rvalue_kind::discriminant:
