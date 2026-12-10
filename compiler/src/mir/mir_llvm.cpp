@@ -435,8 +435,16 @@ bool llvm_emitter::emit_mir_body(const sem_fn &sf, const mir::body &b) {
         case terminator_kind::unreachable:
           LLVMBuildUnreachable(B);
           return true;
-        case terminator_kind::drop:
-          return fail("drop not supported yet");
+        case terminator_kind::drop: {
+          // The first error of a fallible destructor goes to the body's drop-error local.
+          LLVMValueRef derr = nullptr;
+          for (size_t i = 0; i < b.locals.size(); ++i) {
+            if (b.locals[i].kind == local_kind::drop_error) derr = slots[i];
+          }
+          em.emit_drop_in_place(place_ptr(t.drop_place), place_type(b, em.sema_, t.drop_place), derr);
+          LLVMBuildBr(B, bbs[t.target]);
+          return true;
+        }
         case terminator_kind::none:
           return fail("block without terminator");
       }

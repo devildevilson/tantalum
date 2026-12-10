@@ -1,0 +1,94 @@
+// Ownership: drop flags, scope exits, moves, user copy, defer / errdefer, destructor errors,
+// constructor rollback.
+
+static hits : mut i32 = 0
+
+error own_err {
+  flush_failed,
+  bad_init
+}
+
+class res {
+  id : i32
+
+  dtor(this : mut self) {
+  }
+}
+
+class counted {
+  n : i32
+
+  copy(o) {
+    n = o.n + 1;
+  }
+
+  dtor(this : mut self) {
+  }
+}
+
+class flaky {
+  bad : bool
+
+  dtor(this : mut self) : error {
+    if this.bad {
+      return own_err::flush_failed;
+    }
+    return error(0);
+  }
+}
+
+class two {
+  a : res
+  b : res
+
+  ctor(fail_it : bool) : error {
+    a = {1};
+    if fail_it {
+      return own_err::bad_init;
+    }
+    b = {2};
+    return error(0);
+  }
+}
+
+fn consume(r : move res) : i32 {
+  return r.id;
+}
+
+fn maybe_move(give : bool) : i32 {
+  a : res = {1};
+  if give {
+    return consume(move a);
+  }
+  return 0;
+}
+
+fn replace() {
+  a : mut res = {1};
+  a = {2};
+}
+
+fn copy_it(c : counted) : i32 {
+  d := c;
+  return d.n;
+}
+
+fn deferred(fail_it : bool) : variant(i32, error) {
+  r : res = {1};
+  defer hits += r.id;
+  errdefer hits -= 1;
+  if fail_it {
+    return own_err::bad_init;
+  }
+  return 5;
+}
+
+fn flush(bad : bool) : error {
+  f : flaky = {bad};
+  return error(0);
+}
+
+fn build(fail_it : bool) : i32 {
+  t := two{fail_it};
+  return (t is two) ? 1 : 0;
+}
