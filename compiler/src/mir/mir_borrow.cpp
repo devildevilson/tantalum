@@ -15,7 +15,8 @@ namespace ta_comp::mir {
 
 namespace {
 
-bool may_hold_loans(const sema_result &sema, uint32_t tid) {
+// A value that may hold references (and so any kind of loan).
+bool holds_refs(const sema_result &sema, uint32_t tid) {
   if (tid >= sema.types.size()) return false;
   const auto &t = sema.types[tid];
   switch (t.kind) {
@@ -26,6 +27,11 @@ bool may_hold_loans(const sema_result &sema, uint32_t tid) {
     default:
       return t.contains_ref;
   }
+}
+
+// ... or an owner, which may hold the lease of the allocator it came from.
+bool may_hold_loans(const sema_result &sema, uint32_t tid) {
+  return holds_refs(sema, tid) || (tid < sema.types.size() && sema.types[tid].needs_drop);
 }
 
 bool is_borrow_type(const sema_result &sema, uint32_t tid) {
@@ -120,7 +126,10 @@ public:
         x.kind = e.kind;
         x.a = e.a;
         x.c = e.c;
-        x.ptr = e.kind == proj_kind::deref || e.kind == proj_kind::view_data ||
+        // The payload of `unique` / `shared` belongs to the owner: replacing or dropping it ends it.
+        const bool owner = ty < sema_.types.size() && (sema_.types[ty].kind == sem_type_kind::unique_t ||
+                                                       sema_.types[ty].kind == sem_type_kind::shared_t);
+        x.ptr = (e.kind == proj_kind::deref && !owner) || e.kind == proj_kind::view_data ||
                 ((e.kind == proj_kind::index || e.kind == proj_kind::const_index) && view) ||
                 (e.kind == proj_kind::field && ref_capture(ty, e.a));
         out.push_back(x);
@@ -204,8 +213,6 @@ private:
     switch (lk) {
       case loan_kind::mut:
         return true;
-      case loan_kind::raw:
-        return a == access_kind::move || a == access_kind::storage_dead || a == access_kind::drop;
       default:
         return a == access_kind::write || a == access_kind::move || a == access_kind::borrow_mut ||
                a == access_kind::storage_dead || a == access_kind::drop;
@@ -422,6 +429,32 @@ private:
     if (o >= 0) (k == loan_kind::shared ? v.down : v.origins).push_back(static_cast<uint32_t>(o));
   }
 
+  // A `ref mut T` or `view(mut T)` a local holds: a copy of it reborrows what it points at, so
+  // the local is suspended while the copy lives.
+  bool mut_pointer_type(uint32_t tid) const {
+    if (tid >= sema_.types.size()) return false;
+    const auto &t = sema_.types[tid];
+    return (t.kind == sem_type_kind::ref_t && t.is_mut_ref) || (t.kind == sem_type_kind::view_t && t.is_mut_view);
+  }
+  bool reborrows(const operand &o) const {
+    return o.kind == operand_kind::copy && o.p.base == base_kind::local &&
+           mut_pointer_type(place_type(b_, sema_, o.p));
+  }
+  void reborrow_into(value &v, const operand &o, bool as_mut, uint32_t pt, source_loc loc) {
+    place_used(o.p, pt);
+    access(o.p, access_kind::read, false, loc, pt);
+    const uint32_t tid = place_type(b_, sema_, o.p);
+    const auto &t = sema_.types[tid];
+    place q = o.p;
+    projection_elem e;
+    e.kind = t.kind == sem_type_kind::ref_t ? proj_kind::deref : proj_kind::view_data;
+    e.type_id = t.elem_type_id;
+    q.proj.push_back(e);
+    const size_t first = f_.loans.size();
+    borrow_into(v, q, as_mut ? loan_kind::mut : loan_kind::shared, pt, loc);
+    for (size_t l = first; l < f_.loans.size(); ++l) f_.loans[l].reborrow = true;
+  }
+
   void read_into(value &v, const operand &o, uint32_t pt, source_loc loc) {
     if (o.kind == operand_kind::constant) return;
     place_used(o.p, pt);
@@ -489,6 +522,41 @@ private:
     access(dst, access_kind::write, true, loc, pt);
   }
 
+  // The type an operand of `rv` is stored as, where it is stored whole (UINT32_MAX otherwise).
+  uint32_t operand_dest_type(const rvalue &rv, const place &dst, size_t i) const {
+    if (rv.kind == rvalue_kind::use) return place_type(b_, sema_, dst);
+    if (rv.kind != rvalue_kind::aggregate || rv.type_id >= sema_.types.size()) return UINT32_MAX;
+    const auto &t = sema_.types[rv.type_id];
+    if ((t.kind == sem_type_kind::class_t || t.kind == sem_type_kind::tuple_t) && i < t.fields.size()) {
+      return t.fields[i].type_id;
+    }
+    if (t.kind == sem_type_kind::array_t) return t.elem_type_id;
+    return UINT32_MAX;
+  }
+
+  // A class with `allocate` and `free` methods.
+  bool allocator_type(uint32_t tid) {
+    if (tid >= sema_.types.size() || sema_.types[tid].kind != sem_type_kind::class_t) return false;
+    if (allocators_.empty()) {
+      std::map<std::string, int> seen;
+      for (const auto &fn : sema_.functions) {
+        const auto &n = fn.source_name;
+        for (const char *m : {"::allocate", "::free"}) {
+          const std::string suf = m;
+          if (n.size() > suf.size() && n.compare(n.size() - suf.size(), suf.size(), suf) == 0) {
+            seen[n.substr(0, n.size() - suf.size())] |= suf == "::free" ? 2 : 1;
+          }
+        }
+      }
+      allocators_.insert("");
+      for (const auto &[c, bits] : seen) {
+        if (bits == 3) allocators_.insert(c);
+      }
+    }
+    return allocators_.count(sema_.types[tid].name) != 0;
+  }
+  std::set<std::string> allocators_;
+
   bool is_mut_root(const place &p) const {
     return p.base == base_kind::local && (b_.locals[p.index].is_mut || pi_.through_ptr(p));
   }
@@ -519,10 +587,14 @@ private:
           if (implicit) {
             place_used(o.p, pt);
             borrow_into(v, o.p, is_mut_root(o.p) ? loan_kind::mut : loan_kind::shared, pt, s.loc);
+          } else if (downgrade && reborrows(o)) {
+            reborrow_into(v, o, false, pt, s.loc);
           } else if (downgrade) {
             value w;
             read_into(w, o, pt, s.loc);
             v.down.insert(v.down.end(), w.origins.begin(), w.origins.end());
+          } else if (reborrows(o) && operand_dest_type(rv, s.dst, i) != UINT32_MAX) {
+            reborrow_into(v, o, mut_pointer_type(operand_dest_type(rv, s.dst, i)), pt, s.loc);
           } else {
             read_into(v, o, pt, s.loc);
           }
@@ -534,7 +606,7 @@ private:
             break;
           case rvalue_kind::make_view:
             place_used(rv.p, pt);
-            borrow_into(v, rv.p, rv.bk == borrow_kind::mut ? loan_kind::raw : loan_kind::shared, pt, s.loc);
+            borrow_into(v, rv.p, rv.bk == borrow_kind::mut ? loan_kind::mut : loan_kind::shared, pt, s.loc);
             break;
           case rvalue_kind::len:
             place_used(rv.p, pt);
@@ -679,15 +751,20 @@ private:
               if (o >= 0) per[i].origins.push_back(static_cast<uint32_t>(o));
             }
             call_loans = addr[i].loans;
-            if (is_mut && may_hold_loans(sema_, place_type(b_, sema_, a.p))) targets.push_back({i, true});
+            if (is_mut && holds_refs(sema_, place_type(b_, sema_, a.p))) targets.push_back({i, true});
           } else {
-            read_into(per[i], a, pt, t.loc);
+            if (reborrows(a) && pty != UINT32_MAX) {
+              reborrow_into(per[i], a, mut_pointer_type(pty), pt, t.loc);
+              call_loans = per[i].loans;
+            } else {
+              read_into(per[i], a, pt, t.loc);
+            }
             if (is_borrow_type(sema_, operand_type(b_, sema_, a))) call_origins = per[i].origins;
             if (pty != UINT32_MAX) {
               const auto &ptt = sema_.types[pty];
               bool mut_ptr = (ptt.kind == sem_type_kind::ref_t && ptt.is_mut_ref) ||
                              (ptt.kind == sem_type_kind::view_t && ptt.is_mut_view);
-              if (mut_ptr && may_hold_loans(sema_, ptt.elem_type_id)) targets.push_back({i, false});
+              if (mut_ptr && holds_refs(sema_, ptt.elem_type_id)) targets.push_back({i, false});
             }
           }
           call.origins.push_back(std::move(call_origins));
@@ -713,7 +790,25 @@ private:
         write_dst(t.dest, pt, t.loc);
         // The result borrows the arguments.
         uint32_t dty = place_type(b_, sema_, t.dest);
-        if (may_hold_loans(sema_, dty)) {
+        if (!holds_refs(sema_, dty) && may_hold_loans(sema_, dty)) {
+          // An owner: it borrows only the allocator it is allocated by (the allocation intrinsic's
+          // or a class with `allocate` and `free` given for writing), and what the owners given
+          // to it by value hold.
+          value all;
+          for (size_t i = 0; i < n; ++i) {
+            if (t.args[i].kind == operand_kind::constant) continue;
+            const uint32_t aty = place_type(b_, sema_, t.args[i].p);
+            if (!by_ptr_arg[i]) {
+              if (!holds_refs(sema_, aty)) all.add(per[i]);
+              continue;
+            }
+            const bool allocator = (t.ck == callee_kind::intrinsic && !swap_intrinsic) || allocator_type(aty);
+            const place &ap = t.args[i].p;
+            if (!allocator || !mut_arg[i] || ap.base != base_kind::local) continue;
+            all.loans.push_back(new_loan(ap, loan_kind::lease, pt, t.loc));
+          }
+          sink(t.dest, all, pt, t.loc);
+        } else if (may_hold_loans(sema_, dty)) {
           value all = callee;
           for (size_t i = 0; i < n; ++i) {
             all.add(per[i]);
@@ -722,7 +817,7 @@ private:
             const auto &dt = sema_.types[dty];
             loan_kind k = mut_arg[i] ? loan_kind::mut : loan_kind::shared;
             if (dt.kind == sem_type_kind::ref_t) k = dt.is_mut_ref && mut_arg[i] ? loan_kind::mut : loan_kind::shared;
-            if (dt.kind == sem_type_kind::view_t) k = dt.is_mut_view && mut_arg[i] ? loan_kind::raw : loan_kind::shared;
+            if (dt.kind == sem_type_kind::view_t) k = dt.is_mut_view && mut_arg[i] ? loan_kind::mut : loan_kind::shared;
             if (t.ck == callee_kind::intrinsic && !swap_intrinsic) k = loan_kind::lease; // the allocator
             const place &ap = t.args[i].p;
             if (ap.base != base_kind::local) continue;
@@ -776,7 +871,6 @@ const char *kind_name(loan_kind k) {
   switch (k) {
     case loan_kind::shared: return "shared";
     case loan_kind::mut: return "mut";
-    case loan_kind::raw: return "raw";
     case loan_kind::tag: return "tag";
     case loan_kind::caller: return "caller";
     case loan_kind::lease: return "lease";
@@ -991,8 +1085,10 @@ private:
       } else {
         report(flow_check::borrow_conflict, p, inv->loan, inv->loc,
                std::string("cannot ") + access_verb(inv->access) + " '" + loan_name(inv->loan) + "' while " +
-                   (ln.kind == loan_kind::shared ? "borrowed" : "mutably borrowed") + " (borrowed at " + at(ln.loc) +
-                   ")");
+                   (ln.kind == loan_kind::lease
+                        ? "an owner allocated by it is alive (allocated at " + at(ln.loc) + ")"
+                        : std::string(ln.kind == loan_kind::shared ? "borrowed" : "mutably borrowed") + " (borrowed at " +
+                              at(ln.loc) + ")"));
       }
     }
     for (const auto *e : escape_[p]) check_escape(st, e->origin, p, e->loc);
@@ -1014,7 +1110,7 @@ private:
       auto k = f_.loans[l].kind;
       return k != loan_kind::tag && k != loan_kind::caller && k != loan_kind::lease;
     };
-    auto excl = [&](uint32_t l) { return f_.loans[l].kind == loan_kind::mut || f_.loans[l].kind == loan_kind::raw; };
+    auto excl = [&](uint32_t l) { return f_.loans[l].kind == loan_kind::mut; };
     for (const auto *c : call_[p]) {
       const size_t n = c->loans.size();
       std::vector<std::vector<uint32_t>> held(n);
@@ -1091,7 +1187,7 @@ private:
       for (uint32_t l = 0; l < nl_; ++l) {
         if (!st.test(bit(ptr, l))) continue;
         const auto &ln = f_.loans[l];
-        if (ln.kind != loan_kind::mut && ln.kind != loan_kind::raw && ln.kind != loan_kind::caller) continue;
+        if ((ln.kind != loan_kind::mut && ln.kind != loan_kind::caller) || ln.reborrow) continue;
         if (ln.local && ln.p.base == base_kind::local) {
           int32_t target = origin_of_local_[ln.p.index];
           if (target >= 0) {

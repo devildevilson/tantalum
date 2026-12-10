@@ -52,15 +52,18 @@ fn alloc_point_in(a : mut any, x : i32, y : i32) : variant(unique point, error) 
   }
 }
 
+// The drop log of the live guards and the drop count of `tracked_val`: module variables, as
+// several live objects may not each hold a mutable view of one array.
+static trace_log : mut array(i32, 16) = {}
+static trace_pos : mut i32 = 0
+static tracked_drops : mut i32 = 0
+
 class trace_guard {
   id : i32
-  log : view(mut i32)
-  pos : view(mut i32)
 
   dtor(this : mut self) {
-    i := usize(this.pos[0])
-    this.log[i] = this.id
-    this.pos[0] = this.pos[0] + 1
+    trace_log[usize(trace_pos)] = this.id
+    trace_pos = trace_pos + 1
   }
 }
 
@@ -91,14 +94,13 @@ class point {
 
 class tracked_val {
   val : i32
-  drops : view(mut i32)
 
   fn get_val(this : self) : i32 {
     return this.val
   }
 
   dtor(this : mut self) {
-    this.drops[0] = this.drops[0] + 1
+    tracked_drops = tracked_drops + 1
   }
 }
 
@@ -131,24 +133,21 @@ fn inspect_shared(s : shared tracked_val) : i32 {
 export v1 abi(std) {
   // 1. Reverse drop order across nested block, loop break/continue, and move suppression
   fn test_dtor_order() : i32 {
-    log : mut array(i32, 16) = {}
-    pos : mut array(i32, 1) = {}
-    lv := log.view_mut()
-    pv := pos.view_mut()
+    trace_pos = 0
 
     // Part A: nested block drops 3, 2, 1 in reverse
     do {
-      g1 : trace_guard = {1, lv, pv}
-      g2 : trace_guard = {2, lv, pv}
-      g3 : trace_guard = {3, lv, pv}
+      g1 : trace_guard = {1}
+      g2 : trace_guard = {2}
+      g3 : trace_guard = {3}
     }
     // log = [3, 2, 1], pos = 3
-    if pos[0] != 3 { return -1 }
-    if log[0] != 3 || log[1] != 2 || log[2] != 1 { return -2 }
+    if trace_pos != 3 { return -1 }
+    if trace_log[0] != 3 || trace_log[1] != 2 || trace_log[2] != 1 { return -2 }
 
     // Part B: loop with continue (drops inner 10) and break (drops inner 20)
     for i := 0..3 {
-      g_loop : trace_guard = {10 + i, lv, pv}
+      g_loop : trace_guard = {10 + i}
       if i == 0 {
         continue
       }
@@ -157,17 +156,17 @@ export v1 abi(std) {
       }
     }
     // log = [3, 2, 1, 10, 11], pos = 5
-    if pos[0] != 5 { return -3 }
-    if log[3] != 10 || log[4] != 11 { return -4 }
+    if trace_pos != 5 { return -3 }
+    if trace_log[3] != 10 || trace_log[4] != 11 { return -4 }
 
     // Part C: move suppresses original binding's dtor (only moved destination runs dtor!)
     do {
-      g_src : trace_guard = {77, lv, pv}
+      g_src : trace_guard = {77}
       g_dst := move g_src
     }
     // Only ONE drop of 77 (not two!)
-    if pos[0] != 6 { return -5 }
-    if log[5] != 77 { return -6 }
+    if trace_pos != 6 { return -5 }
+    if trace_log[5] != 77 { return -6 }
 
     return 100
   }
@@ -249,11 +248,10 @@ export v1 abi(std) {
   // 4. shared T lifecycle: single control+payload block, explicit .clone(), no refcount copy on read/borrow
   fn test_shared_lifecycle() : i32 {
     alloc::reset()
-    drops : mut array(i32, 1) = {}
-    dv := drops.view_mut()
+    tracked_drops = 0
 
     do {
-      r := shared(tracked_val, {21, dv})
+      r := shared(tracked_val, {21})
       if r is error { return -30 }
       if alloc::get_live_allocs() != 1 { return -31 }
 
@@ -274,20 +272,20 @@ export v1 abi(std) {
           do {
             c2 := c1.clone()
             if r.strong_count() != 3 { return -38 }
-            if drops[0] != 0 { return -39 }
+            if tracked_drops != 0 { return -39 }
           }
           // c2 dropped -> strong_count back to 2, dtor NOT run yet
           if r.strong_count() != 2 { return -40 }
-          if drops[0] != 0 { return -41 }
+          if tracked_drops != 0 { return -41 }
         }
         // c1 dropped -> strong_count back to 1, dtor still NOT run
         if r.strong_count() != 1 { return -42 }
-        if drops[0] != 0 { return -43 }
+        if tracked_drops != 0 { return -43 }
         if alloc::get_live_allocs() != 1 { return -44 }
       }
     }
     // Last owner `r` dropped -> dtor ran ONCE, heap block freed!
-    if drops[0] != 1 { return -45 }
+    if tracked_drops != 1 { return -45 }
     if alloc::get_live_allocs() != 0 { return -46 }
     if alloc::get_total_allocs() != 1 || alloc::get_total_frees() != 1 { return -47 }
     return 200
@@ -301,8 +299,7 @@ export v1 abi(std) {
   //    escaping `unique T`, `shared T`, OOM, and allocator-polymorphic template!)
   fn test_with_arena() : i32 {
     alloc::reset()
-    drops : mut array(i32, 1) = {}
-    dv := drops.view_mut()
+    tracked_drops = 0
 
     a1 : mut bump_arena = {}
     a1.init(512)
@@ -316,7 +313,7 @@ export v1 abi(std) {
       if a1.alloc_count != 1 { return -51 }
       if alloc::get_total_allocs() != 0 { return -52 }
 
-      rs := shared(tracked_val, {33, dv})
+      rs := shared(tracked_val, {33})
       if rs is error { return -53 }
       if a1.alloc_count != 2 { return -54 }
 
@@ -344,7 +341,7 @@ export v1 abi(std) {
     }
     // Outer `with` dropped r3, rs, r1 -> all 3 freed into a1, tracked_val dtor ran ONCE!
     if a1.free_count != 3 { return -62 }
-    if drops[0] != 1 { return -63 }
+    if tracked_drops != 1 { return -63 }
     if alloc::get_total_allocs() != 0 || alloc::get_total_frees() != 0 { return -64 }
 
     // 5b. Escaping `unique point` returned from polymorphic `alloc_point_in(a1, ...)`

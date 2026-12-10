@@ -3,6 +3,8 @@
 
 #include "sema_internal.hpp"
 
+#include <algorithm>
+
 namespace ta_comp {
 
 bool analyzer::is_fn_symbol_pure(const std::string &sym) const {
@@ -66,12 +68,14 @@ void analyzer::mark_var_moved(const std::string &name) {
     auto fit = scopes_[si - 1].find(name);
     if (fit != scopes_[si - 1].end()) {
       fit->second.is_moved = true;
+      fit->second.maybe_moved = false;
       if (fit->second.is_narrow_alias && !fit->second.narrow_origin_name.empty()) {
         std::string orig = fit->second.narrow_origin_name;
         for (size_t oj = si - 1; oj > 0; --oj) {
           auto ofit = scopes_[oj - 1].find(orig);
           if (ofit != scopes_[oj - 1].end()) {
             ofit->second.is_moved = true;
+            ofit->second.maybe_moved = false;
             break;
           }
         }
@@ -186,8 +190,8 @@ analyzer::moved_snapshot analyzer::capture_moved() const {
   moved_snapshot snap;
   snap.reserve(scopes_.size());
   for (const auto &sc : scopes_) {
-    std::unordered_map<std::string, bool> m;
-    for (const auto &[k, v] : sc) m[k] = v.is_moved;
+    std::unordered_map<std::string, uint8_t> m;
+    for (const auto &[k, v] : sc) m[k] = v.is_moved ? (v.maybe_moved ? 2 : 1) : 0;
     snap.push_back(std::move(m));
   }
   return snap;
@@ -198,7 +202,10 @@ void analyzer::restore_moved(const moved_snapshot &snap) {
   for (size_t i = 0; i < snap.size() && i < scopes_.size(); ++i) {
     for (const auto &[k, mv] : snap[i]) {
       auto it = scopes_[i].find(k);
-      if (it != scopes_[i].end()) it->second.is_moved = mv;
+      if (it != scopes_[i].end()) {
+        it->second.is_moved = mv != 0;
+        it->second.maybe_moved = mv == 2;
+      }
     }
   }
 }
@@ -207,9 +214,10 @@ void analyzer::restore_moved(const moved_snapshot &snap) {
 void analyzer::merge_moved_or(const moved_snapshot &a, const moved_snapshot &b) {
   for (size_t i = 0; i < scopes_.size(); ++i) {
     for (auto &[k, vb] : scopes_[i]) {
-      bool ma = (i < a.size() && a[i].count(k)) ? a[i].at(k) : false;
-      bool mb = (i < b.size() && b[i].count(k)) ? b[i].at(k) : false;
+      uint8_t ma = (i < a.size() && a[i].count(k)) ? a[i].at(k) : 0;
+      uint8_t mb = (i < b.size() && b[i].count(k)) ? b[i].at(k) : 0;
       vb.is_moved = ma || mb;
+      vb.maybe_moved = vb.is_moved && !(ma == 1 && mb == 1);
     }
   }
 }
@@ -736,6 +744,7 @@ bool analyzer::synthesize_lambda_or_local_fn(const fn_decl &lf,
         if (!check_move_vs_pending_defers(vname, cloc)) return false;
         if (!check_not_alloc_bound(vname, cloc, "move")) return false;
         vb->is_moved = true;
+        vb->maybe_moved = false;
       } else if (!is_ref && res_.types[vtid].is_move_only) {
         fail(cloc, "cannot capture move-only variable '" + vname + "' by value; use '[move " + vname + "]'");
         return false;
@@ -985,7 +994,7 @@ expr_info analyzer::check_callable_invoke(const expr *e, const expr *callee_e) {
         bool arg_mut = pmut ||
                        (res_.types[pt].kind == sem_type_kind::ref_t && res_.types[pt].is_mut_ref) ||
                        (res_.types[pt].kind == sem_type_kind::view_t && res_.types[pt].is_mut_view);
-        auto bs = extract_expr_borrows(e->elems[i].get(), arg_mut, true);
+        auto bs = extract_expr_borrows(e->elems[i].get(), arg_mut);
         for (const auto &bo : bs) {
           call_acc.push_back({bo.root_var, bo.field_name, bo.is_mut});
         }
@@ -1130,13 +1139,21 @@ expr_info analyzer::check_callable_invoke(const expr *e, const expr *callee_e) {
 }
 
 
+// `out_scope` is where the variable's storage lives: for a narrowing alias (`if v is T`), the
+// scope of the variable it narrows.
 var_binding *analyzer::lookup_var_with_scope(const std::string &name, uint32_t &out_scope) {
   for (size_t i = scopes_.size(); i > 0; --i) {
     auto it = scopes_[i - 1].find(name);
-    if (it != scopes_[i - 1].end()) {
-      out_scope = static_cast<uint32_t>(i - 1);
-      return &it->second;
+    if (it == scopes_[i - 1].end()) continue;
+    out_scope = static_cast<uint32_t>(i - 1);
+    const var_binding *cur = &it->second;
+    for (size_t j = i - 1; cur->is_narrow_alias && j > 0; --j) {
+      auto ot = scopes_[j - 1].find(cur->narrow_origin_name);
+      if (ot == scopes_[j - 1].end()) continue;
+      out_scope = static_cast<uint32_t>(j - 1);
+      cur = &ot->second;
     }
+    return &it->second;
   }
   return nullptr;
 }
@@ -1314,9 +1331,9 @@ bool analyzer::bind_alloc_result(const expr *e, const std::string &alloc_root) {
     }
     const var_binding *avb = alloc_root == "this" ? nullptr : lookup_var(alloc_root);
     if (alloc_root == "this" || (avb && avb->is_param)) return true; // the caller owns the allocator
-    fail(e->loc, "cannot return a value allocated by local allocator '" + alloc_root +
-                 "': it would outlive the allocator");
-    return false;
+    return fail_flow(flow_check::borrow_escape, e->loc,
+                     "cannot return a value allocated by local allocator '" + alloc_root +
+                         "': it would outlive the allocator");
   }
   fail(e->loc, "value allocated by local allocator '" + alloc_root +
                "' must directly initialize a local variable or be returned: it cannot outlive the allocator");
@@ -1328,9 +1345,9 @@ bool analyzer::check_alloc_not_in_use(const std::string &name, source_loc loc, c
   for (const auto &sc : scopes_) {
     for (const auto &[vname, vb] : sc) {
       if (vb.alloc_bound_to == name && !vb.is_moved) {
-        fail(loc, std::string("cannot ") + what + " allocator '" + name + "' while '" + vname +
-                  "' allocated from it is alive");
-        return false;
+        return fail_flow(flow_check::borrow_conflict, loc,
+                         std::string("cannot ") + what + " allocator '" + name + "' while '" + vname +
+                             "' allocated from it is alive");
       }
     }
   }
@@ -1444,7 +1461,33 @@ bool analyzer::extract_direct_lvalue_path(const expr *e, std::string &out_root, 
 }
 
 
-std::vector<borrow_origin> analyzer::extract_expr_borrows(const expr *e, bool as_mut, bool enforce_excl) {
+uint32_t analyzer::aggregate_elem_type(const expr *e, size_t i) {
+  auto &einfo = res_.fn_expr_info[cur_fn_sym_];
+  auto it = einfo.find(e);
+  if (it == einfo.end()) return UINT32_MAX;
+  const auto &ei = it->second;
+  if (ei.is_ctor_call) {
+    if (ei.ctor_class_tid >= res_.types.size()) return UINT32_MAX;
+    for (const auto &ci : res_.types[ei.ctor_class_tid].ctors) {
+      if (ci.elf_symbol == ei.resolved_symbol && i < ci.param_types.size()) return ci.param_types[i];
+    }
+    return UINT32_MAX;
+  }
+  if (ei.type_id >= res_.types.size()) return UINT32_MAX;
+  const auto &t = res_.types[ei.type_id];
+  if (!ei.field_arg_indices.empty() && t.kind == sem_type_kind::class_t) {
+    for (size_t fi = 0; fi < ei.field_arg_indices.size() && fi < t.fields.size(); ++fi) {
+      if (ei.field_arg_indices[fi] == i) return t.fields[fi].type_id;
+    }
+    return UINT32_MAX;
+  }
+  if (t.kind == sem_type_kind::array_t) return t.elem_type_id;
+  if (t.kind == sem_type_kind::tuple_t && e->elem_names.empty() && i < t.fields.size()) return t.fields[i].type_id;
+  return UINT32_MAX;
+}
+
+
+std::vector<borrow_origin> analyzer::extract_expr_borrows(const expr *e, bool as_mut) {
   std::vector<borrow_origin> out;
   if (!e) return out;
   if (e->kind == expr_kind::ident) {
@@ -1453,23 +1496,29 @@ std::vector<borrow_origin> analyzer::extract_expr_borrows(const expr *e, bool as
     if (!vb) {
       // Unqualified field of `this` (also a lambda capture): borrowed through the receiver.
       if (!cur_owner_class_.empty() && has_this_field(e->text)) {
-        out.push_back({"this", e->text, 0, true, as_mut, enforce_excl});
+        out.push_back({"this", e->text, 0, true, as_mut, {}, false, {}});
       }
       return out;
     }
     if (res_.types[vb->type_id].contains_ref) {
+      // A copy of a reference or a view reborrows through it; a copy of an object holding
+      // them only shares what it holds.
+      const auto k = res_.types[vb->type_id].kind;
+      const bool reborrow = k == sem_type_kind::ref_t || k == sem_type_kind::view_t;
       for (auto bo : vb->borrows) {
         if (!as_mut) bo.is_mut = false;
-        if (!enforce_excl) bo.enforce_exclusivity = false;
+        bo.inherited = true;
+        bo.reborrow_src = reborrow ? e->text : "";
+        if (reborrow) bo.via.push_back(e->text);
         out.push_back(std::move(bo));
       }
       return out;
     }
-    out.push_back({e->text, "", sc, vb->is_param, as_mut, enforce_excl});
+    out.push_back({e->text, "", sc, vb->is_param, as_mut, {}, false, {}});
     return out;
   }
   if (e->kind == expr_kind::this_expr) {
-    out.push_back({"this", "", 0, true, as_mut, enforce_excl});
+    out.push_back({"this", "", 0, true, as_mut, {}, false, {}});
     return out;
   }
   if (e->kind == expr_kind::field && e->lhs) {
@@ -1479,22 +1528,22 @@ std::vector<borrow_origin> analyzer::extract_expr_borrows(const expr *e, bool as
       if (vb) {
         const auto &bt = res_.types[vb->type_id];
         if (bt.kind == sem_type_kind::ref_t) {
-          return extract_expr_borrows(e->lhs.get(), as_mut, enforce_excl);
+          return extract_expr_borrows(e->lhs.get(), as_mut);
         }
         if (bt.kind == sem_type_kind::class_t || bt.kind == sem_type_kind::tuple_t) {
-          out.push_back({e->lhs->text, e->text, sc, vb->is_param, as_mut, enforce_excl});
+          out.push_back({e->lhs->text, e->text, sc, vb->is_param, as_mut, {}, false, {}});
           return out;
         }
       }
     }
     if (e->lhs->kind == expr_kind::this_expr) {
-      out.push_back({"this", e->text, 0, true, as_mut, enforce_excl});
+      out.push_back({"this", e->text, 0, true, as_mut, {}, false, {}});
       return out;
     }
-    return extract_expr_borrows(e->lhs.get(), as_mut, enforce_excl);
+    return extract_expr_borrows(e->lhs.get(), as_mut);
   }
   if (e->kind == expr_kind::index && e->lhs) {
-    return extract_expr_borrows(e->lhs.get(), as_mut, enforce_excl);
+    return extract_expr_borrows(e->lhs.get(), as_mut);
   }
   if (e->kind == expr_kind::call) {
     auto eit = res_.fn_expr_info[cur_fn_sym_].find(e);
@@ -1507,7 +1556,7 @@ std::vector<borrow_origin> analyzer::extract_expr_borrows(const expr *e, bool as
       if (ei.builtin == expr_builtin_op::view_as_op ||
           ei.builtin == expr_builtin_op::view_as_mut_op) {
         if (e->elems.size() >= 2) {
-          return extract_expr_borrows(e->elems[1].get(), as_mut, enforce_excl);
+          return extract_expr_borrows(e->elems[1].get(), as_mut);
         }
       }
       if (ei.builtin == expr_builtin_op::view_from_agg ||
@@ -1515,7 +1564,7 @@ std::vector<borrow_origin> analyzer::extract_expr_borrows(const expr *e, bool as
           ei.builtin == expr_builtin_op::view_slice ||
           ei.builtin == expr_builtin_op::seq_get) {
         if (e->lhs && e->lhs->kind == expr_kind::field) {
-          return extract_expr_borrows(e->lhs->lhs.get(), as_mut, enforce_excl);
+          return extract_expr_borrows(e->lhs->lhs.get(), as_mut);
         }
       }
       if (ei.is_method_call && e->lhs && e->lhs->kind == expr_kind::field) {
@@ -1523,7 +1572,7 @@ std::vector<borrow_origin> analyzer::extract_expr_borrows(const expr *e, bool as
         const auto &rt = res_.types[ei.type_id];
         if (rt.kind == sem_type_kind::ref_t) ret_mut = rt.is_mut_ref;
         else if (rt.kind == sem_type_kind::view_t) ret_mut = rt.is_mut_view;
-        return extract_expr_borrows(e->lhs->lhs.get(), ret_mut, enforce_excl);
+        return extract_expr_borrows(e->lhs->lhs.get(), ret_mut);
       }
       // Free function call returning a borrow: conservatively union origins of ref/borrow/ptr args
       for (size_t i = 0; i < e->elems.size(); ++i) {
@@ -1538,7 +1587,15 @@ std::vector<borrow_origin> analyzer::extract_expr_borrows(const expr *e, bool as
           }
         }
         if (arg_has_ref || arg_by_ptr) {
-          auto sub = extract_expr_borrows(e->elems[i].get(), as_mut, enforce_excl);
+          // A reference or view argument is borrowed as its parameter is.
+          bool arg_mut = as_mut;
+          auto cp = call_param_tids_.find(e);
+          if (cp != call_param_tids_.end() && cp->second.count(i)) {
+            const auto &pt = res_.types[cp->second.at(i)];
+            if (pt.kind == sem_type_kind::ref_t) arg_mut = pt.is_mut_ref;
+            else if (pt.kind == sem_type_kind::view_t) arg_mut = pt.is_mut_view;
+          }
+          auto sub = extract_expr_borrows(e->elems[i].get(), arg_mut);
           out.insert(out.end(), sub.begin(), sub.end());
         }
       }
@@ -1550,12 +1607,27 @@ std::vector<borrow_origin> analyzer::extract_expr_borrows(const expr *e, bool as
     if (eit != res_.fn_expr_info[cur_fn_sym_].end()) {
       uint32_t ctid = eit->second.type_id;
       for (const auto &cap : eit->second.lambda_caps) {
+        if (!cap.is_ref && !cap.outer_var.empty() && cap.field_idx < res_.types[ctid].fields.size()) {
+          // A value captured by copy or move brings what it borrows.
+          const auto &ft = res_.types[res_.types[ctid].fields[cap.field_idx].type_id];
+          if (ft.contains_ref) {
+            expr v;
+            v.kind = expr_kind::ident;
+            v.loc = e->loc;
+            v.text = cap.outer_var;
+            const bool vmut = (ft.kind == sem_type_kind::ref_t && ft.is_mut_ref) ||
+                              (ft.kind == sem_type_kind::view_t && ft.is_mut_view) || ft.kind == sem_type_kind::class_t;
+            auto sub = extract_expr_borrows(&v, vmut);
+            out.insert(out.end(), sub.begin(), sub.end());
+          }
+          continue;
+        }
         if (cap.is_ref && !cap.outer_var.empty()) {
           uint32_t sc = 0;
           var_binding *ovb = lookup_var_with_scope(cap.outer_var, sc);
           if (ovb) {
             bool cmut = res_.types[ctid].fields[cap.field_idx].is_mut;
-            out.push_back({cap.outer_var, "", sc, ovb->is_param, cmut, true});
+            out.push_back({cap.outer_var, "", sc, ovb->is_param, cmut, {}, false, {}});
           }
         }
       }
@@ -1563,27 +1635,39 @@ std::vector<borrow_origin> analyzer::extract_expr_borrows(const expr *e, bool as
     return out;
   }
   if (e->kind == expr_kind::tuple_lit || e->kind == expr_kind::type_ctor) {
-    for (const auto &el : e->elems) {
-      auto sub = extract_expr_borrows(el.get(), as_mut, enforce_excl);
+    for (size_t i = 0; i < e->elems.size(); ++i) {
+      // Where the element is stored: a value of a type without references borrows nothing, and
+      // a reference or view is as mutable as its field.
+      bool el_mut = as_mut;
+      const uint32_t dt = aggregate_elem_type(e, i);
+      if (dt != UINT32_MAX) {
+        const auto &d = res_.types[dt];
+        if (!d.contains_ref && d.kind != sem_type_kind::ref_t) continue;
+        if (d.kind == sem_type_kind::ref_t) el_mut = d.is_mut_ref;
+        else if (d.kind == sem_type_kind::view_t) el_mut = d.is_mut_view;
+        else if (d.kind == sem_type_kind::runtime_iface_t) el_mut = d.runtime_own == TA_OWN_MUT_BORROW;
+        else el_mut = true; // an object: what it holds, as it holds it
+      }
+      auto sub = extract_expr_borrows(e->elems[i].get(), el_mut);
       out.insert(out.end(), sub.begin(), sub.end());
     }
     return out;
   }
   if (e->kind == expr_kind::or_else) {
-    auto s1 = extract_expr_borrows(e->lhs.get(), as_mut, enforce_excl);
-    auto s2 = extract_expr_borrows(e->rhs.get(), as_mut, enforce_excl);
+    auto s1 = extract_expr_borrows(e->lhs.get(), as_mut);
+    auto s2 = extract_expr_borrows(e->rhs.get(), as_mut);
     out.insert(out.end(), s1.begin(), s1.end());
     out.insert(out.end(), s2.begin(), s2.end());
     auto eit = res_.fn_expr_info[cur_fn_sym_].find(e);
     if (eit != res_.fn_expr_info[cur_fn_sym_].end() && eit->second.or_block_yield_expr) {
-      auto s3 = extract_expr_borrows(eit->second.or_block_yield_expr, as_mut, enforce_excl);
+      auto s3 = extract_expr_borrows(eit->second.or_block_yield_expr, as_mut);
       out.insert(out.end(), s3.begin(), s3.end());
     }
     return out;
   }
   if (e->kind == expr_kind::ternary) {
-    auto s1 = extract_expr_borrows(e->rhs.get(), as_mut, enforce_excl);
-    auto s2 = extract_expr_borrows(e->else_expr.get(), as_mut, enforce_excl);
+    auto s1 = extract_expr_borrows(e->rhs.get(), as_mut);
+    auto s2 = extract_expr_borrows(e->else_expr.get(), as_mut);
     out.insert(out.end(), s1.begin(), s1.end());
     out.insert(out.end(), s2.begin(), s2.end());
     return out;
@@ -1595,17 +1679,24 @@ std::vector<borrow_origin> analyzer::extract_expr_borrows(const expr *e, bool as
 bool analyzer::check_borrow_conflict(source_loc loc, const std::string &target_var,
                            const std::string &target_field, bool want_mut,
                            const std::string &ignore_var,
-                           const std::string &ignore_var2) {
+                           const std::string &ignore_var2,
+                           const std::vector<std::string> *via, bool rebinds) {
   for (size_t si = 0; si < scopes_.size(); ++si) {
     for (const auto &[bname, vb] : scopes_[si]) {
-      if (bname == ignore_var || (!ignore_var2.empty() && bname == ignore_var2) ||
-          vb.borrows.empty() || vb.is_moved) continue;
+      if (bname == ignore_var || (!ignore_var2.empty() && bname == ignore_var2) || vb.borrows.empty()) continue;
       // Skip checking a variable against its own parameter self-origin
       if (bname == target_var) continue;
-      if (!vb.is_pinned_borrow && !is_var_used_later(bname, static_cast<uint32_t>(si))) continue;
+      if (via && std::find(via->begin(), via->end(), bname) != via->end()) continue;
+      // A holder with a destructor uses its borrows when its scope ends (unless moved out on
+      // every path).
+      const bool dropped_later = res_.types[vb.type_id].needs_drop && !vb.is_narrow_alias &&
+                                 (!vb.is_moved || vb.maybe_moved);
+      if (vb.is_moved && !dropped_later) continue;
+      if (!vb.is_pinned_borrow && !dropped_later && !is_var_used_later(bname, static_cast<uint32_t>(si))) continue;
       for (const auto &bo : vb.borrows) {
-        if (!bo.enforce_exclusivity) continue;
-        if (!borrows_overlap(bo.root_var, bo.field_name, target_var, target_field)) continue;
+        // A copy of `target_var` (or of a copy of it) reborrows what it holds.
+        const bool through = !rebinds && std::find(bo.via.begin(), bo.via.end(), target_var) != bo.via.end();
+        if (!through && !borrows_overlap(bo.root_var, bo.field_name, target_var, target_field)) continue;
         std::string holder = vb.is_pinned_borrow ? "for loop iterator" : ("'" + bname + "'");
         if (want_mut) {
           if (fail_flow(flow_check::borrow_conflict, loc,
@@ -1627,6 +1718,27 @@ bool analyzer::check_borrow_conflict(source_loc loc, const std::string &target_v
     }
   }
   return true;
+}
+
+
+bool analyzer::check_new_borrows(source_loc loc, const std::vector<borrow_origin> &bs, const std::string &ignore_var) {
+  for (const auto &bo : bs) {
+    if (!bo.reborrow_src.empty() &&
+        !check_borrow_conflict(loc, bo.reborrow_src, "", bo.is_mut, ignore_var, "", &bo.via)) {
+      return false;
+    }
+    if (bo.inherited) continue;
+    if (!check_borrow_conflict(loc, bo.root_var, bo.field_name, bo.is_mut, ignore_var, "", &bo.via)) return false;
+  }
+  return true;
+}
+
+
+bool analyzer::check_ref_var_use(const expr *e, bool want_mut) {
+  if (!e || e->kind != expr_kind::ident) return true;
+  var_binding *vb = lookup_var(e->text);
+  if (!vb || res_.types[vb->type_id].kind != sem_type_kind::ref_t) return true;
+  return check_borrow_conflict(e->loc, e->text, "", want_mut);
 }
 
 
@@ -1692,10 +1804,7 @@ bool analyzer::check_borrow_store(source_loc loc, const expr *dst, uint32_t dst_
         }
         continue;
       }
-      if (bo.enforce_exclusivity &&
-          !check_borrow_conflict(loc, bo.root_var, bo.field_name, bo.is_mut, dst->text)) {
-        return false;
-      }
+      if (!check_new_borrows(loc, {bo}, dst->text)) return false;
     }
     if (replace) {
       dst_vb->borrows = std::move(rhs);
@@ -1708,7 +1817,7 @@ bool analyzer::check_borrow_store(source_loc loc, const expr *dst, uint32_t dst_
   }
 
   // Through `ref mut`, a struct field (`outer.v = ...`), or an array/view element (`arr[0] = ...`)
-  auto lhs_origins = extract_expr_borrows(dst, true, false);
+  auto lhs_origins = extract_expr_borrows(dst, true);
   bool dst_is_param = false;
   uint32_t min_dst_scope = UINT32_MAX;
   std::string dst_desc = "target";
@@ -1731,10 +1840,7 @@ bool analyzer::check_borrow_store(source_loc loc, const expr *dst, uint32_t dst_
       }
       continue;
     }
-    if (bo.enforce_exclusivity &&
-        !check_borrow_conflict(loc, bo.root_var, bo.field_name, bo.is_mut, dst_desc)) {
-      return false;
-    }
+    if (!check_new_borrows(loc, {bo}, dst_desc)) return false;
   }
   // Propagate borrows onto the owning outer aggregate if it's a direct local variable
   std::string root_v, root_f;
@@ -1766,8 +1872,8 @@ bool analyzer::check_call_borrow_effects(source_loc loc, const std::vector<call_
     if (!ca.arg) continue;
     uint32_t at = arg_tid(ca.arg);
     if (at == UINT32_MAX || !res_.types[at].contains_ref) continue;
-    for (const auto &bo : extract_expr_borrows(ca.arg, writes_view(ca.param_tid), true)) {
-      if (bo.enforce_exclusivity) acc.push_back({bo.root_var, bo.field_name, bo.is_mut});
+    for (const auto &bo : extract_expr_borrows(ca.arg, writes_view(ca.param_tid))) {
+      acc.push_back({bo.root_var, bo.field_name, bo.is_mut});
     }
   }
   if (!check_call_aliasing(loc, acc)) return false;
@@ -1789,7 +1895,7 @@ bool analyzer::check_call_borrow_effects(source_loc loc, const std::vector<call_
       const bool carries = at != UINT32_MAX && res_.types[at].contains_ref;
       const bool param_is_ref = res_.types[args[j].param_tid].kind == sem_type_kind::ref_t;
       if (carries) {
-        auto sub = extract_expr_borrows(a, false, false);
+        auto sub = extract_expr_borrows(a, true); // as the argument holds them
         src.insert(src.end(), sub.begin(), sub.end());
       }
       if (args[j].by_ptr || param_is_ref) {
@@ -1797,9 +1903,9 @@ bool analyzer::check_call_borrow_effects(source_loc loc, const std::vector<call_
         uint32_t sc = 0;
         if (extract_direct_lvalue_path(a, rv, rf)) {
           if (rv == "this") {
-            src.push_back({"this", rf, 0, true, false, false});
+            src.push_back({"this", rf, 0, true, false, {}, false, {}});
           } else if (var_binding *vb = lookup_var_with_scope(rv, sc)) {
-            src.push_back({rv, rf, sc, vb->is_param, false, false});
+            src.push_back({rv, rf, sc, vb->is_param, false, {}, false, {}});
           }
         }
       }
@@ -1815,13 +1921,13 @@ bool analyzer::check_call_borrow_effects(source_loc loc, const std::vector<call_
 }
 
 
-std::vector<borrow_origin> analyzer::borrows_for(const expr *e, uint32_t target_tid, bool as_mut, bool excl) {
-  auto out = extract_expr_borrows(e, as_mut, excl);
+std::vector<borrow_origin> analyzer::borrows_for(const expr *e, uint32_t target_tid, bool as_mut) {
+  auto out = extract_expr_borrows(e, as_mut);
   if (res_.types[target_tid].kind != sem_type_kind::ref_t) return out;
   std::string rv, rf;
   if (!extract_direct_lvalue_path(e, rv, rf)) return out;
   if (rv == "this") {
-    out.push_back({"this", rf, 0, true, as_mut, excl});
+    out.push_back({"this", rf, 0, true, as_mut, {}, false, {}});
     return out;
   }
   uint32_t sc = 0;
@@ -1830,7 +1936,7 @@ std::vector<borrow_origin> analyzer::borrows_for(const expr *e, uint32_t target_
   for (const auto &bo : out) {
     if (bo.root_var == rv && bo.field_name == rf) return out;
   }
-  out.push_back({rv, rf, sc, vb->is_param, as_mut, excl});
+  out.push_back({rv, rf, sc, vb->is_param, as_mut, {}, false, {}});
   return out;
 }
 

@@ -267,7 +267,7 @@ test "checked byte-buffer placement: ta::construct, ta::destroy, ta::view_as*" {
 
   // Mutate through view_as_mut and observe through read-only view_as
   pairs_mut[1].a = u8(77)
-  pairs_ro := ta::view_as(byte_pair, raw.view().slice(usize(0), usize(4)))
+  pairs_ro := ta::view_as(byte_pair, buf.slice(usize(0), usize(4))) // `raw` is borrowed by `buf`
   assert(pairs_ro[1].a == u8(77))
   assert(pairs_ro[1].b == u8(44))
 

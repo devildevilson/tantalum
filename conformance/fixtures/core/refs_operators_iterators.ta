@@ -303,17 +303,18 @@ test "borrow-by-default vs explicit copy parameter" {
   cnt : mut array(i32, 1) = {}
   b : heavy_box = {42, cnt.view_mut()}
 
+  // `b` holds the mutable view of `cnt`: the counter is read through it.
   // Borrow-by-default: ZERO copies!
   assert(inspect_borrow(b) == 84)
-  assert(cnt[0] == 0)
+  assert(b.copies[0] == 0)
 
   // Explicit `copy`: invokes copy(o) once!
   assert(take_explicit_copy(b) == 43)
-  assert(cnt[0] == 1)
+  assert(b.copies[0] == 1)
 
   // `mut copy`: invokes copy(o), mutates local copy, caller `b.val` unchanged!
   assert(take_mut_copy(b) == 142)
-  assert(cnt[0] == 2)
+  assert(b.copies[0] == 2)
   assert(b.val == 42)
 }
 

@@ -273,7 +273,7 @@ fn placement() : i32 {
   raw : mut array(u8, 4) = {}
   buf := raw.view_mut()
   ta::construct(byte_pair, buf.slice(usize(0), usize(2)), byte_pair{11, 22})
-  pairs := ta::view_as(byte_pair, raw.view().slice(usize(0), usize(2)))
+  pairs := ta::view_as(byte_pair, buf.slice(usize(0), usize(2)))
   r : mut i32 = i32(pairs[0].a) * 100 + i32(pairs[0].b)
   ta::destroy(byte_pair, buf.slice(usize(0), usize(2)))
   e := ta::construct(guarded, buf.slice(usize(2), usize(3)), guarded{-1})

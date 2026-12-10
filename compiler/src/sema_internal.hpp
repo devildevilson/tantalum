@@ -77,7 +77,14 @@ struct borrow_origin {
   uint32_t root_scope = 0;
   bool is_param = false;
   bool is_mut = false;
-  bool enforce_exclusivity = true;
+  // The borrow-holding variables it was copied through, innermost last (`rr := r` with `r`
+  // borrowing `x`: a borrow of `x` via `r`). While the copy lives they are reborrowed: using them
+  // conflicts as using `x` would.
+  std::vector<std::string> via;
+  // Copied from a variable that already held it: the copy does not access the borrowed memory.
+  bool inherited = false;
+  // Copied from this `ref` / `view` variable just now: the copy accesses what it points at.
+  std::string reborrow_src;
 };
 
 struct var_binding {
@@ -93,6 +100,7 @@ struct var_binding {
   std::string const_str;
   const tavl_value *tavl_val = nullptr;
   bool is_moved = false;
+  bool maybe_moved = false; // moved on some paths only: its destructor may still run
   bool is_borrow_param = false;
   bool is_param = false;
   bool is_pinned_borrow = false;
@@ -348,6 +356,8 @@ private:
   uint32_t lambda_counter_ = 0;
 
   std::unordered_map<std::string, uint32_t> fn_functor_types_;
+  // Parameter type of each argument of a free function call, by argument index.
+  std::unordered_map<const expr *, std::unordered_map<size_t, uint32_t>> call_param_tids_;
 
   std::unordered_map<std::string, size_t> global_functor_by_name_;
 
@@ -395,11 +405,12 @@ private:
   bool check_narrowed_mut_arg(const expr *arg, uint32_t param_tid);
   // Borrows of a value of `e` stored as `target_tid`: a `ref` made from an lvalue also borrows
   // the lvalue's own storage, not just the references inside it.
-  std::vector<borrow_origin> borrows_for(const expr *e, uint32_t target_tid, bool as_mut, bool excl);
+  std::vector<borrow_origin> borrows_for(const expr *e, uint32_t target_tid, bool as_mut);
 
   // Back edge of a loop: a variable that lives across iterations must not still be moved when
   // control returns to the loop head (end of the body or `continue`), unless it already was.
-  using moved_snapshot = std::vector<std::unordered_map<std::string, bool>>;
+  // Per variable: 0 not moved, 1 moved, 2 moved on some paths.
+  using moved_snapshot = std::vector<std::unordered_map<std::string, uint8_t>>;
   struct loop_move_ctx {
     moved_snapshot entry;
     std::string iter_var;   // per-iteration loop variable (fresh binding each iteration)
@@ -692,12 +703,22 @@ private:
   static bool borrows_overlap(const std::string &v1, const std::string &f1,
                               const std::string &v2, const std::string &f2);
   bool extract_direct_lvalue_path(const expr *e, std::string &out_root, std::string &out_field);
-  std::vector<borrow_origin> extract_expr_borrows(const expr *e, bool as_mut, bool enforce_excl);
+  std::vector<borrow_origin> extract_expr_borrows(const expr *e, bool as_mut);
+  // The type element `i` of a tuple, array or class literal is stored as (UINT32_MAX: unknown).
+  uint32_t aggregate_elem_type(const expr *e, size_t i);
+  // `via`: the holders a new borrow is taken through (they are suspended, not in conflict).
+  // `rebinds`: a new value for a reference or view variable itself; its copies keep their target.
   bool check_borrow_conflict(source_loc loc, const std::string &target_var,
                              const std::string &target_field, bool want_mut,
                              const std::string &ignore_var = "",
-                             const std::string &ignore_var2 = "");
+                             const std::string &ignore_var2 = "",
+                             const std::vector<std::string> *via = nullptr, bool rebinds = false);
   bool check_call_aliasing(source_loc loc, const std::vector<call_borrow_access> &acc);
+  // Taking the borrows `bs` (a new value stored somewhere): a new borrow accesses its memory, a
+  // reborrow the variable it goes through; a borrow copied from a holder accesses nothing.
+  bool check_new_borrows(source_loc loc, const std::vector<borrow_origin> &bs, const std::string &ignore_var = "");
+  // A `ref` variable used as a whole (`f(r)`): conflicts with the copies of it still in use.
+  bool check_ref_var_use(const expr *e, bool want_mut);
   // Storing a value that carries `rhs` borrows into the lvalue `dst` (whose declared type is
   // `dst_decl_tid`): every origin must outlive the destination and must not conflict with live
   // borrows; the destination's root variable then holds the origins (`replace` for a plain

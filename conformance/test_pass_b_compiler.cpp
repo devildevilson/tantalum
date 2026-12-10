@@ -427,7 +427,7 @@ void test_negative_pass_b_rules() {
       "  r1 = 20\n"
       "  return use_ref(r2)\n"
       "}\n",
-      "mutably borrowed", __LINE__);
+      "while borrowed by 'r2'", __LINE__);
 
   // 6. Positive: pure by-value arg does NOT pollute return lifetime!
   expect_compile_ok(

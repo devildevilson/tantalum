@@ -44,7 +44,6 @@ namespace ta_comp::mir {
 enum class loan_kind : uint8_t {
   shared,
   mut,
-  raw,    // `view(mut T)`: not exclusive, only the borrowed memory must stay alive
   tag,    // the alternative of a narrowed variant
   caller, // the memory a reference parameter points at: never in conflict, it routes stores
   lease,  // an owner allocated by an allocator: it must not be replaced, moved or end before it
@@ -59,6 +58,7 @@ struct loan {
   uint32_t point = 0;
   uint32_t twin = 0;  // the shared loan a shared reborrow turns it into (itself unless `mut`)
   uint32_t exempt_index = UINT32_MAX; // a `for` pin: accesses through this index local are the loop's own
+  bool reborrow = false; // of what a reference or view points at: stores go where its own loans lead
   source_loc loc;
 };
 

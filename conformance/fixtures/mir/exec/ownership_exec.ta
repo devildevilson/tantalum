@@ -9,51 +9,55 @@ error own_err {
   stop
 }
 
+// The log of the live guards. A module variable: several live objects may not each hold a
+// mutable view of one array.
+static log_buf : mut array(i32, 8) = {}
+static log_pos : mut i32 = 0
+
+fn reset_log() {
+  log_pos = 0
+  for i : mut = usize(0); i < usize(8); i += usize(1) { log_buf[i] = 0 }
+}
+
+fn note(v : i32) {
+  log_buf[usize(log_pos)] = v
+  log_pos = log_pos + 1
+}
+
 // Appends its id to the log when dropped.
 class guard {
   id : i32
-  log : view(mut i32)
-  pos : view(mut i32)
 
   dtor(this : mut self) {
-    i := usize(this.pos[0])
-    this.log[i] = this.id
-    this.pos[0] = this.pos[0] + 1
+    note(this.id)
   }
 }
 
-fn note(log : view(mut i32), pos : view(mut i32), v : i32) {
-  i := usize(pos[0])
-  log[i] = v
-  pos[0] = pos[0] + 1
-}
+// Copies [0], moves [1], drops [2] and swaps [3] of `tracked`.
+static tracked_ev : mut array(i32, 4) = {}
 
-// Counts copies [0], moves [1] and drops [2].
 class tracked {
   id : i32
-  ev : view(mut i32)
 
   copy(o) {
     id = o.id + 10
-    ev = o.ev
-    ev[0] = ev[0] + 1
+    tracked_ev[0] = tracked_ev[0] + 1
   }
 
   move(o) {
     id = o.id + 100
-    ev = o.ev
-    ev[1] = ev[1] + 1
+    tracked_ev[1] = tracked_ev[1] + 1
   }
 
   swap(o) {
     t := id
     id = o.id
     o.id = t
-    ev[3] = ev[3] + 1
+    tracked_ev[3] = tracked_ev[3] + 1
   }
 
   dtor(this : mut self) {
-    this.ev[2] = this.ev[2] + 1
+    tracked_ev[2] = tracked_ev[2] + 1
   }
 }
 
@@ -65,22 +69,18 @@ class holder {
 class pair_guard {
   g1 : guard
   g2 : guard
-  log : view(mut i32)
-  pos : view(mut i32)
 
-  ctor(fail_after_first : bool, lg : view(mut i32), ps : view(mut i32)) : error {
-    log = lg
-    pos = ps
-    g1 = {1, lg, ps}
+  ctor(fail_after_first : bool) : error {
+    g1 = {1}
     if fail_after_first {
       return own_err::bad_init
     }
-    g2 = {2, lg, ps}
+    g2 = {2}
     return error(0)
   }
 
   dtor(this : mut self) {
-    note(this.log, this.pos, 99)
+    note(99)
   }
 }
 
@@ -103,75 +103,75 @@ fn take_guard(g : move guard) : i32 {
   return g.id * 2
 }
 
-fn scopes(lg : view(mut i32), ps : view(mut i32)) {
-  a : guard = {1, lg, ps}
+fn scopes() {
+  a : guard = {1}
   do {
-    b : guard = {2, lg, ps}
-    c : guard = {3, lg, ps}
+    b : guard = {2}
+    c : guard = {3}
   }
-  d : guard = {4, lg, ps}
+  d : guard = {4}
 }
 
-fn early(lg : view(mut i32), ps : view(mut i32), stop_early : bool) : i32 {
-  a : guard = {1, lg, ps}
+fn early(stop_early : bool) : i32 {
+  a : guard = {1}
   if stop_early {
-    b : guard = {2, lg, ps}
+    b : guard = {2}
     return 7
   }
-  c : guard = {3, lg, ps}
+  c : guard = {3}
   return 8
 }
 
-fn loops(lg : view(mut i32), ps : view(mut i32)) {
+fn loops() {
   for i : mut = 0; i < 4; i += 1 {
-    g : guard = {10 + i, lg, ps}
+    g : guard = {10 + i}
     if i == 1 { continue }
     if i == 2 { break }
   }
 }
 
-fn moves(lg : view(mut i32), ps : view(mut i32), give : bool) : i32 {
-  a : guard = {1, lg, ps}
+fn moves(give : bool) : i32 {
+  a : guard = {1}
   r : mut i32 = 0
   if give {
     r = take_guard(move a)
   }
-  note(lg, ps, 50)
+  note(50)
   return r
 }
 
-fn reassign(lg : view(mut i32), ps : view(mut i32)) {
-  a : mut guard = {1, lg, ps}
-  a = {2, lg, ps}
-  note(lg, ps, 50)
+fn reassign() {
+  a : mut guard = {1}
+  a = {2}
+  note(50)
   b := move a
-  a = {3, lg, ps}
-  note(lg, ps, 51)
+  a = {3}
+  note(51)
 }
 
-fn temps(lg : view(mut i32), ps : view(mut i32)) : i32 {
-  n := read_guard(guard{5, lg, ps})
-  note(lg, ps, 50)
-  guard{6, lg, ps}
-  note(lg, ps, 51)
+fn temps() : i32 {
+  n := read_guard(guard{5})
+  note(50)
+  guard{6}
+  note(51)
   return n
 }
 
-fn defers(lg : view(mut i32), ps : view(mut i32), fail_it : bool) : variant(i32, error) {
-  g : guard = {1, lg, ps}
-  defer note(lg, ps, 20)
-  errdefer note(lg, ps, 30)
-  h : guard = {2, lg, ps}
+fn defers(fail_it : bool) : variant(i32, error) {
+  g : guard = {1}
+  defer note(20)
+  errdefer note(30)
+  h : guard = {2}
   if fail_it {
     return own_err::stop
   }
   return 5
 }
 
-fn defer_scope(lg : view(mut i32), ps : view(mut i32)) {
+fn defer_scope() {
   for i : mut = 0; i < 2; i += 1 {
-    g : guard = {10 + i, lg, ps}
-    defer note(lg, ps, 20 + i)
+    g : guard = {10 + i}
+    defer note(20 + i)
   }
 }
 
@@ -185,16 +185,16 @@ fn drop_fails_value(fail_it : bool) : variant(i32, error) {
   return 3
 }
 
-fn drop_fails_errdefer(lg : view(mut i32), ps : view(mut i32)) : error {
-  errdefer note(lg, ps, 30)
+fn drop_fails_errdefer() : error {
+  errdefer note(30)
   f : fallible = {true}
   return error(0)
 }
 
-fn variant_drop(lg : view(mut i32), ps : view(mut i32), pick : bool) : i32 {
+fn variant_drop(pick : bool) : i32 {
   v : mut variant(guard, i32) = 0
   if pick {
-    v = guard{7, lg, ps}
+    v = guard{7}
   }
   match v {
     guard { return v.id }
@@ -202,93 +202,88 @@ fn variant_drop(lg : view(mut i32), ps : view(mut i32), pick : bool) : i32 {
   }
 }
 
-fn match_temp(lg : view(mut i32), ps : view(mut i32)) : i32 {
+fn match_temp() : i32 {
   r : mut i32 = 0
-  match (pair_guard{false, lg, ps}) {
+  match (pair_guard{false}) {
     pair_guard { r = 1 }
     error { r = 2 }
   }
-  note(lg, ps, 50)
+  note(50)
   return r
 }
 
-fn destructure(lg : view(mut i32), ps : view(mut i32)) : i32 {
-  {a, _, c} := {guard{1, lg, ps}, guard{2, lg, ps}, guard{3, lg, ps}}
-  note(lg, ps, 50)
+fn destructure() : i32 {
+  {a, _, c} := {guard{1}, guard{2}, guard{3}}
+  note(50)
   return a.id + c.id
 }
 
 test "scope exit drops in reverse order" {
-  log : mut array(i32, 8) = {}
-  pos : mut array(i32, 1) = {}
-  scopes(log.view_mut(), pos.view_mut())
-  assert(pos[0] == 4)
-  assert(log[0] == 3 && log[1] == 2 && log[2] == 4 && log[3] == 1)
+  reset_log()
+  scopes()
+  assert(log_pos == 4)
+  assert(log_buf[0] == 3 && log_buf[1] == 2 && log_buf[2] == 4 && log_buf[3] == 1)
 }
 
 test "return, break and continue drop what is in scope" {
-  log : mut array(i32, 8) = {}
-  pos : mut array(i32, 1) = {}
-  assert(early(log.view_mut(), pos.view_mut(), true) == 7)
-  assert(pos[0] == 2 && log[0] == 2 && log[1] == 1)
-  pos[0] = 0
-  assert(early(log.view_mut(), pos.view_mut(), false) == 8)
-  assert(pos[0] == 2 && log[0] == 3 && log[1] == 1)
-  pos[0] = 0
-  loops(log.view_mut(), pos.view_mut())
-  assert(pos[0] == 3 && log[0] == 10 && log[1] == 11 && log[2] == 12)
+  reset_log()
+  assert(early(true) == 7)
+  assert(log_pos == 2 && log_buf[0] == 2 && log_buf[1] == 1)
+  reset_log()
+  assert(early(false) == 8)
+  assert(log_pos == 2 && log_buf[0] == 3 && log_buf[1] == 1)
+  reset_log()
+  loops()
+  assert(log_pos == 3 && log_buf[0] == 10 && log_buf[1] == 11 && log_buf[2] == 12)
 }
 
 test "moves, reassignment and temporaries" {
-  log : mut array(i32, 8) = {}
-  pos : mut array(i32, 1) = {}
-  assert(moves(log.view_mut(), pos.view_mut(), true) == 2)
-  assert(pos[0] == 2 && log[0] == 1 && log[1] == 50)
-  pos[0] = 0
-  assert(moves(log.view_mut(), pos.view_mut(), false) == 0)
-  assert(pos[0] == 2 && log[0] == 50 && log[1] == 1)
-  pos[0] = 0
-  reassign(log.view_mut(), pos.view_mut())
-  assert(pos[0] == 5)
-  assert(log[0] == 1 && log[1] == 50 && log[2] == 51 && log[3] == 2 && log[4] == 3)
-  pos[0] = 0
-  assert(temps(log.view_mut(), pos.view_mut()) == 5)
-  assert(pos[0] == 4 && log[0] == 5 && log[1] == 50 && log[2] == 6 && log[3] == 51)
+  reset_log()
+  assert(moves(true) == 2)
+  assert(log_pos == 2 && log_buf[0] == 1 && log_buf[1] == 50)
+  reset_log()
+  assert(moves(false) == 0)
+  assert(log_pos == 2 && log_buf[0] == 50 && log_buf[1] == 1)
+  reset_log()
+  reassign()
+  assert(log_pos == 5)
+  assert(log_buf[0] == 1 && log_buf[1] == 50 && log_buf[2] == 51 && log_buf[3] == 2 && log_buf[4] == 3)
+  reset_log()
+  assert(temps() == 5)
+  assert(log_pos == 4 && log_buf[0] == 5 && log_buf[1] == 50 && log_buf[2] == 6 && log_buf[3] == 51)
 }
 
 test "custom copy, move and swap" {
-  ev : mut array(i32, 4) = {}
-  evv := ev.view_mut()
+  for i : mut = usize(0); i < usize(4); i += usize(1) { tracked_ev[i] = 0 }
   do {
-    a : tracked = {1, evv}
-    assert(a.id == 1 && ev[0] == 0)
+    a : tracked = {1}
+    assert(a.id == 1 && tracked_ev[0] == 0)
     b := a
-    assert(b.id == 11 && ev[0] == 1)
+    assert(b.id == 11 && tracked_ev[0] == 1)
     c := move b
-    assert(c.id == 111 && ev[1] == 1)
+    assert(c.id == 111 && tracked_ev[1] == 1)
     h : holder = {a, 5}
-    assert(h.t.id == 11 && ev[0] == 2)
-    d : mut tracked = {2, evv}
-    e : mut tracked = {3, evv}
+    assert(h.t.id == 11 && tracked_ev[0] == 2)
+    d : mut tracked = {2}
+    e : mut tracked = {3}
     swap(d, e)
-    assert(d.id == 3 && e.id == 2 && ev[3] == 1)
+    assert(d.id == 3 && e.id == 2 && tracked_ev[3] == 1)
   }
-  assert(ev[0] == 2 && ev[1] == 1 && ev[2] == 5)
+  assert(tracked_ev[0] == 2 && tracked_ev[1] == 1 && tracked_ev[2] == 5)
 }
 
 test "defer and errdefer with drops" {
-  log : mut array(i32, 8) = {}
-  pos : mut array(i32, 1) = {}
-  r := defers(log.view_mut(), pos.view_mut(), false)
+  reset_log()
+  r := defers(false)
   assert((r or -1) == 5)
-  assert(pos[0] == 3 && log[0] == 2 && log[1] == 20 && log[2] == 1)
-  pos[0] = 0
-  r2 := defers(log.view_mut(), pos.view_mut(), true)
+  assert(log_pos == 3 && log_buf[0] == 2 && log_buf[1] == 20 && log_buf[2] == 1)
+  reset_log()
+  r2 := defers(true)
   assert(r2 is error)
-  assert(pos[0] == 4 && log[0] == 2 && log[1] == 30 && log[2] == 20 && log[3] == 1)
-  pos[0] = 0
-  defer_scope(log.view_mut(), pos.view_mut())
-  assert(pos[0] == 4 && log[0] == 20 && log[1] == 10 && log[2] == 21 && log[3] == 11)
+  assert(log_pos == 4 && log_buf[0] == 2 && log_buf[1] == 30 && log_buf[2] == 20 && log_buf[3] == 1)
+  reset_log()
+  defer_scope()
+  assert(log_pos == 4 && log_buf[0] == 20 && log_buf[1] == 10 && log_buf[2] == 21 && log_buf[3] == 11)
 }
 
 test "destructor errors reach the result" {
@@ -297,41 +292,36 @@ test "destructor errors reach the result" {
   assert((drop_fails_value(false) or -1) == 3)
   r := drop_fails_value(true)
   assert(r is error)
-  log : mut array(i32, 8) = {}
-  pos : mut array(i32, 1) = {}
-  assert(drop_fails_errdefer(log.view_mut(), pos.view_mut()) == own_err::flush_failed)
-  assert(pos[0] == 1 && log[0] == 30)
+  reset_log()
+  assert(drop_fails_errdefer() == own_err::flush_failed)
+  assert(log_pos == 1 && log_buf[0] == 30)
 }
 
 test "fallible constructor rolls back its fields" {
-  log : mut array(i32, 8) = {}
-  pos : mut array(i32, 1) = {}
-  lv := log.view_mut()
-  pv := pos.view_mut()
+  reset_log()
   do {
-    r : variant(pair_guard, error) = {true, lv, pv}
+    r : variant(pair_guard, error) = {true}
     assert(r is error)
   }
-  assert(pos[0] == 1 && log[0] == 1)
-  pos[0] = 0
+  assert(log_pos == 1 && log_buf[0] == 1)
+  reset_log()
   do {
-    r := pair_guard{false, lv, pv}
+    r := pair_guard{false}
     assert(r is pair_guard)
   }
-  assert(pos[0] == 3 && log[0] == 99 && log[1] == 2 && log[2] == 1)
+  assert(log_pos == 3 && log_buf[0] == 99 && log_buf[1] == 2 && log_buf[2] == 1)
 }
 
 test "variants, match temporaries and destructuring" {
-  log : mut array(i32, 8) = {}
-  pos : mut array(i32, 1) = {}
-  assert(variant_drop(log.view_mut(), pos.view_mut(), true) == 7)
-  assert(pos[0] == 1 && log[0] == 7)
-  pos[0] = 0
-  assert(variant_drop(log.view_mut(), pos.view_mut(), false) == 0)
-  assert(pos[0] == 0)
-  assert(match_temp(log.view_mut(), pos.view_mut()) == 1)
-  assert(pos[0] == 4 && log[0] == 99 && log[1] == 2 && log[2] == 1 && log[3] == 50)
-  pos[0] = 0
-  assert(destructure(log.view_mut(), pos.view_mut()) == 4)
-  assert(pos[0] == 4 && log[0] == 2 && log[1] == 50 && log[2] == 3 && log[3] == 1)
+  reset_log()
+  assert(variant_drop(true) == 7)
+  assert(log_pos == 1 && log_buf[0] == 7)
+  reset_log()
+  assert(variant_drop(false) == 0)
+  assert(log_pos == 0)
+  assert(match_temp() == 1)
+  assert(log_pos == 4 && log_buf[0] == 99 && log_buf[1] == 2 && log_buf[2] == 1 && log_buf[3] == 50)
+  reset_log()
+  assert(destructure() == 4)
+  assert(log_pos == 4 && log_buf[0] == 2 && log_buf[1] == 50 && log_buf[2] == 3 && log_buf[3] == 1)
 }

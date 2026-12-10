@@ -2258,8 +2258,11 @@ expr_info analyzer::check_concrete_fn_call(size_t fn_idx, const std::string &cna
           if (extract_direct_lvalue_path(ea.ast_expr, rvar, rfld)) {
             if (!check_borrow_conflict(ea.ast_expr->loc, rvar, rfld, is_m)) return ei;
             acc.push_back({rvar, rfld, is_m});
+          } else if (!check_ref_var_use(ea.ast_expr, is_m)) {
+            return ei;
           }
         }
+        call_param_tids_[e][ea.elem_idx] = pt;
         effects.push_back({ea.ast_expr, pt, by_ptr,
                            pmut || want_ref_mut ||
                                (res_.types[pt].kind == sem_type_kind::view_t && res_.types[pt].is_mut_view)});

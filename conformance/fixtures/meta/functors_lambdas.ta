@@ -198,13 +198,13 @@ test "lambdas with value, init, [=], [&], pure, and first-class capture fields" 
 test "move capture [move r] transfers ownership and runs dtor at lambda drop" {
   drops : mut array(i32, 1) = {0}
   do {
+    // The guard (and its view of `drops`) lives in the lambda: the count is read through it.
     g : token_guard = {55, drops.view_mut()}
     read_g := fn [move g]() : i32 {
-      return g.val
+      return g.val * 10 + g.drops[0]
     }
-    assert(drops[0] == 0)
-    assert(read_g() == 55)
-    assert(drops[0] == 0)
+    assert(read_g() == 550)
+    assert(read_g() == 550)
   }
   assert(drops[0] == 1)
 }

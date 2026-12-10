@@ -157,6 +157,7 @@ export v1 abi(std) {
   fn test_fallible_ctor_rollback() : i32 {
     log : mut array(i32, 8) = {}
     pos : mut array(i32, 1) = {}
+    // The logs are read and reset through the views while those views live.
     lv := log.view_mut()
     pv := pos.view_mut()
 
@@ -165,16 +166,16 @@ export v1 abi(std) {
       r : variant(checked_pair, error) = {true, lv, pv}
       if r is checked_pair { return -20 }
     }
-    if pos[0] != 1 || log[0] != 1 { return -21 }
+    if pv[0] != 1 || lv[0] != 1 { return -21 }
 
     // Case B: ctor succeeds -> at scope exit checked_pair::dtor (99), then g2 (2), then g1 (1)!
-    pos[0] = 0
+    pv[0] = 0
     do {
       r := checked_pair{false, lv, pv}
       if r is error { return -22 }
     }
-    if pos[0] != 3 { return -23 }
-    if log[0] != 99 || log[1] != 2 || log[2] != 1 { return -24 }
+    if pv[0] != 3 { return -23 }
+    if lv[0] != 99 || lv[1] != 2 || lv[2] != 1 { return -24 }
     return 300
   }
 
@@ -183,17 +184,18 @@ export v1 abi(std) {
     evv := ev.view_mut()
 
     do {
+      // The counters are read through the objects that hold the view.
       a : tracked_res = {1, evv}
       // Reading field `a.id` must NOT invoke copy(a)!
-      if a.id != 1 || ev[0] != 0 { return -30 }
+      if a.id != 1 || a.ev[0] != 0 { return -30 }
 
       // Copy `b := a` invokes custom copy(o) -> id = 11, copies = 1
       b := a
-      if b.id != 11 || ev[0] != 1 { return -31 }
+      if b.id != 11 || b.ev[0] != 1 { return -31 }
 
       // Move `c := move b` invokes custom move(o) -> id = 111, moves = 1, suppresses b's dtor!
       c := move b
-      if c.id != 111 || ev[1] != 1 { return -32 }
+      if c.id != 111 || c.ev[1] != 1 { return -32 }
     }
     // Only `a` and `c` ran dtor (2 dtors, NOT 3!)
     if ev[0] != 1 || ev[1] != 1 || ev[2] != 2 { return -33 }

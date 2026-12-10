@@ -82,8 +82,6 @@ bool analyzer::check_function_body(size_t fn_idx) {
                   (res_.types[p.type_id].kind == sem_type_kind::view_t && res_.types[p.type_id].is_mut_view) ||
                   (res_.types[p.type_id].kind == sem_type_kind::runtime_iface_t &&
                    res_.types[p.type_id].runtime_own == TA_OWN_MUT_BORROW);
-      bo.enforce_exclusivity = !(res_.types[p.type_id].kind == sem_type_kind::view_t &&
-                                 res_.types[p.type_id].is_mut_view);
       vb.borrows.push_back(std::move(bo));
     }
     scopes_.back()[p.name] = std::move(vb);
@@ -398,7 +396,7 @@ bool analyzer::check_stmt(const stmt *s) {
         si.var_tuple_field_map = std::move(fmap);
         var_binding tvb = make_var_binding(expected, s->is_mut);
         if (res_.types[expected].contains_ref) {
-          tvb.borrows = extract_expr_borrows(s->expr1.get(), false, true);
+          tvb.borrows = extract_expr_borrows(s->expr1.get(), false);
         }
         scopes_.back()[s->name] = std::move(tvb);
         return true;
@@ -423,14 +421,8 @@ bool analyzer::check_stmt(const stmt *s) {
                       (res_.types[vtid].kind == sem_type_kind::view_t && res_.types[vtid].is_mut_view) ||
                       (res_.types[vtid].kind == sem_type_kind::runtime_iface_t &&
                        res_.types[vtid].runtime_own == TA_OWN_MUT_BORROW);
-        bool excl = !(res_.types[vtid].kind == sem_type_kind::view_t && res_.types[vtid].is_mut_view);
-        new_borrows = borrows_for(s->expr1.get(), vtid, as_mut, excl);
-        for (const auto &bo : new_borrows) {
-          if (bo.enforce_exclusivity &&
-              !check_borrow_conflict(s->loc, bo.root_var, bo.field_name, bo.is_mut)) {
-            return false;
-          }
-        }
+        new_borrows = borrows_for(s->expr1.get(), vtid, as_mut);
+        if (!check_new_borrows(s->loc, new_borrows)) return false;
       }
       res_.fn_stmt_info[cur_fn_sym_][s].var_type_id = vtid;
       var_binding vb = make_var_binding(vtid, s->is_mut);
@@ -466,7 +458,7 @@ bool analyzer::check_stmt(const stmt *s) {
       }
       stmt_info si;
       auto rhs_borrows = res_.types[ei.type_id].contains_ref
-                             ? extract_expr_borrows(s->expr1.get(), false, true)
+                             ? extract_expr_borrows(s->expr1.get(), false)
                              : std::vector<borrow_origin>{};
       for (size_t i = 0; i < s->names.size(); ++i) {
         uint32_t ft = tt.fields[i].type_id;
@@ -479,8 +471,7 @@ bool analyzer::check_stmt(const stmt *s) {
             if (s->expr1->kind == expr_kind::tuple_lit && i < s->expr1->elems.size()) {
               bool as_mut = (res_.types[ft].kind == sem_type_kind::ref_t && res_.types[ft].is_mut_ref) ||
                             (res_.types[ft].kind == sem_type_kind::view_t && res_.types[ft].is_mut_view);
-              bool excl = !(res_.types[ft].kind == sem_type_kind::view_t && res_.types[ft].is_mut_view);
-              dvb.borrows = extract_expr_borrows(s->expr1->elems[i].get(), as_mut, excl);
+              dvb.borrows = extract_expr_borrows(s->expr1->elems[i].get(), as_mut);
             } else {
               dvb.borrows = rhs_borrows;
             }
@@ -540,10 +531,11 @@ bool analyzer::check_stmt(const stmt *s) {
           dst_e.loc = s->loc;
           dst_e.text = s->names[i];
           uint32_t decl = vb->type_id;
-          if (!check_borrow_store(s->loc, &dst_e, decl, extract_expr_borrows(src, false, true), true)) return false;
+          if (!check_borrow_store(s->loc, &dst_e, decl, extract_expr_borrows(src, false), true)) return false;
           vb = lookup_var(s->names[i]);
         }
         vb->is_moved = false;
+        vb->maybe_moved = false;
       }
       res_.fn_stmt_info[cur_fn_sym_][s] = std::move(si);
       return true;
@@ -637,14 +629,19 @@ bool analyzer::check_stmt(const stmt *s) {
       if (!reinit_vb) {
         std::string lhs_root, lhs_field;
         if (extract_direct_lvalue_path(s->expr1.get(), lhs_root, lhs_field)) {
-          if (!check_borrow_conflict(s->loc, lhs_root, lhs_field, true)) return false;
+          const bool rebinds = s->expr1->kind == expr_kind::ident &&
+                               res_.types[strip_ref(lhs_tid)].kind == sem_type_kind::view_t;
+          if (!check_borrow_conflict(s->loc, lhs_root, lhs_field, true, "", "", nullptr, rebinds)) return false;
         } else if (s->expr1->kind == expr_kind::ident) {
           // Mutating through a `ref mut T` variable conflicts with any OTHER borrow of its targets!
           auto *rvb = lookup_var(s->expr1->text);
           if (rvb && res_.types[rvb->type_id].kind == sem_type_kind::ref_t) {
+            // ... and with a copy of the reference itself that is still in use.
+            if (!check_borrow_conflict(s->loc, s->expr1->text, "", true)) return false;
+            rvb = lookup_var(s->expr1->text);
             for (const auto &bo : rvb->borrows) {
               if (!check_borrow_conflict(s->loc, bo.root_var, bo.field_name, true,
-                                         s->expr1->text, rvb->parent_pin_var)) {
+                                         s->expr1->text, rvb->parent_pin_var, &bo.via)) {
                 return false;
               }
             }
@@ -734,12 +731,13 @@ bool analyzer::check_stmt(const stmt *s) {
                        res_.types[eff_lhs_tid].is_mut_view) ||
                       (res_.types[eff_lhs_tid].kind == sem_type_kind::runtime_iface_t &&
                        res_.types[eff_lhs_tid].runtime_own == TA_OWN_MUT_BORROW);
-        bool excl = !(res_.types[eff_lhs_tid].kind == sem_type_kind::view_t &&
-                      res_.types[eff_lhs_tid].is_mut_view);
-        auto rhs_borrows = borrows_for(s->expr2.get(), eff_lhs_tid, as_mut, excl);
+        auto rhs_borrows = borrows_for(s->expr2.get(), eff_lhs_tid, as_mut);
         if (!check_borrow_store(s->loc, s->expr1.get(), lhs_tid, std::move(rhs_borrows), true)) return false;
       }
-      if (reinit_vb) reinit_vb->is_moved = false;
+      if (reinit_vb) {
+        reinit_vb->is_moved = false;
+        reinit_vb->maybe_moved = false;
+      }
       return true;
     }
 
@@ -777,7 +775,7 @@ bool analyzer::check_stmt(const stmt *s) {
           if (ovb) {
             bool cmut = res_.types[ctid].fields[cap.field_idx].is_mut;
             if (!check_borrow_conflict(s->loc, cap.outer_var, "", cmut)) return false;
-            lvb.borrows.push_back({cap.outer_var, "", cs, ovb->is_param, cmut, true});
+            lvb.borrows.push_back({cap.outer_var, "", cs, ovb->is_param, cmut, {}, false, {}});
           }
         }
       }
@@ -835,7 +833,7 @@ bool analyzer::check_stmt(const stmt *s) {
       }
       if (!prepare_assignment_coercion(s->expr1.get(), ei.type_id, cur_ret_type_)) return false;
       if (res_.types[cur_ret_type_].contains_ref) {
-        auto ret_borrows = borrows_for(s->expr1.get(), cur_ret_type_, false, true);
+        auto ret_borrows = borrows_for(s->expr1.get(), cur_ret_type_, false);
         for (const auto &bo : ret_borrows) {
           if (!bo.is_param) {
             if (!fail_flow(flow_check::borrow_escape, s->loc,
@@ -1521,10 +1519,8 @@ bool analyzer::check_stmt(const stmt *s) {
         if (!check_fn_allows_drop_error(it_tid, s->loc)) return false;
         if (!check_fn_allows_drop_error(elem_tid, s->loc)) return false;
 
-        auto iter_borrows = extract_expr_borrows(s->expr1.get(), iter_fn.params[0].is_mut, true);
-        for (const auto &bo : iter_borrows) {
-          if (!check_borrow_conflict(s->expr1->loc, bo.root_var, bo.field_name, bo.is_mut)) return false;
-        }
+        auto iter_borrows = extract_expr_borrows(s->expr1.get(), iter_fn.params[0].is_mut);
+        if (!check_new_borrows(s->expr1->loc, iter_borrows)) return false;
 
         auto &info = res_.fn_stmt_info[cur_fn_sym_][s];
         info.iter_src_tid = si.type_id;
@@ -1552,8 +1548,7 @@ bool analyzer::check_stmt(const stmt *s) {
         if (res_.types[elem_tid].contains_ref) {
           lvb.borrows = extract_expr_borrows(s->expr1.get(),
                                              res_.types[elem_tid].kind == sem_type_kind::ref_t &&
-                                             res_.types[elem_tid].is_mut_ref,
-                                             true);
+                                             res_.types[elem_tid].is_mut_ref);
         }
         scopes_.back()[s->name] = std::move(lvb);
         loop_depth_++;
@@ -1581,10 +1576,8 @@ bool analyzer::check_stmt(const stmt *s) {
           if (!check_lvalue_mutable(s->expr1.get())) return false;
         }
       }
-      auto iter_borrows = extract_expr_borrows(s->expr1.get(), s->is_mut, true);
-      for (const auto &bo : iter_borrows) {
-        if (!check_borrow_conflict(s->expr1->loc, bo.root_var, bo.field_name, bo.is_mut)) return false;
-      }
+      auto iter_borrows = extract_expr_borrows(s->expr1.get(), s->is_mut);
+      if (!check_new_borrows(s->expr1->loc, iter_borrows)) return false;
       auto &info = res_.fn_stmt_info[cur_fn_sym_][s];
       info.iter_src_tid = si.type_id;
       info.iter_elem_tid = elem_tid;

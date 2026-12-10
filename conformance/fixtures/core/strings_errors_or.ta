@@ -45,20 +45,23 @@ fn double_signed(x : signed) : as x { return x + x }
 fn double_unsigned(x : unsigned) : as x { return x + x }
 
 // --- 4. RAII + `or` error handling helpers ---
+// Live handles share one log: a module variable (two live handles may not both hold a mutable
+// view of it).
+static handle_log : mut i32 = 0
+
 class handle_guard {
   id : i32 = 0
-  log : view(mut i32)
 
   dtor() {
-    log[0] = log[0] + id
+    handle_log = handle_log + id
   }
 }
 
-fn open_handle(should_fail : bool, id : i32, log : view(mut i32)) : variant(handle_guard, error) {
+fn open_handle(should_fail : bool, id : i32) : variant(handle_guard, error) {
   if should_fail {
     return abc::def::err1
   }
-  h : handle_guard = {id, log}
+  h : handle_guard = {id}
   return move h
 }
 
@@ -76,12 +79,12 @@ fn step_err(fail : bool) : error {
   return error(0)
 }
 
-fn pipeline_or_return(fail_second : bool, log : view(mut i32)) : variant(i32, error) {
+fn pipeline_or_return(fail_second : bool) : variant(i32, error) {
   // First handle succeeds (id=10 -> dtor adds 10)
-  h1 := open_handle(false, 10, log) or return err
+  h1 := open_handle(false, 10) or return err
   // Second handle may fail: if it fails, h2 is NEVER constructed and NEVER dropped,
   // while h1 IS dropped before returning err!
-  h2 := open_handle(fail_second, 100, log) or return
+  h2 := open_handle(fail_second, 100) or return
   return h1.id + h2.id
 }
 
@@ -227,19 +230,19 @@ test "operator 'or': fallback, block yield, return err, bare error, and RAII saf
   assert(v3 == 777)
 
   // 3. `or return err` & `or return` with RAII guarantee (unconstructed h2 NOT dropped, h1 IS dropped!)
-  log1 : mut array(i32, 1) = {0}
-  r_fail := pipeline_or_return(true, log1.view_mut())
+  handle_log = 0
+  r_fail := pipeline_or_return(true)
   assert(r_fail is error)
   match r_fail {
     error { assert(r_fail == abc::def::err1) }
     else  { assert(false) }
   }
-  assert(log1[0] == 10) // ONLY h1 (id=10) was dropped, NOT h2 (id=100)!
+  assert(handle_log == 10) // ONLY h1 (id=10) was dropped, NOT h2 (id=100)!
 
-  log2 : mut array(i32, 1) = {0}
-  r_ok := pipeline_or_return(false, log2.view_mut())
+  handle_log = 0
+  r_ok := pipeline_or_return(false)
   assert((r_ok or -1) == 110)
-  assert(log2[0] == 110) // Both h2 and h1 dropped on normal exit
+  assert(handle_log == 110) // Both h2 and h1 dropped on normal exit
 
   // 4. Bare error `or return err` and `or { ... }`
   assert(pipeline_bare_err(false) == error(0))

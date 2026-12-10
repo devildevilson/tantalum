@@ -262,9 +262,9 @@ expr_info analyzer::check_expr(const expr *e, uint32_t expected_tid) {
       if (vb) {
         if (vb->is_moved && !fail_flow(flow_check::moved, e->loc, "use of moved variable '" + e->text + "'")) return ei;
         // Reading a variable while it is mutably borrowed is forbidden (except when inside field/mut-lvalue check)
-        if (!in_mut_lvalue_ctx_ && res_.types[vb->type_id].kind != sem_type_kind::ref_t &&
-            res_.types[vb->type_id].kind != sem_type_kind::class_t &&
+        if (!in_mut_lvalue_ctx_ && res_.types[vb->type_id].kind != sem_type_kind::class_t &&
             res_.types[vb->type_id].kind != sem_type_kind::tuple_t) {
+          // For a reference: a copy of it that is still in use reborrows its target.
           if (!check_borrow_conflict(e->loc, e->text, "", false)) return ei;
         }
         ei.type_id = vb->type_id;
@@ -1429,6 +1429,11 @@ expr_info analyzer::check_expr(const expr *e, uint32_t expected_tid) {
       if (!ok()) return ei;
       uint32_t eff_ltid = strip_ref(li.type_id);
       const auto &lt = res_.types[eff_ltid];
+      // An element of a tuple variable is read like a field.
+      if (!in_mut_lvalue_ctx_ && lt.kind == sem_type_kind::tuple_t) {
+        std::string froot, ffld;
+        if (extract_direct_lvalue_path(e, froot, ffld) && !check_borrow_conflict(e->loc, froot, ffld, false)) return ei;
+      }
 
       // Class indexing operator overload: `a[k]` -> `operator[]` (const) or `operator[]_mut` (mut)
       if (lt.kind == sem_type_kind::class_t) {
@@ -2196,6 +2201,8 @@ expr_info analyzer::check_expr(const expr *e, uint32_t expected_tid) {
                 if (extract_direct_lvalue_path(ea.ast_expr, avar, afld)) {
                   if (!check_borrow_conflict(ea.ast_expr->loc, avar, afld, pmut || want_rm)) return ei;
                   macc.push_back({avar, afld, pmut || want_rm});
+                } else if (!check_ref_var_use(ea.ast_expr, pmut || want_rm)) {
+                  return ei;
                 }
               }
               meffects.push_back({ea.ast_expr, pt, by_ptr,
@@ -2503,8 +2510,8 @@ expr_info analyzer::check_expr(const expr *e, uint32_t expected_tid) {
             }
             return fallback;
           };
-          auto b0 = extract_expr_borrows(e->elems[0].get(), false, false);
-          auto b1 = extract_expr_borrows(e->elems[1].get(), false, false);
+          auto b0 = extract_expr_borrows(e->elems[0].get(), false);
+          auto b1 = extract_expr_borrows(e->elems[1].get(), false);
           if (!check_borrow_store(e->loc, e->elems[0].get(), decl_of(e->elems[0].get(), ai.type_id), b1, true) ||
               !check_borrow_store(e->loc, e->elems[1].get(), decl_of(e->elems[1].get(), bi.type_id), b0, true)) {
             return ei;

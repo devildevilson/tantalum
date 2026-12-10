@@ -177,16 +177,17 @@ test "homogeneous tuple view, view_mut, slice, string view, and unsafe_view" {
   mv := nums.view_mut()
   assert(sum_view(i32, mv) == 10) // safe view(mut i32) -> view(i32) narrowing
 
+  // `nums` is borrowed by `mv` while `mv` is in use: it is read through `mv`.
   mv[1] = 20
-  assert(nums[1] == 20)
-  assert(sum_view(i32, nums.view()) == 28)
+  assert(mv[1] == 20)
+  assert(sum_view(i32, mv) == 28)
 
   sub := mv.slice(1, 3)
   assert(sub.len == usize(2))
   assert(sum_view(i32, sub) == 23)
 
   fill_view(i32, sub, 5)
-  assert(nums[0] == 1 && nums[1] == 5 && nums[2] == 5 && nums[3] == 4)
+  assert(mv[0] == 1 && mv[1] == 5 && mv[2] == 5 && mv[3] == 4)
 
   // String literal as view(u8)
   s := "tantalum"
