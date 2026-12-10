@@ -198,8 +198,10 @@ void test_backend_selection() {
       ++g_failures;
     }
   }
-  expect_error("fn greeting() : view(u8) {\n  return \"hi\";\n}\n", "mir",
-               "function 'greeting' is not supported: string literal", __LINE__);
+  expect_error("class res {\n  v : i32\n  dtor(this : mut self) {\n  }\n}\n"
+               "fn make() : res {\n  return res{1};\n}\n"
+               "fn peek() : i32 {\n  return make().v;\n}\n",
+               "mir", "function 'peek' is not supported: temporary with a destructor used as a place", __LINE__);
   expect_error(subset, "llvm", "unknown backend 'llvm'", __LINE__);
 }
 

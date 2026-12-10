@@ -55,7 +55,7 @@ fn calls(x : i32) : i32 {
   return add(add(x, 1), add(2, x));
 }
 
-fn not_yet() : view(u8) {
+fn greeting() : view(u8) {
   return "abc";
 }
 

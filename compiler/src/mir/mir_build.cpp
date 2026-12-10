@@ -16,6 +16,7 @@
 
 #include "ta/format_v0.h"
 
+#include <algorithm>
 #include <optional>
 #include <unordered_map>
 
@@ -172,6 +173,9 @@ private:
     std::optional<local_id> flag;
     const stmt *body = nullptr;  // defer / errdefer
     size_t names_visible = 0;    // names of the scope declared before the defer
+    // the semantic tables the body was checked with (an unrolled `for const` has its own)
+    const std::unordered_map<const expr *, expr_info> *einfo = nullptr;
+    const std::unordered_map<const stmt *, stmt_info> *sinfo = nullptr;
   };
 
   struct scope {
@@ -199,6 +203,26 @@ private:
   // Whether a destructor run by this body can fail (conservatively: a type it names can).
   bool may_drop_error() const {
     auto has = [&](uint32_t t) { return t < sema_.types.size() && sema_.types[t].drop_has_error; };
+    // The tables of unrolled `for const` iterations count too.
+    if (sinfo_) {
+      for (const auto &kv : *sinfo_) {
+        for (const auto &it : kv.second.const_for_iters) {
+          if (has(it.elem_tid)) return true;
+          auto eit = sema_.fn_expr_info.find(it.sub_key);
+          if (eit != sema_.fn_expr_info.end()) {
+            for (const auto &ekv : eit->second) {
+              if (has(ekv.second.type_id)) return true;
+            }
+          }
+          auto sit = sema_.fn_stmt_info.find(it.sub_key);
+          if (sit != sema_.fn_stmt_info.end()) {
+            for (const auto &skv : sit->second) {
+              if (has(skv.second.var_type_id)) return true;
+            }
+          }
+        }
+      }
+    }
     for (const auto &p : fn_.params) {
       if (has(p.type_id)) return true;
     }
@@ -228,6 +252,13 @@ private:
   // A bool temporary holding `rv`.
   operand bool_temp(rvalue rv, source_loc loc) {
     local_id t = new_temp(tid_bool_, loc);
+    assign(place::local(t), std::move(rv), loc);
+    return operand::copy_of(place::local(t));
+  }
+
+  // A temporary of the rvalue's own type holding it.
+  operand temp_of(rvalue rv, source_loc loc) {
+    local_id t = new_temp(rv.type_id, loc);
     assign(place::local(t), std::move(rv), loc);
     return operand::copy_of(place::local(t));
   }
@@ -379,12 +410,19 @@ private:
           break;
         case sem_type_kind::unit:
         case sem_type_kind::enum_t:
+        case sem_type_kind::flags_t:
         case sem_type_kind::pointer:
+        case sem_type_kind::fn_ptr_t:
           r = true;
           break;
         case sem_type_kind::variant_t:
           r = true;
           for (uint32_t a : t.variant_alts) r = r && is_value(a);
+          break;
+        case sem_type_kind::union_t:
+          // Plain bytes: fields are read and written in place, never dropped.
+          r = !t.needs_drop;
+          for (const auto &f : t.fields) r = r && is_value(f.type_id) && !sema_.types[f.type_id].needs_drop;
           break;
         default:
           break;
@@ -582,6 +620,15 @@ private:
 
   place lookup(const std::string &name, source_loc loc) const { return lookup_binding(name, loc).p; }
 
+  bool has_binding(const std::string &name) const {
+    for (const auto &sc : scopes_) {
+      for (const auto &b : sc.names) {
+        if (b.name == name) return true;
+      }
+    }
+    return false;
+  }
+
   // storage_dead only, no cleanup: the exits the AST code generator takes without unwinding
   // (a failed `assert` in a test, the trap after a missing `return`).
   void exit_storage(size_t depth, source_loc loc) {
@@ -608,7 +655,7 @@ private:
         }
         if (c.kind == cleanup::kind_t::defer) {
           scopes_.back().names.resize(c.names_visible);
-          lower_block(c.body->body);
+          lower_defer_body(c);
           continue;
         }
         std::optional<operand> cond = fn_exit ? err_cond : std::nullopt;
@@ -623,7 +670,7 @@ private:
         branch(*cond, run, skip, loc);
         cur_ = run;
         scopes_.back().names.resize(c.names_visible);
-        lower_block(c.body->body);
+        lower_defer_body(c);
         if (!terminated()) goto_block(skip, loc);
         cur_ = skip;
       }
@@ -631,6 +678,16 @@ private:
     }
     scopes_.resize(depth);
     for (auto &f : saved) scopes_.push_back(std::move(f));
+  }
+
+  void lower_defer_body(const cleanup &c) {
+    const auto *se = einfo_;
+    const auto *ss = sinfo_;
+    einfo_ = c.einfo;
+    sinfo_ = c.sinfo;
+    lower_block(c.body->body);
+    einfo_ = se;
+    sinfo_ = ss;
   }
 
   // A block in its own scope; `bind` names a place in it (a narrowed variant).
@@ -758,6 +815,8 @@ private:
           throw unsupported{"global functor '" + e->text + "'", e->loc};
         }
         if (sema_.types[ei.type_id].is_fn_functor) return std::nullopt; // a function as a value
+        if (!has_binding(e->text) && constant_of(ei)) return std::nullopt; // a folded constant (`ta::file`)
+        if (ei.is_fn_args_tuple) return std::nullopt; // `args`: built from the parameters
         if (ei.resolved_symbol == "__implicit_this_field") {
           place p = lookup("this", e->loc); // a reference capture is the captured variable itself
           push_field(p, ei.field_index, ei.type_id, e->loc);
@@ -769,7 +828,20 @@ private:
       }
       case expr_kind::field: {
         const auto &ei = info(e);
-        if (ei.is_union_field) throw unsupported{"field access form", e->loc};
+        if (ei.is_union_field) {
+          place p = target_place(e->lhs.get());
+          const auto &ut = sema_.types[place_type(b_, sema_, p)];
+          if (ut.kind != sem_type_kind::union_t || ei.field_index >= ut.fields.size() ||
+              ut.fields[ei.field_index].type_id != ei.type_id) {
+            throw unsupported{"union field", e->loc};
+          }
+          projection_elem pe;
+          pe.kind = proj_kind::union_field;
+          pe.a = ei.field_index;
+          pe.type_id = ei.type_id;
+          p.proj.push_back(pe);
+          return p;
+        }
         if (ei.is_runtime_field) {
           // Through `runtime I`: the field's offset comes from the witness.
           auto p = lower_place(e->lhs.get());
@@ -801,7 +873,7 @@ private:
       }
       case expr_kind::index: {
         const auto &ei = info(e);
-        if (ei.is_op_overload) throw unsupported{"overloaded indexing", e->loc};
+        if (ei.is_op_overload) return std::nullopt; // a call; a reference it gives is a place through a temporary
         if (ei.is_tuple_const_index) {
           place p = target_place(e->lhs.get());
           push_field(p, ei.field_index, ei.type_id, e->loc);
@@ -872,16 +944,17 @@ private:
 
   // A place of `e` seen through references (`r.x`, `r[i]`, a receiver or an argument).
   place target_place(const expr *e) {
-    if (!lower_place(e) && needs_drop(info(e).type_id)) {
-      throw unsupported{"temporary with a destructor used as a place", e->loc};
-    }
-    place p = place_or_temp(e);
+    auto lp = lower_place(e);
+    if (!lp && needs_drop(info(e).type_id)) throw unsupported{"temporary with a destructor used as a place", e->loc};
+    place p = lp ? std::move(*lp) : place_or_temp(e);
     deref_all(p);
     return p;
   }
 
+  // A field of `ref T` is the slot holding the pointer, as a local of that type is; readers
+  // go through it with `deref_all`.
   void push_field(place &p, uint32_t index, uint32_t tid, source_loc loc) const {
-    if (sema_.types[tid].kind == sem_type_kind::ref_t) throw unsupported{"reference field", loc};
+    (void)loc;
     projection_elem pe;
     pe.kind = proj_kind::field;
     pe.a = index;
@@ -911,12 +984,26 @@ private:
     if (ei.is_const_bool && k == sem_type_kind::bool_t) {
       c.kind = const_kind::bool_;
       c.b = ei.const_bool;
-    } else if (ei.is_const_int && (is_int_type(k) || is_char_type(k) || k == sem_type_kind::enum_t)) {
+    } else if (ei.is_const_int &&
+               (is_int_type(k) || is_char_type(k) || k == sem_type_kind::enum_t || k == sem_type_kind::flags_t)) {
       c.kind = const_kind::int_;
       c.i = ei.const_int;
     } else if (ei.is_const_float && is_float_type(k)) {
       c.kind = const_kind::float_;
       c.f = ei.const_float;
+    } else if (ei.is_const_str && k == sem_type_kind::view_t) {
+      // Encoded for the element type (UTF-16 / UTF-32 units for c16 / c32).
+      c.kind = const_kind::str;
+      c.s = ei.const_str;
+      c.elem_tid = sema_.types[ei.type_id].elem_type_id;
+    } else if (ei.is_fn_addr_of) {
+      // The address of a free function as a raw `fn_ptr`.
+      auto it = mod_.fns.find(ei.resolved_symbol);
+      if (it == mod_.fns.end() || k != sem_type_kind::fn_ptr_t) return std::nullopt;
+      c.kind = const_kind::fn_ref;
+      c.fn = it->second;
+    } else if (ei.tavl_val != nullptr) {
+      throw unsupported{"reflection constant", source_loc{}};
     } else {
       return std::nullopt;
     }
@@ -1053,6 +1140,23 @@ private:
       }
       return aggregate_temp(aggregate_kind::tuple, want, std::move(ops), e->loc);
     }
+    if (wt.kind == sem_type_kind::flags_t && wt.elem_type_id == have) {
+      // A single flag widens to the mask: the same bits.
+      rvalue rv;
+      rv.kind = rvalue_kind::cast;
+      rv.ck = cast_kind::int_to_int;
+      rv.type_id = want;
+      rv.ops.push_back(materialize(e));
+      local_id t = new_temp(want, e->loc);
+      assign(place::local(t), std::move(rv), e->loc);
+      return operand::copy_of(place::local(t));
+    }
+    if (ht.kind == sem_type_kind::view_t && wt.kind == sem_type_kind::view_t && ht.elem_type_id == wt.elem_type_id &&
+        ht.is_mut_view && !wt.is_mut_view) {
+      local_id t = new_temp(want, e->loc);
+      assign(place::local(t), intrinsic_rv(intrinsic_id::view_ro, want, {materialize(e)}), e->loc);
+      return operand::copy_of(place::local(t));
+    }
     throw unsupported{"conversion " + ht.name + " -> " + wt.name, e->loc};
   }
 
@@ -1093,14 +1197,23 @@ private:
     for (uint32_t i = 0; i < vt.variant_alts.size(); ++i) {
       const auto &alt = sema_.types[vt.variant_alts[i]];
       if (alt.kind != sem_type_kind::ref_t) continue;
-      if (ht.kind == sem_type_kind::ref_t && ht.elem_type_id == alt.elem_type_id) {
+      if (ht.kind == sem_type_kind::ref_t && ht.elem_type_id == alt.elem_type_id && ht.is_mut_ref == alt.is_mut_ref) {
         return variant_rv(want, i, lower_operand(e));
       }
-      if (ht.kind != sem_type_kind::ref_t && have == alt.elem_type_id) {
+      // `ref mut T` -> `ref T`, a reference to a derived class, a place of `T` or of a derived
+      // class: the same address.
+      const bool from_ref = ht.kind == sem_type_kind::ref_t &&
+                            (ht.elem_type_id == alt.elem_type_id || derives_from(ht.elem_type_id, alt.elem_type_id));
+      const bool from_place = ht.kind != sem_type_kind::ref_t && (have == alt.elem_type_id || derives_from(have, alt.elem_type_id));
+      if (from_ref || from_place) {
         local_id t = new_temp(vt.variant_alts[i], e->loc);
         assign(place::local(t), ref_to(e, vt.variant_alts[i]), e->loc);
         return variant_rv(want, i, operand::copy_of(place::local(t)));
       }
+    }
+    for (uint32_t i = 0; i < vt.variant_alts.size(); ++i) {
+      const auto &alt = sema_.types[vt.variant_alts[i]];
+      if (alt.kind == sem_type_kind::flags_t && alt.elem_type_id == have) return variant_rv(want, i, coerce(e, vt.variant_alts[i]));
     }
     if (ht.kind == sem_type_kind::ref_t) {
       if (auto a = alt_index(vt, strip_ref(have))) return variant_rv(want, *a, coerce(e, strip_ref(have)));
@@ -1178,6 +1291,26 @@ private:
     pe.type_id = sema_.types[vtid].variant_alts[alt];
     p.proj.push_back(pe);
     return p;
+  }
+
+  bool derives_from(uint32_t derived, uint32_t base) const {
+    if (derived >= sema_.types.size() || sema_.types[derived].kind != sem_type_kind::class_t) return false;
+    for (uint32_t c = sema_.types[derived].base_class_tid; c != UINT32_MAX; c = sema_.types[c].base_class_tid) {
+      if (c == base) return true;
+    }
+    return false;
+  }
+
+  // `p` seen as `want`: itself, or its base-class prefix. False when neither.
+  bool as_type(place &p, uint32_t want) const {
+    const uint32_t have = place_type(b_, sema_, p);
+    if (have == want) return true;
+    if (!derives_from(have, want)) return false;
+    projection_elem pe;
+    pe.kind = proj_kind::upcast;
+    pe.type_id = want;
+    p.proj.push_back(pe);
+    return true;
   }
 
   // A bool temporary: whether the variant at `p` holds alternative `alt`.
@@ -1321,7 +1454,7 @@ private:
     } else {
       throw unsupported{"reference to a temporary", e->loc};
     }
-    if (place_type(b_, sema_, p) != wt.elem_type_id) throw unsupported{"reference conversion", e->loc};
+    if (!as_type(p, wt.elem_type_id)) throw unsupported{"reference conversion", e->loc};
     rvalue rv;
     rv.kind = rvalue_kind::ref;
     rv.bk = wt.is_mut_ref ? borrow_kind::mut : borrow_kind::shared;
@@ -1387,10 +1520,59 @@ private:
       case expr_kind::unary:
         lower_unary(e, ei, dst);
         return;
+      case expr_kind::in_op: {
+        // `flag in mask`: every bit of the flag is set in the mask.
+        const uint32_t ft = strip_ref(info(e->rhs.get()).type_id);
+        if (sema_.types[ft].kind != sem_type_kind::flags_t || ei.type_id != tid_bool_) throw unsupported{"in operator", e->loc};
+        auto ops = coerce_all({e->lhs.get(), e->rhs.get()}, {ft, ft});
+        operand l = ops[0];
+        if (l.kind != operand_kind::constant && !l.p.is_plain_local()) {
+          local_id t = new_temp(ft, e->loc);
+          assign(place::local(t), use_of(std::move(l)), e->loc);
+          l = operand::copy_of(place::local(t));
+        }
+        operand masked = temp_of(binary_rv(binop::band, std::move(ops[1]), l, ft), e->loc);
+        assign(dst, binary_rv(binop::eq, std::move(masked), l, tid_bool_), e->loc);
+        return;
+      }
+      case expr_kind::index:
+        if (!ei.is_op_overload) throw unsupported{"index form", e->loc};
+        lower_op_overload(e, ei, {e->lhs.get(), e->rhs.get()}, dst);
+        return;
       case expr_kind::call:
         lower_call(e, ei, dst);
         return;
+      case expr_kind::type_ctor:
       case expr_kind::tuple_lit:
+        if (sema_.types[ei.type_id].kind == sem_type_kind::union_t && e->elems.empty()) {
+          assign(dst, use_of(zero_of(ei.type_id)), e->loc);
+          return;
+        }
+        if (e->kind == expr_kind::type_ctor && sema_.types[ei.type_id].kind != sem_type_kind::union_t) {
+          throw unsupported{expr_kind_name(e->kind), e->loc};
+        }
+        if (sema_.types[ei.type_id].kind == sem_type_kind::union_t && !e->elems.empty()) {
+          // Zeroed, then the one field given written from the start.
+          const auto &ut = sema_.types[ei.type_id];
+          uint32_t fi = UINT32_MAX;
+          for (uint32_t i = 0; i < ut.fields.size(); ++i) {
+            if (ut.fields[i].type_id == ei.target_elem_tid) {
+              fi = i;
+              break;
+            }
+          }
+          if (fi == UINT32_MAX || e->elems.size() != 1) throw unsupported{"union literal", e->loc};
+          operand v = coerce(e->elems[0].get(), ei.target_elem_tid, true);
+          assign(dst, use_of(zero_of(ei.type_id)), e->loc);
+          place f = dst;
+          projection_elem pe;
+          pe.kind = proj_kind::union_field;
+          pe.a = fi;
+          pe.type_id = ei.target_elem_tid;
+          f.proj.push_back(pe);
+          assign(f, use_of(std::move(v)), e->loc);
+          return;
+        }
         if (e->elems.empty()) {
           assign(dst, use_of(default_operand(ei.type_id, e->loc)), e->loc);
           return;
@@ -1414,8 +1596,26 @@ private:
         assign(dst, use_of(take(std::move(src), e->loc)), e->loc);
         return;
       }
+      case expr_kind::string_lit:
+        if (ei.is_literal_op_call) {
+          // A user literal operator applied to the text.
+          auto fit = mod_.fns.find(ei.resolved_symbol);
+          if (fit == mod_.fns.end()) throw unsupported{"literal operator", e->loc};
+          const sem_fn &f = sema_.functions[fit->second];
+          if (f.params.size() != 1 || sema_.types[f.params[0].type_id].kind != sem_type_kind::view_t ||
+              param_passed_by_ptr(f.params[0], sema_.types[f.params[0].type_id], f.is_copy, f.export_abi == "C")) {
+            throw unsupported{"literal operator signature", e->loc};
+          }
+          emit_call(fit->second, {str_const(ei.const_str, f.params[0].type_id)}, dst, e->loc);
+          return;
+        }
+        if (sema_.types[ei.type_id].kind != sem_type_kind::view_t) throw unsupported{"string literal of " + sema_.types[ei.type_id].name, e->loc};
+        assign(dst, use_rv(str_const(e->text, ei.type_id)), e->loc);
+        return;
       case expr_kind::null_lit: {
-        if (sema_.types[ei.type_id].kind != sem_type_kind::pointer) throw unsupported{"null of " + sema_.types[ei.type_id].name, e->loc};
+        if (sema_.types[ei.type_id].kind != sem_type_kind::pointer && sema_.types[ei.type_id].kind != sem_type_kind::fn_ptr_t) {
+          throw unsupported{"null of " + sema_.types[ei.type_id].name, e->loc};
+        }
         const_value c;
         c.kind = const_kind::null;
         c.type_id = ei.type_id;
@@ -1426,6 +1626,21 @@ private:
         lower_or(e, ei, dst);
         return;
       case expr_kind::ident:
+        if (ei.is_fn_args_tuple) {
+          // The tuple of the parameters (without `this`), read bitwise.
+          std::vector<operand> ops;
+          for (size_t i = 0; i < fn_.params.size(); ++i) {
+            if (fn_.params[i].is_this) continue;
+            ops.push_back(operand::copy_of(place::local(static_cast<local_id>(i + 1))));
+          }
+          rvalue rv;
+          rv.kind = rvalue_kind::aggregate;
+          rv.ak = aggregate_kind::tuple;
+          rv.type_id = ei.type_id;
+          rv.ops = std::move(ops);
+          assign(dst, std::move(rv), e->loc);
+          return;
+        }
         if (sema_.types[ei.type_id].is_fn_functor) {
           assign(dst, use_of(zero_of(ei.type_id)), e->loc); // a function as a value: zero-sized
           return;
@@ -1653,6 +1868,9 @@ private:
 
   // Arithmetic `a op b` of type `tid` with the run-time checks of the language.
   rvalue checked_arith(binop op, operand a, operand b, uint32_t tid, source_loc loc) {
+    if (sema_.types[tid].kind == sem_type_kind::flags_t && (op == binop::band || op == binop::bor || op == binop::bxor)) {
+      return binary_rv(op, std::move(a), std::move(b), tid);
+    }
     if (!is_scalar(tid)) throw unsupported{"arithmetic on " + sema_.types[tid].name, loc};
     sem_type_kind k = sema_.types[tid].kind;
     if (is_int_type(k) && (op == binop::div || op == binop::rem)) {
@@ -1667,8 +1885,51 @@ private:
     return binary_rv(op, std::move(a), std::move(b), tid);
   }
 
+  // `a op b`, `op a`, `a[k]` calling the user operator `ei.resolved_symbol`: the receiver is
+  // passed by address (a temporary of its own type is dropped after the call), then the
+  // operand as the parameter takes it.
+  void lower_op_overload(const expr *e, const expr_info &ei, std::vector<const expr *> es, const place &dst) {
+    auto fit = mod_.fns.find(ei.resolved_symbol);
+    if (fit == mod_.fns.end()) throw unsupported{"operator function", e->loc};
+    const sem_fn &f = sema_.functions[fit->second];
+    if (f.params.size() != es.size() || f.params.empty() || !f.params[0].is_this || f.ret_type_id != ei.type_id) {
+      throw unsupported{"operator signature", e->loc};
+    }
+    require_value(f.ret_type_id, e->loc);
+    std::vector<operand> args;
+    std::vector<place> temps;
+    lower_call_args(f, es, 0, args, temps, e->loc);
+    emit_call(fit->second, std::move(args), dst, e->loc);
+    drop_temps(temps, e->loc);
+  }
+
   void lower_binary(const expr *e, const expr_info &ei, const place &dst) {
-    if (ei.is_op_overload) throw unsupported{"overloaded operator", e->loc};
+    if (ei.is_op_overload) {
+      lower_op_overload(e, ei, {e->lhs.get(), e->rhs.get()}, dst);
+      return;
+    }
+    if (ei.builtin == expr_builtin_op::str_eq || ei.builtin == expr_builtin_op::str_ne) {
+      // Both sides are evaluated, then compared element by element.
+      const uint32_t lt = strip_ref(info(e->lhs.get()).type_id);
+      const uint32_t rt = strip_ref(info(e->rhs.get()).type_id);
+      if (sema_.types[lt].kind != sem_type_kind::view_t || sema_.types[rt].kind != sem_type_kind::view_t) {
+        throw unsupported{"string comparison operands", e->loc};
+      }
+      auto ops = coerce_all({e->lhs.get(), e->rhs.get()}, {lt, rt});
+      const uint32_t et = ei.target_elem_tid < sema_.types.size() ? ei.target_elem_tid : UINT32_MAX;
+      rvalue eq = intrinsic_rv(intrinsic_id::str_eq, tid_bool_, std::move(ops), et);
+      if (ei.builtin == expr_builtin_op::str_eq) {
+        assign(dst, std::move(eq), e->loc);
+      } else {
+        rvalue nr;
+        nr.kind = rvalue_kind::unary;
+        nr.uop = unop::lnot;
+        nr.type_id = tid_bool_;
+        nr.ops.push_back(bool_temp(std::move(eq), e->loc));
+        assign(dst, std::move(nr), e->loc);
+      }
+      return;
+    }
     if (ei.builtin != expr_builtin_op::none) throw unsupported{"built-in operation", e->loc};
     if (e->op == token_kind::amp_amp || e->op == token_kind::pipe_pipe) {
       coerce_into(e->lhs.get(), tid_bool_, dst);
@@ -1688,9 +1949,33 @@ private:
     auto op = map_binop(e->op);
     if (!op) throw unsupported{"binary operator", e->loc};
     uint32_t lt = strip_ref(info(e->lhs.get()).type_id);
+    {
+      // Flags: a single flag and a mask meet as the mask type.
+      const uint32_t rt0 = strip_ref(info(e->rhs.get()).type_id);
+      uint32_t ft = UINT32_MAX;
+      for (uint32_t t : {ei.type_id, lt, rt0}) {
+        if (sema_.types[t].kind == sem_type_kind::flags_t) {
+          ft = t;
+          break;
+        }
+      }
+      if (ft != UINT32_MAX) {
+        const uint32_t et = sema_.types[ft].elem_type_id;
+        auto fits = [&](uint32_t t) { return t == ft || t == et; };
+        const bool bitwise = *op == binop::band || *op == binop::bor || *op == binop::bxor;
+        const bool cmp = *op == binop::eq || *op == binop::ne;
+        if (!fits(lt) || !fits(rt0) || !(bitwise || cmp)) throw unsupported{"flags operator", e->loc};
+        auto ops = coerce_all({e->lhs.get(), e->rhs.get()}, {ft, ft});
+        rvalue rv = binary_rv(*op, std::move(ops[0]), std::move(ops[1]), cmp ? tid_bool_ : ft);
+        if (rv.type_id != ei.type_id) throw unsupported{"flags result type", e->loc};
+        assign(dst, std::move(rv), e->loc);
+        return;
+      }
+    }
     // Enums and raw pointers are compared only for equality.
     const sem_type_kind lk = sema_.types[lt].kind;
-    const bool eq_only = (lk == sem_type_kind::enum_t || lk == sem_type_kind::pointer) && (*op == binop::eq || *op == binop::ne);
+    const bool eq_only = (lk == sem_type_kind::enum_t || lk == sem_type_kind::pointer || lk == sem_type_kind::fn_ptr_t) &&
+                         (*op == binop::eq || *op == binop::ne);
     if (strip_ref(info(e->rhs.get()).type_id) != lt || !(is_scalar(lt) || eq_only)) {
       throw unsupported{"operand types", e->loc};
     }
@@ -1702,7 +1987,22 @@ private:
   }
 
   void lower_unary(const expr *e, const expr_info &ei, const place &dst) {
-    if (ei.is_op_overload) throw unsupported{"overloaded operator", e->loc};
+    if (ei.is_op_overload) {
+      lower_op_overload(e, ei, {e->lhs.get()}, dst);
+      return;
+    }
+    if (sema_.types[ei.type_id].kind == sem_type_kind::flags_t && e->op == token_kind::tilde) {
+      // The complement within the declared flags.
+      rvalue nr;
+      nr.kind = rvalue_kind::unary;
+      nr.uop = unop::bitnot;
+      nr.type_id = ei.type_id;
+      nr.ops.push_back(coerce(e->lhs.get(), ei.type_id));
+      operand inv = temp_of(std::move(nr), e->loc);
+      const auto mask = static_cast<int64_t>(sema_.types[ei.type_id].all_flags_mask);
+      assign(dst, binary_rv(binop::band, std::move(inv), int_const(ei.type_id, mask), ei.type_id), e->loc);
+      return;
+    }
     if (!is_scalar(ei.type_id)) throw unsupported{"unary operand type", e->loc};
     rvalue rv;
     rv.kind = rvalue_kind::unary;
@@ -1724,6 +2024,10 @@ private:
     const bool is_array = tt.kind == sem_type_kind::array_t;
     const bool is_class = tt.kind == sem_type_kind::class_t;
     const size_t n = is_array ? tt.array_len : tt.fields.size();
+    if (!is_class && std::any_of(e->elems.begin(), e->elems.end(), [](const auto &x) { return x->kind == expr_kind::spread; })) {
+      lower_tuple_spread(e, ei, dst);
+      return;
+    }
     if ((tt.kind != sem_type_kind::tuple_t && !is_array && !is_class) || n != e->elems.size()) {
       throw unsupported{"literal of " + tt.name, e->loc};
     }
@@ -1740,6 +2044,49 @@ private:
     rv.ak = is_array ? aggregate_kind::array : is_class ? aggregate_kind::class_ : aggregate_kind::tuple;
     rv.type_id = ei.type_id;
     rv.ops = coerce_all(es, wants);
+    assign(dst, std::move(rv), e->loc);
+  }
+
+  // `{a, ...t, b}`: the fields of each spread tuple in place, every element fixed in order.
+  // A spread temporary is not dropped, as in the AST code generator: one with a destructor
+  // stays with it.
+  void lower_tuple_spread(const expr *e, const expr_info &ei, const place &dst) {
+    const auto &tt = sema_.types[ei.type_id];
+    const bool is_array = tt.kind == sem_type_kind::array_t;
+    if (!is_array && tt.kind != sem_type_kind::tuple_t) throw unsupported{"literal of " + tt.name, e->loc};
+    const size_t n = is_array ? tt.array_len : tt.fields.size();
+    auto want_at = [&](size_t i) { return is_array ? tt.elem_type_id : tt.fields[i].type_id; };
+    std::vector<operand> ops;
+    for (const auto &x : e->elems) {
+      if (x->kind != expr_kind::spread) {
+        if (ops.size() >= n) throw unsupported{"literal arity", e->loc};
+        ops.push_back(coerce(x.get(), want_at(ops.size()), true));
+        continue;
+      }
+      const expr *te = x->lhs.get();
+      const uint32_t st = info(te).type_id;
+      const auto &stt = sema_.types[st];
+      if (stt.kind != sem_type_kind::tuple_t) throw unsupported{"spread of " + stt.name, x->loc};
+      auto p = lower_place(te);
+      if (!p) {
+        if (needs_drop(st)) throw unsupported{"spread of a temporary with a destructor", x->loc};
+        require_value(st, x->loc);
+        local_id t = new_temp(st, x->loc);
+        lower_into(te, place::local(t));
+        p = place::local(t);
+      }
+      if (place_type(b_, sema_, *p) != st) throw unsupported{"spread source", x->loc};
+      for (uint32_t j = 0; j < stt.fields.size(); ++j) {
+        if (ops.size() >= n) throw unsupported{"literal arity", e->loc};
+        ops.push_back(spread_field_value(*p, j, want_at(ops.size()), x->loc));
+      }
+    }
+    if (ops.size() != n) throw unsupported{"literal arity", e->loc};
+    rvalue rv;
+    rv.kind = rvalue_kind::aggregate;
+    rv.ak = is_array ? aggregate_kind::array : aggregate_kind::tuple;
+    rv.type_id = ei.type_id;
+    rv.ops = std::move(ops);
     assign(dst, std::move(rv), e->loc);
   }
 
@@ -1762,10 +2109,14 @@ private:
     // An enum converts as its underlying integer.
     auto as_int = [&](uint32_t t) {
       const auto &ty = sema_.types[t];
-      return cast_kind_of(ty.kind == sem_type_kind::enum_t ? sema_.types[ty.underlying_tid].kind : ty.kind);
+      const bool en = ty.kind == sem_type_kind::enum_t || ty.kind == sem_type_kind::flags_t;
+      return cast_kind_of(en ? sema_.types[ty.underlying_tid].kind : ty.kind);
     };
-    const bool s_enum = sema_.types[stid].kind == sem_type_kind::enum_t;
-    const bool d_enum = sema_.types[ei.type_id].kind == sem_type_kind::enum_t;
+    auto enum_like = [&](uint32_t t) {
+      return sema_.types[t].kind == sem_type_kind::enum_t || sema_.types[t].kind == sem_type_kind::flags_t;
+    };
+    const bool s_enum = enum_like(stid);
+    const bool d_enum = enum_like(ei.type_id);
     sem_type_kind sk = as_int(stid);
     sem_type_kind dk = as_int(ei.type_id);
     rvalue rv;
@@ -1792,9 +2143,13 @@ private:
     const auto &vt = sema_.types[ei.type_id];
     place p = target_place(src);
     const auto &st = sema_.types[place_type(b_, sema_, p)];
-    if (st.kind != sem_type_kind::array_t || vt.kind != sem_type_kind::view_t || vt.elem_type_id != st.elem_type_id) {
-      throw unsupported{"view of " + st.name, e->loc};
+    // An array, or a tuple whose fields all have the element type.
+    bool same = st.kind == sem_type_kind::array_t && vt.elem_type_id == st.elem_type_id;
+    if (st.kind == sem_type_kind::tuple_t && !st.fields.empty()) {
+      same = true;
+      for (const auto &f : st.fields) same = same && f.type_id == vt.elem_type_id;
     }
+    if (!same || vt.kind != sem_type_kind::view_t) throw unsupported{"view of " + st.name, e->loc};
     rvalue rv;
     rv.kind = rvalue_kind::make_view;
     rv.bk = vt.is_mut_view ? borrow_kind::mut : borrow_kind::shared;
@@ -1803,11 +2158,463 @@ private:
     assign(dst, std::move(rv), e->loc);
   }
 
+  rvalue intrinsic_rv(intrinsic_id id, uint32_t tid, std::vector<operand> ops, uint32_t aux2 = 0) const {
+    rvalue rv;
+    rv.kind = rvalue_kind::intrinsic;
+    rv.type_id = tid;
+    rv.aux = static_cast<uint32_t>(id);
+    rv.aux2 = aux2;
+    rv.ops = std::move(ops);
+    return rv;
+  }
+
+  operand str_const(const std::string &text, uint32_t tid) const {
+    const_value c;
+    c.kind = const_kind::str;
+    c.type_id = tid;
+    c.s = text;
+    c.elem_tid = UINT32_MAX; // the bytes as they are
+    return operand::constant_of(std::move(c));
+  }
+
+  // A value of `e` of exactly its own type, fixed in a temporary or a constant.
+  operand fixed_value(const expr *e, uint32_t want) {
+    if (info(e).type_id != want) throw unsupported{"operand type", e->loc};
+    return materialize(e);
+  }
+
+  // The sequence `src` of `v.get(i)` / `v.slice(a, b)` / `for`: a view value in a temporary, or
+  // an array place (a temporary array without a destructor).
+  place sequence_place(const expr *src, uint32_t st, source_loc loc) {
+    if (sema_.types[st].kind == sem_type_kind::view_t) {
+      local_id v = new_temp(st, loc);
+      coerce_into(src, st, place::local(v));
+      return place::local(v);
+    }
+    auto p = lower_place(src);
+    if (p) {
+      deref_all(*p);
+    } else {
+      if (needs_drop(st)) throw unsupported{"temporary array with a destructor", loc};
+      local_id t = new_temp(st, loc);
+      lower_into(src, place::local(t));
+      p = place::local(t);
+    }
+    if (place_type(b_, sema_, *p) != st) throw unsupported{"sequence type", loc};
+    return *p;
+  }
+
+  operand sequence_len(const place &seq, source_loc loc) {
+    const auto &t = sema_.types[place_type(b_, sema_, seq)];
+    if (t.kind == sem_type_kind::array_t) return int_const(tid_usize_, static_cast<int64_t>(t.array_len));
+    place lp = seq;
+    push_field(lp, 1, tid_usize_, loc);
+    return operand::copy_of(std::move(lp));
+  }
+
+  // `v.get(i)` / `v.get_mut(i)`: a reference to the element when `i` is in range, else void.
+  void lower_seq_get(const expr *e, const expr_info &ei, const place &dst) {
+    const expr *src = e->lhs && e->lhs->kind == expr_kind::field ? e->lhs->lhs.get() : nullptr;
+    if (!src || e->elems.size() != 1) throw unsupported{"get form", e->loc};
+    const uint32_t st = strip_ref(info(src).type_id);
+    const auto &stt = sema_.types[st];
+    const auto &vt = sema_.types[ei.type_id];
+    if ((stt.kind != sem_type_kind::view_t && stt.kind != sem_type_kind::array_t) || vt.kind != sem_type_kind::variant_t ||
+        vt.variant_alts.size() != 2 || sema_.types[vt.variant_alts[0]].kind != sem_type_kind::ref_t ||
+        sema_.types[vt.variant_alts[0]].elem_type_id != stt.elem_type_id) {
+      throw unsupported{"get of " + stt.name, e->loc};
+    }
+    if (strip_ref(info(e->elems[0].get()).type_id) != tid_usize_) throw unsupported{"index type", e->loc};
+    // The index is evaluated before the sequence.
+    local_id idx = new_temp(tid_usize_, e->loc);
+    coerce_into(e->elems[0].get(), tid_usize_, place::local(idx));
+    place seq = sequence_place(src, st, e->loc);
+    operand c = bool_temp(binary_rv(binop::lt, operand::copy_of(place::local(idx)), sequence_len(seq, e->loc), tid_bool_), e->loc);
+    block_id hit = new_block();
+    block_id miss = new_block();
+    block_id join = new_block();
+    branch(std::move(c), hit, miss, e->loc);
+    cur_ = hit;
+    place elem = seq;
+    projection_elem pe;
+    pe.kind = proj_kind::index;
+    pe.a = idx;
+    pe.type_id = stt.elem_type_id;
+    elem.proj.push_back(pe);
+    const uint32_t rt = vt.variant_alts[0];
+    rvalue r;
+    r.kind = rvalue_kind::ref;
+    r.bk = sema_.types[rt].is_mut_ref ? borrow_kind::mut : borrow_kind::shared;
+    r.type_id = rt;
+    r.p = std::move(elem);
+    local_id ref = new_temp(rt, e->loc);
+    assign(place::local(ref), std::move(r), e->loc);
+    assign(dst, variant_rv(ei.type_id, 0, operand::copy_of(place::local(ref))), e->loc);
+    goto_block(join, e->loc);
+    cur_ = miss;
+    assign(dst, variant_rv(ei.type_id, 1, std::nullopt), e->loc);
+    goto_block(join, e->loc);
+    cur_ = join;
+  }
+
+  // `v.slice(a, b)`: the view of [a, b), trapping unless a <= b <= len.
+  void lower_view_slice(const expr *e, const expr_info &ei, const place &dst) {
+    const expr *src = e->lhs && e->lhs->kind == expr_kind::field ? e->lhs->lhs.get() : nullptr;
+    if (!src || e->elems.size() != 2 || info(src).type_id != ei.type_id || sema_.types[ei.type_id].kind != sem_type_kind::view_t) {
+      throw unsupported{"slice form", e->loc};
+    }
+    operand v = fixed_value(src, ei.type_id);
+    operand a = fixed_value(e->elems[0].get(), tid_usize_);
+    operand b = fixed_value(e->elems[1].get(), tid_usize_);
+    operand len;
+    if (v.kind == operand_kind::constant) throw unsupported{"slice of a constant", e->loc};
+    place lp = v.p;
+    push_field(lp, 1, tid_usize_, e->loc);
+    operand c1 = bool_temp(binary_rv(binop::le, a, b, tid_bool_), e->loc);
+    operand c2 = bool_temp(binary_rv(binop::le, b, operand::copy_of(std::move(lp)), tid_bool_), e->loc);
+    check(bool_temp(binary_rv(binop::band, std::move(c1), std::move(c2), tid_bool_), e->loc), trap_kind::slice, e->loc);
+    assign(dst, intrinsic_rv(intrinsic_id::view_sub, ei.type_id, {std::move(v), std::move(a), std::move(b)}), e->loc);
+  }
+
+  // `ta::enum_name(x)`: the name of the value, empty for a value outside the declared set.
+  void lower_enum_name(const expr *e, const expr_info &ei, const place &dst) {
+    if (e->elems.empty() || info(e->elems[0].get()).type_id != ei.enum_tid) throw unsupported{"enum_name form", e->loc};
+    operand v = materialize(e->elems[0].get());
+    const auto &et = sema_.types[ei.enum_tid];
+    block_id join = new_block();
+    block_id def = new_block();
+    terminator t;
+    t.kind = terminator_kind::switch_int;
+    t.loc = e->loc;
+    t.discr = v;
+    t.otherwise = def;
+    std::set<int64_t> seen;
+    std::vector<std::pair<block_id, const std::string *>> arms;
+    for (const auto &var : et.enum_variants) {
+      if (var.is_composite_mask || !seen.insert(var.value).second) continue;
+      block_id bb = new_block();
+      t.cases.push_back({var.value, bb});
+      arms.push_back({bb, &var.name});
+    }
+    terminate(std::move(t));
+    for (const auto &[bb, name] : arms) {
+      cur_ = bb;
+      assign(dst, use_rv(str_const(*name, ei.type_id)), e->loc);
+      goto_block(join, e->loc);
+    }
+    cur_ = def;
+    assign(dst, use_rv(str_const("", ei.type_id)), e->loc);
+    goto_block(join, e->loc);
+    cur_ = join;
+  }
+
+  // `ta::enum_from_name<E>(s)`: the value named `s`, else the error.
+  void lower_enum_from_name(const expr *e, const expr_info &ei, const place &dst) {
+    const auto &vt = sema_.types[ei.type_id];
+    auto err_it = mod_.errors.find(ei.resolved_symbol);
+    if (e->elems.size() < 2 || vt.kind != sem_type_kind::variant_t || vt.variant_alts.size() != 2 || err_it == mod_.errors.end()) {
+      throw unsupported{"enum_from_name form", e->loc};
+    }
+    auto ea = alt_index(vt, ei.enum_tid);
+    if (!ea || *ea != 0) throw unsupported{"enum_from_name result", e->loc};
+    const uint32_t st = info(e->elems[1].get()).type_id;
+    if (sema_.types[st].kind != sem_type_kind::view_t) throw unsupported{"enum_from_name argument", e->loc};
+    operand sv = materialize(e->elems[1].get());
+    block_id join = new_block();
+    for (const auto &var : sema_.types[ei.enum_tid].enum_variants) {
+      if (var.is_composite_mask) continue;
+      operand eq = bool_temp(intrinsic_rv(intrinsic_id::str_eq, tid_bool_, {sv, str_const(var.name, st)}, UINT32_MAX), e->loc);
+      block_id hit = new_block();
+      block_id next = new_block();
+      branch(std::move(eq), hit, next, e->loc);
+      cur_ = hit;
+      assign(dst, variant_rv(ei.type_id, 0, int_const(ei.enum_tid, var.value)), e->loc);
+      goto_block(join, e->loc);
+      cur_ = next;
+    }
+    const uint32_t err_t = vt.variant_alts[1];
+    local_id err = new_temp(err_t, e->loc);
+    rvalue er;
+    er.kind = rvalue_kind::error_slot;
+    er.type_id = err_t;
+    er.aux = err_it->second;
+    assign(place::local(err), std::move(er), e->loc);
+    assign(dst, variant_rv(ei.type_id, 1, operand::copy_of(place::local(err))), e->loc);
+    goto_block(join, e->loc);
+    cur_ = join;
+  }
+
+  // `ta::construct(T, buf, init)` / `ta::destroy(T, buf)`: the byte view is checked (large
+  // enough, aligned, non-null for a non-empty T), then T is written at / dropped from its
+  // start. With a fallible constructor (`init` is variant(T, error)) or destructor the
+  // result is the error code, 0 on success.
+  void lower_placement(const expr *e, const expr_info &ei, const place &dst) {
+    const bool construct = ei.builtin == expr_builtin_op::construct_op;
+    const uint32_t tt = ei.target_elem_tid;
+    const auto &t = sema_.types[tt];
+    if (e->elems.size() < (construct ? 3u : 2u)) throw unsupported{"placement form", e->loc};
+    const uint32_t bt = info(e->elems[1].get()).type_id;
+    if (sema_.types[bt].kind != sem_type_kind::view_t) throw unsupported{"placement buffer", e->loc};
+    require_value(tt, e->loc);
+    local_id buf = new_temp(bt, e->loc);
+    lower_into(e->elems[1].get(), place::local(buf));
+    check(bool_temp(intrinsic_rv(intrinsic_id::place_ok, tid_bool_, {operand::copy_of(place::local(buf))}, tt), e->loc),
+          trap_kind::bad_view, e->loc);
+    place at = place::local(buf);
+    projection_elem pe;
+    pe.kind = proj_kind::view_data;
+    pe.type_id = tt;
+    at.proj.push_back(pe);
+    const bool stores = t.kind != sem_type_kind::unit && t.size > 0;
+    if (construct && ei.ctor_returns_error) {
+      const uint32_t vt = info(e->elems[2].get()).type_id;
+      const auto &vtt = sema_.types[vt];
+      if (vtt.kind != sem_type_kind::variant_t || vtt.variant_alts.size() != 2 || vtt.variant_alts[0] != tt ||
+          vtt.variant_alts[1] != ei.type_id) {
+        throw unsupported{"fallible construct result", e->loc};
+      }
+      local_id v = new_temp(vt, e->loc);
+      lower_into(e->elems[2].get(), place::local(v));
+      block_id ok = new_block();
+      block_id bad = new_block();
+      block_id join = new_block();
+      branch(holds(place::local(v), 0, e->loc), ok, bad, e->loc);
+      cur_ = ok;
+      if (stores) assign(at, use_of(operand::move_of(downcast(place::local(v), 0))), e->loc);
+      assign(dst, use_rv(int_const(ei.type_id, 0)), e->loc);
+      goto_block(join, e->loc);
+      cur_ = bad;
+      assign(dst, use_of(operand::copy_of(downcast(place::local(v), 1))), e->loc);
+      goto_block(join, e->loc);
+      cur_ = join;
+      return;
+    }
+    if (construct) {
+      // An empty T is not even evaluated, as in the AST code generator.
+      if (stores) {
+        operand v = coerce(e->elems[2].get(), tt, true);
+        assign(at, use_of(std::move(v)), e->loc);
+      }
+      return;
+    }
+    if (ei.ctor_returns_error) {
+      if (sema_.types[ei.type_id].kind != sem_type_kind::error_t) throw unsupported{"fallible destroy result", e->loc};
+      assign(dst, use_rv(int_const(ei.type_id, 0)), e->loc);
+      if (needs_drop(tt)) {
+        terminator d;
+        d.kind = terminator_kind::drop;
+        d.drop_place = at;
+        d.type_args = {1};
+        d.dest = dst;
+        d.loc = e->loc;
+        d.target = new_block();
+        block_id next = d.target;
+        terminate(std::move(d));
+        cur_ = next;
+      }
+      return;
+    }
+    if (needs_drop(tt)) {
+      if (t.drop_has_error) throw unsupported{"destroy ignoring a destructor error", e->loc};
+      emit_drop(at, e->loc);
+    }
+  }
+
+  // The class or tuple place of a meta operation's operand (`e` itself, seen through
+  // references), or a temporary for a value without a destructor.
+  place aggregate_place(const expr *e) {
+    auto p = lower_place(e);
+    if (p) {
+      deref_all(*p);
+      return *p;
+    }
+    const uint32_t t = info(e).type_id;
+    if (needs_drop(t)) throw unsupported{"temporary with a destructor", e->loc};
+    require_value(t, e->loc);
+    local_id tmp = new_temp(t, e->loc);
+    lower_into(e, place::local(tmp));
+    return place::local(tmp);
+  }
+
+  // Built-in calls without a user function (views, strings, enums, reflection). False when
+  // `ei` is none of them.
+  bool lower_builtin_call(const expr *e, const expr_info &ei, const place &dst) {
+    switch (ei.builtin) {
+      case expr_builtin_op::seq_get: lower_seq_get(e, ei, dst); return true;
+      case expr_builtin_op::view_slice: lower_view_slice(e, ei, dst); return true;
+      case expr_builtin_op::enum_name_op: lower_enum_name(e, ei, dst); return true;
+      case expr_builtin_op::enum_from_name_op: lower_enum_from_name(e, ei, dst); return true;
+      case expr_builtin_op::view_to_ro: {
+        const expr *src = e->lhs && e->lhs->kind == expr_kind::field ? e->lhs->lhs.get() : nullptr;
+        if (!src) throw unsupported{"view form", e->loc};
+        assign(dst, intrinsic_rv(intrinsic_id::view_ro, ei.type_id, {fixed_value(src, info(src).type_id)}), e->loc);
+        return true;
+      }
+      case expr_builtin_op::unsafe_view:
+      case expr_builtin_op::unsafe_view_mut: {
+        if (e->elems.size() < 3) throw unsupported{"unsafe_view form", e->loc};
+        const uint32_t pt = info(e->elems[1].get()).type_id;
+        if (sema_.types[pt].kind != sem_type_kind::pointer) throw unsupported{"unsafe_view pointer", e->loc};
+        operand ptr = fixed_value(e->elems[1].get(), pt);
+        operand len = fixed_value(e->elems[2].get(), tid_usize_);
+        check(bool_temp(intrinsic_rv(intrinsic_id::raw_view_ok, tid_bool_, {ptr, len}, ei.target_elem_tid), e->loc),
+              trap_kind::bad_view, e->loc);
+        assign(dst, intrinsic_rv(intrinsic_id::raw_view, ei.type_id, {std::move(ptr), std::move(len)}), e->loc);
+        return true;
+      }
+      case expr_builtin_op::view_as_op:
+      case expr_builtin_op::view_as_mut_op: {
+        if (e->elems.size() < 2) throw unsupported{"view_as form", e->loc};
+        const uint32_t bt = info(e->elems[1].get()).type_id;
+        if (sema_.types[bt].kind != sem_type_kind::view_t) throw unsupported{"view_as buffer", e->loc};
+        operand buf = fixed_value(e->elems[1].get(), bt);
+        check(bool_temp(intrinsic_rv(intrinsic_id::view_as_ok, tid_bool_, {buf}, ei.target_elem_tid), e->loc),
+              trap_kind::bad_view, e->loc);
+        assign(dst, intrinsic_rv(intrinsic_id::view_as, ei.type_id, {std::move(buf)}), e->loc);
+        return true;
+      }
+      case expr_builtin_op::error_str_op:
+      case expr_builtin_op::error_owner_op: {
+        if (e->elems.empty()) throw unsupported{"error_str form", e->loc};
+        const bool owner = ei.builtin == expr_builtin_op::error_owner_op;
+        operand ev = fixed_value(e->elems[0].get(), info(e->elems[0].get()).type_id);
+        assign(dst, intrinsic_rv(owner ? intrinsic_id::error_owner : intrinsic_id::error_str, ei.type_id, {std::move(ev)}),
+               e->loc);
+        return true;
+      }
+      case expr_builtin_op::construct_op:
+      case expr_builtin_op::destroy_op:
+        lower_placement(e, ei, dst);
+        return true;
+      case expr_builtin_op::link_id_slot: {
+        rvalue rv;
+        rv.kind = rvalue_kind::link_id;
+        rv.type_id = ei.type_id;
+        bool found = false;
+        for (uint32_t i = 0; i < sema_.link_id_reqs.size(); ++i) {
+          if (sema_.link_id_reqs[i].slot_symbol == ei.resolved_symbol) {
+            rv.aux = i;
+            found = true;
+            break;
+          }
+        }
+        if (!found || sema_.types[ei.type_id].kind != sem_type_kind::u64) throw unsupported{"link id", e->loc};
+        assign(dst, std::move(rv), e->loc);
+        return true;
+      }
+      case expr_builtin_op::meta_field_get: {
+        if (e->elems.empty()) throw unsupported{"meta field form", e->loc};
+        place f = aggregate_place(e->elems[0].get());
+        const auto &ct = sema_.types[place_type(b_, sema_, f)];
+        if (ei.field_index >= ct.fields.size() || ct.fields[ei.field_index].type_id != ei.type_id) {
+          throw unsupported{"meta field type", e->loc};
+        }
+        require_value(ei.type_id, e->loc);
+        push_field(f, ei.field_index, ei.type_id, e->loc);
+        assign(dst, use_of(read(std::move(f), e->loc)), e->loc);
+        return true;
+      }
+      case expr_builtin_op::meta_field_set: {
+        if (e->elems.size() < 2) throw unsupported{"meta field form", e->loc};
+        auto p = lower_place(e->elems[0].get());
+        if (!p) throw unsupported{"meta field set on a temporary", e->loc};
+        deref_all(*p);
+        const uint32_t ft = ei.target_elem_tid;
+        const auto &ct = sema_.types[place_type(b_, sema_, *p)];
+        if (ei.field_index >= ct.fields.size() || ct.fields[ei.field_index].type_id != ft) throw unsupported{"meta field type", e->loc};
+        require_value(ft, e->loc);
+        push_field(*p, ei.field_index, ft, e->loc);
+        if (needs_drop(ft)) {
+          local_id v = new_temp(ft, e->loc);
+          coerce_into(e->elems[1].get(), ft, place::local(v));
+          emit_drop(*p, e->loc);
+          assign(*p, use_of(operand::move_of(place::local(v))), e->loc);
+        } else {
+          assign(*p, use_of(coerce(e->elems[1].get(), ft)), e->loc);
+        }
+        return true;
+      }
+      case expr_builtin_op::class_to_tuple: {
+        if (e->elems.empty()) throw unsupported{"class_to_tuple form", e->loc};
+        if (ei.target_elem_tid == ei.type_id) {
+          if (info(e->elems[0].get()).type_id != ei.type_id) throw unsupported{"class_to_tuple form", e->loc};
+          lower_into(e->elems[0].get(), dst);
+          return true;
+        }
+        place src = aggregate_place(e->elems[0].get());
+        const uint32_t ct_id = place_type(b_, sema_, src);
+        const auto &ct = sema_.types[ct_id];
+        const auto &tt = sema_.types[ei.type_id];
+        if (ct_id != ei.target_elem_tid || tt.fields.size() != ct.fields.size()) throw unsupported{"class_to_tuple types", e->loc};
+        std::vector<operand> ops;
+        for (size_t i = 0; i < ct.fields.size(); ++i) {
+          if (tt.fields[i].type_id != ct.fields[i].type_id) throw unsupported{"class_to_tuple types", e->loc};
+          place f = src;
+          push_field(f, static_cast<uint32_t>(i), ct.fields[i].type_id, e->loc);
+          ops.push_back(read(std::move(f), e->loc));
+        }
+        rvalue rv;
+        rv.kind = rvalue_kind::aggregate;
+        rv.ak = aggregate_kind::tuple;
+        rv.type_id = ei.type_id;
+        rv.ops = std::move(ops);
+        assign(dst, std::move(rv), e->loc);
+        return true;
+      }
+      default:
+        return false;
+    }
+  }
+
+  // `fp(args)` through a raw `fn_ptr`: the pointer is read first, then the arguments; one
+  // passed by address that is not a place of the parameter type goes through a temporary.
+  void lower_fn_ptr_call(const expr *e, const expr_info &ei, const place &dst) {
+    const auto &fpt = sema_.types[ei.target_elem_tid];
+    if (fpt.kind != sem_type_kind::fn_ptr_t || !e->lhs || e->elems.size() != fpt.fn_ptr_params.size() ||
+        ei.type_id != fpt.fn_ptr_ret) {
+      throw unsupported{"fn_ptr call form", e->loc};
+    }
+    require_value(fpt.fn_ptr_ret, e->loc);
+    terminator t;
+    t.kind = terminator_kind::call;
+    t.ck = callee_kind::fn_ptr;
+    t.loc = e->loc;
+    t.callee = coerce(e->lhs.get(), ei.target_elem_tid, true);
+    std::vector<place> temps;
+    for (size_t i = 0; i < fpt.fn_ptr_params.size(); ++i) {
+      const uint32_t pt = fpt.fn_ptr_params[i];
+      require_value(pt, e->loc);
+      const bool by_ptr = i < ei.runtime_arg_is_mut.size() && ei.runtime_arg_is_mut[i];
+      const expr *a = e->elems[i].get();
+      t.type_args.push_back(by_ptr ? 1u : 0u);
+      if (!by_ptr) {
+        t.args.push_back(coerce(a, pt, true));
+        continue;
+      }
+      auto p = lower_place(a);
+      if (p) deref_all(*p);
+      if (!p || place_type(b_, sema_, *p) != pt) {
+        local_id tmp = new_temp(pt, a->loc);
+        coerce_into(a, pt, place::local(tmp));
+        p = place::local(tmp);
+        if (needs_drop(pt)) temps.push_back(*p);
+      }
+      t.args.push_back(operand::copy_of(std::move(*p)));
+    }
+    t.dest = dst;
+    block_id next = new_block();
+    t.target = next;
+    terminate(std::move(t));
+    cur_ = next;
+    drop_temps(temps, e->loc);
+  }
+
   void lower_call(const expr *e, const expr_info &ei, const place &dst) {
     if (ei.is_scalar_cast) {
       lower_cast(e, ei, dst);
       return;
     }
+    if (lower_builtin_call(e, ei, dst)) return;
     if (ei.builtin == expr_builtin_op::view_from_agg) {
       lower_view_from_agg(e, ei, dst);
       return;
@@ -1865,12 +2672,15 @@ private:
       lower_virtual_call(e, ei, dst);
       return;
     }
+    if (ei.is_fn_ptr_call) {
+      lower_fn_ptr_call(e, ei, dst);
+      return;
+    }
     const bool is_method = ei.is_method_call;
     const bool plain_form = ei.builtin == expr_builtin_op::none && !ei.is_op_overload && !ei.is_fn_ptr_call &&
                             !ei.is_ctor_call && !ei.is_tuple_ctor && !ei.is_assert && !ei.is_lambda_ctor &&
                             !ei.is_literal_op_call && !ei.is_all_fields_ctor && !ei.is_array_lit &&
-                            !ei.is_global_functor && !(ei.is_smart_deref && !is_method) && ei.call_args.empty() &&
-                            ei.va_param_slot == UINT32_MAX;
+                            !ei.is_global_functor && !(ei.is_smart_deref && !is_method);
     if (!plain_form) throw unsupported{"call form", e->loc};
     // A method's receiver is `e->lhs->lhs`, a functor's `e->lhs` itself. A call through a
     // function value names the function: the callee expression is not evaluated.
@@ -1885,20 +2695,32 @@ private:
     if (fit == mod_.fns.end()) throw unsupported{"call of unknown symbol", e->loc};
     const sem_fn &callee = sema_.functions[fit->second];
     const size_t p_offset = is_method ? 1u : 0u;
-    if (callee.params.size() != ei.runtime_arg_indices.size() + p_offset) throw unsupported{"call arity", e->loc};
+    const bool general = !ei.call_args.empty() || ei.va_param_slot != UINT32_MAX;
+    if (!general && callee.params.size() != ei.runtime_arg_indices.size() + p_offset) throw unsupported{"call arity", e->loc};
     if (callee.ret_type_id != ei.type_id) throw unsupported{"call result type", e->loc};
     if (is_method && !callee.params[0].is_this) throw unsupported{"method without receiver", e->loc};
 
     // Arguments in evaluation order: receiver first, then the explicit arguments.
     std::vector<const expr *> es;
     if (is_method) es.push_back(ei.is_functor_call ? e->lhs.get() : e->lhs->lhs.get());
-    for (uint32_t ai : ei.runtime_arg_indices) {
-      if (ai >= e->elems.size()) throw unsupported{"call arguments", e->loc};
-      es.push_back(e->elems[ai].get());
+    if (!general) {
+      for (uint32_t ai : ei.runtime_arg_indices) {
+        if (ai >= e->elems.size()) throw unsupported{"call arguments", e->loc};
+        es.push_back(e->elems[ai].get());
+      }
     }
 
     std::vector<operand> args;
     std::vector<place> temps;
+    if (general) {
+      if (is_method && ei.is_smart_deref) throw unsupported{"call form", e->loc};
+      if (is_method) lower_call_args(callee, es, 0, args, temps, e->loc);
+      lower_general_args(e, ei, callee, p_offset, args, temps);
+      if (args.size() != callee.params.size()) throw unsupported{"call arity", e->loc};
+      emit_call(fit->second, std::move(args), dst, e->loc);
+      drop_temps(temps, e->loc);
+      return;
+    }
     if (is_method && ei.is_smart_deref) {
       // The receiver is the owner's payload.
       const auto &tp = callee.params[0];
@@ -2092,6 +2914,162 @@ private:
     cur_ = next;
   }
 
+  // Field `j` of the spread tuple at `tup` as `want`, in a temporary: read (with user `copy`);
+  // a reference field is read through bitwise when `want` is not a reference; then wrapped
+  // into a variant.
+  operand spread_field_value(place tup, uint32_t j, uint32_t want, source_loc loc) {
+    const auto &tt = sema_.types[place_type(b_, sema_, tup)];
+    if (tt.kind != sem_type_kind::tuple_t || j >= tt.fields.size()) throw unsupported{"spread field", loc};
+    place f = std::move(tup);
+    push_field(f, j, tt.fields[j].type_id, loc);
+    uint32_t ft = place_type(b_, sema_, f);
+    operand v;
+    if (sema_.types[ft].kind == sem_type_kind::ref_t && sema_.types[want].kind != sem_type_kind::ref_t) {
+      deref_all(f);
+      ft = place_type(b_, sema_, f);
+      v = operand::copy_of(std::move(f));
+    } else {
+      v = read(std::move(f), loc);
+    }
+    require_value(want, loc);
+    local_id t = new_temp(want, loc);
+    if (ft == want) {
+      assign(place::local(t), use_of(std::move(v)), loc);
+    } else if (auto a = alt_index(sema_.types[want], ft); a && sema_.types[want].kind == sem_type_kind::variant_t) {
+      assign(place::local(t), variant_rv(want, *a, std::move(v)), loc);
+    } else {
+      throw unsupported{"spread conversion", loc};
+    }
+    return operand::copy_of(place::local(t));
+  }
+
+  // Arguments built from `call_args` (`...spread`, default values, named arguments) or with a
+  // `vaargs` pack, in parameter order, as the AST code generator evaluates them. A spread
+  // tuple is evaluated once, at its first use; one that is a temporary with a destructor is
+  // dropped after the call. A default value is the callee's expression, checked in its tables.
+  void lower_general_args(const expr *e, const expr_info &ei, const sem_fn &callee, size_t p_offset,
+                          std::vector<operand> &out, std::vector<place> &temps) {
+    std::unordered_map<uint32_t, place> spreads;
+    auto spread_place = [&](uint32_t elem_idx) -> place {
+      auto it = spreads.find(elem_idx);
+      if (it != spreads.end()) return it->second;
+      const expr *se = e->elems.at(elem_idx).get();
+      if (se->kind != expr_kind::spread || !se->lhs) throw unsupported{"spread form", e->loc};
+      const expr *te = se->lhs.get();
+      auto p = lower_place(te);
+      if (!p) {
+        const uint32_t tt = info(te).type_id;
+        require_value(tt, te->loc);
+        local_id t = new_temp(tt, te->loc);
+        lower_into(te, place::local(t));
+        p = place::local(t);
+        if (needs_drop(tt)) temps.push_back(*p);
+      }
+      spreads.emplace(elem_idx, *p);
+      return *p;
+    };
+    auto spread_value = [&](const call_arg_source &ca, uint32_t want) -> operand {
+      return spread_field_value(spread_place(ca.elem_idx), ca.spread_field, want, e->loc);
+    };
+    auto pack = [&](const std::vector<call_arg_source> *elems, uint32_t start, uint32_t count) -> operand {
+      const auto &vt = sema_.types[ei.va_tuple_tid];
+      std::vector<operand> ops;
+      const size_t n = elems ? elems->size() : count;
+      if (vt.fields.size() != n) throw unsupported{"vaargs pack", e->loc};
+      for (size_t j = 0; j < n; ++j) {
+        const uint32_t ft = vt.fields[j].type_id;
+        if (elems && (*elems)[j].kind == call_arg_source::kind_t::spread_field) {
+          ops.push_back(spread_value((*elems)[j], ft));
+        } else {
+          const uint32_t ai = elems ? (*elems)[j].elem_idx : start + static_cast<uint32_t>(j);
+          ops.push_back(coerce(e->elems.at(ai).get(), ft, true));
+        }
+      }
+      return aggregate_temp(aggregate_kind::tuple, ei.va_tuple_tid, std::move(ops), e->loc);
+    };
+    auto by_value = [&](const expr *a, uint32_t pt, bool by_ptr, bool is_expr_arg) -> operand {
+      if (!by_ptr) return coerce(a, pt, true);
+      std::optional<place> p = is_expr_arg ? lower_place(a) : std::nullopt;
+      if (p) deref_all(*p);
+      if (!p || place_type(b_, sema_, *p) != pt) {
+        local_id t = new_temp(pt, a->loc);
+        coerce_into(a, pt, place::local(t));
+        p = place::local(t);
+        if (needs_drop(pt)) temps.push_back(*p);
+      }
+      return operand::copy_of(std::move(*p));
+    };
+
+    if (!ei.call_args.empty()) {
+      for (size_t k = 0; k < ei.call_args.size(); ++k) {
+        const auto &ca = ei.call_args[k];
+        if (p_offset + k >= callee.params.size()) throw unsupported{"call arity", e->loc};
+        const auto &prm = callee.params[p_offset + k];
+        const uint32_t pt = prm.type_id;
+        require_value(pt, e->loc);
+        const bool by_ptr = param_passed_by_ptr(prm, sema_.types[pt], callee.is_copy, callee.export_abi == "C");
+        if (by_ptr != ca.by_ptr && ca.kind != call_arg_source::kind_t::va_pack) throw unsupported{"argument passing", e->loc};
+        switch (ca.kind) {
+          case call_arg_source::kind_t::va_pack:
+            if (ei.va_tuple_tid != pt) throw unsupported{"vaargs pack type", e->loc};
+            out.push_back(pack(&ei.va_pack_elems, 0, 0));
+            break;
+          case call_arg_source::kind_t::spread_field: {
+            if (!by_ptr) {
+              out.push_back(spread_value(ca, pt));
+              break;
+            }
+            place f = spread_place(ca.elem_idx);
+            const auto &tt = sema_.types[place_type(b_, sema_, f)];
+            if (tt.kind == sem_type_kind::tuple_t && ca.spread_field < tt.fields.size() && tt.fields[ca.spread_field].type_id == pt) {
+              push_field(f, ca.spread_field, pt, e->loc);
+              out.push_back(operand::copy_of(std::move(f)));
+            } else {
+              operand v = spread_value(ca, pt);
+              out.push_back(operand::copy_of(v.p));
+              if (needs_drop(pt)) temps.push_back(v.p);
+            }
+            break;
+          }
+          case call_arg_source::kind_t::default_arg: {
+            auto ceit = sema_.fn_expr_info.find(ei.resolved_symbol);
+            if (!ca.def_expr || ceit == sema_.fn_expr_info.end() || !ceit->second.count(ca.def_expr)) {
+              throw unsupported{"default argument", e->loc};
+            }
+            const auto *saved = einfo_;
+            einfo_ = &ceit->second;
+            operand v = by_value(ca.def_expr, pt, by_ptr, false);
+            einfo_ = saved;
+            out.push_back(std::move(v));
+            break;
+          }
+          case call_arg_source::kind_t::expr_arg:
+            out.push_back(by_value(e->elems.at(ca.elem_idx).get(), pt, by_ptr, true));
+            break;
+        }
+      }
+      // A spread of an empty tuple is still evaluated once.
+      for (uint32_t idx = 0; idx < e->elems.size(); ++idx) {
+        if (e->elems[idx]->kind == expr_kind::spread && !spreads.count(idx)) spread_place(idx);
+      }
+      return;
+    }
+    for (size_t k = 0; k < ei.runtime_arg_indices.size(); ++k) {
+      const uint32_t ai = ei.runtime_arg_indices[k];
+      if (p_offset + k >= callee.params.size()) throw unsupported{"call arity", e->loc};
+      const auto &prm = callee.params[p_offset + k];
+      const uint32_t pt = prm.type_id;
+      require_value(pt, e->loc);
+      if (ai == UINT32_MAX && k == ei.va_param_slot) {
+        if (ei.va_tuple_tid != pt) throw unsupported{"vaargs pack type", e->loc};
+        out.push_back(pack(nullptr, ei.va_arg_start, ei.va_arg_count));
+        continue;
+      }
+      const bool by_ptr = param_passed_by_ptr(prm, sema_.types[pt], callee.is_copy, callee.export_abi == "C");
+      out.push_back(by_value(e->elems.at(ai).get(), pt, by_ptr, true));
+    }
+  }
+
   // Operands for `es`, the arguments of parameters `first_param...` of `callee`. A temporary
   // made for an argument passed by address belongs to the caller: it goes to `temps`, to be
   // dropped right after the call.
@@ -2101,6 +3079,23 @@ private:
       const auto &p = callee.params[first_param + i];
       const auto &pt = sema_.types[p.type_id];
       if (!is_value(p.type_id)) throw unsupported{"call of '" + callee.source_name + "' with parameter type " + pt.name, loc};
+      if (p.is_this && first_param + i == 0) {
+        // The receiver's own place (a derived class's base prefix), or a temporary of its
+        // own type dropped after the call.
+        std::optional<place> a = lower_place(es[i]);
+        if (a) deref_all(*a);
+        if (!a) {
+          const uint32_t rt = info(es[i]).type_id;
+          require_value(rt, es[i]->loc);
+          local_id t = new_temp(rt, es[i]->loc);
+          lower_into(es[i], place::local(t));
+          a = place::local(t);
+          if (needs_drop(rt)) temps.push_back(*a);
+        }
+        if (!as_type(*a, p.type_id)) throw unsupported{"receiver of type " + sema_.types[place_type(b_, sema_, *a)].name, loc};
+        out.push_back(operand::copy_of(std::move(*a)));
+        continue;
+      }
       if (param_passed_by_ptr(p, pt, callee.is_copy, callee.export_abi == "C")) {
         // Passed by address: the argument's own place (seen through references), or a
         // temporary holding its value.
@@ -2221,6 +3216,7 @@ private:
       case stmt_kind::while_stmt: lower_while(s); return;
       case stmt_kind::for_range: lower_for_range(s); return;
       case stmt_kind::for_c: lower_for_c(s); return;
+      case stmt_kind::for_each: lower_for_each(s); return;
       case stmt_kind::break_stmt:
       case stmt_kind::continue_stmt: lower_break_continue(s); return;
       case stmt_kind::do_block:
@@ -2257,6 +3253,8 @@ private:
         c.kind = s->is_errdefer ? cleanup::kind_t::errdefer : cleanup::kind_t::defer;
         c.body = s;
         c.names_visible = scopes_.back().names.size();
+        c.einfo = einfo_;
+        c.sinfo = sinfo_;
         scopes_.back().cleanups.push_back(std::move(c));
         return;
       }
@@ -2269,15 +3267,57 @@ private:
     const stmt_info *si = sinfo(s);
     if (si && si->is_ct_only) return;
     if (!si || !s->expr1) throw unsupported{"declaration form", s->loc};
-    if (si->var_tuple_to_class) throw unsupported{"tuple-to-class declaration", s->loc};
     uint32_t tid = si->var_type_id;
     require_value(tid, s->loc);
     local_id l = new_local(tid, local_kind::user, s->name, s->is_mut, s->loc);
     storage(statement_kind::storage_live, l, s->loc);
     scopes_.back().storage.push_back(l);
-    coerce_into(s->expr1.get(), tid, place::local(l));
+    if (si->var_tuple_to_class) {
+      lower_tuple_to_class(s, *si, place::local(l));
+    } else {
+      coerce_into(s->expr1.get(), tid, place::local(l));
+    }
     std::optional<local_id> flag = own(place::local(l), s->loc);
     scopes_.back().names.push_back({s->name, place::local(l), flag}); // visible only after its initializer
+  }
+
+  // `c : C = t` from a (named) tuple: each class field from its tuple field (read with user
+  // `copy` from a place, taken bitwise from a temporary) or its default.
+  void lower_tuple_to_class(const stmt *s, const stmt_info &si, const place &dst) {
+    const uint32_t tid = si.var_type_id;
+    const auto &ct = sema_.types[tid];
+    const uint32_t st = info(s->expr1.get()).type_id;
+    const auto &stt = sema_.types[st];
+    if (ct.kind != sem_type_kind::class_t || stt.kind != sem_type_kind::tuple_t || si.var_tuple_field_map.size() != ct.fields.size()) {
+      throw unsupported{"tuple-to-class declaration", s->loc};
+    }
+    auto p = lower_place(s->expr1.get());
+    const bool from_place = p.has_value();
+    if (!p) {
+      require_value(st, s->loc);
+      local_id t = new_temp(st, s->loc);
+      lower_into(s->expr1.get(), place::local(t));
+      p = place::local(t);
+    }
+    if (place_type(b_, sema_, *p) != st) throw unsupported{"tuple-to-class source", s->loc};
+    std::vector<operand> ops;
+    for (size_t fi = 0; fi < ct.fields.size(); ++fi) {
+      const uint32_t ti = si.var_tuple_field_map[fi];
+      if (ti == UINT32_MAX) {
+        ops.push_back(field_default(tid, fi, s->loc));
+        continue;
+      }
+      if (ti >= stt.fields.size() || stt.fields[ti].type_id != ct.fields[fi].type_id) throw unsupported{"tuple-to-class field", s->loc};
+      place f = *p;
+      push_field(f, ti, ct.fields[fi].type_id, s->loc);
+      ops.push_back(from_place ? read(std::move(f), s->loc) : operand::copy_of(std::move(f)));
+    }
+    rvalue rv;
+    rv.kind = rvalue_kind::aggregate;
+    rv.ak = aggregate_kind::class_;
+    rv.type_id = tid;
+    rv.ops = std::move(ops);
+    assign(dst, std::move(rv), s->loc);
   }
 
   // `{a, _, c} := e`: the tuple in a temporary, its fields moved into new locals; `_` drops.
@@ -2358,7 +3398,25 @@ private:
 
   void lower_assign(const stmt *s) {
     const stmt_info *si = sinfo(s);
-    if (si && si->is_op_assign) throw unsupported{"assignment form", s->loc};
+    if (si && si->is_op_assign) {
+      // `a op= b` calling the user operator with `a` as the receiver.
+      auto fit = mod_.fns.find(si->op_assign_sym);
+      if (fit == mod_.fns.end()) throw unsupported{"operator function", s->loc};
+      const sem_fn &f = sema_.functions[fit->second];
+      if (f.params.size() != 2 || !f.params[0].is_this) throw unsupported{"operator signature", s->loc};
+      if (param_passed_by_ptr(f.params[1], sema_.types[f.params[1].type_id], f.is_copy, f.export_abi == "C") !=
+          si->op_assign_rhs_by_ptr) {
+        throw unsupported{"operator argument passing", s->loc};
+      }
+      require_value(f.ret_type_id, s->loc);
+      std::vector<operand> args;
+      std::vector<place> temps;
+      lower_call_args(f, {s->expr1.get(), s->expr2.get()}, 0, args, temps, s->loc);
+      local_id r = new_temp(f.ret_type_id, s->loc);
+      emit_call(fit->second, std::move(args), place::local(r), s->loc);
+      drop_temps(temps, s->loc);
+      return;
+    }
     // The first initialization of a field in a constructor that cannot fail is a plain store
     // (a fallible one also tracks which fields to roll back).
     if (si && si->is_ctor_first_init && !fn_.is_ctor && !fn_.is_copy && !fn_.is_move) {
@@ -2685,6 +3743,221 @@ private:
       goto_block(cond_bb, s->loc);
     }
     cur_ = exit_bb;
+  }
+
+  void lower_for_each(const stmt *s) {
+    const stmt_info *si = sinfo(s);
+    if (!si) throw unsupported{"for each without semantic info", s->loc};
+    if (s->is_const_for) {
+      lower_for_const(s, *si);
+    } else if (si->is_iter_for) {
+      lower_for_iter(s, *si);
+    } else {
+      lower_for_index(s, *si);
+    }
+  }
+
+  // `for x := array / view`: an index over the elements, as the AST code generator walks them.
+  // `x` is a bitwise copy of the element (not owned), or the element itself with `mut`.
+  void lower_for_index(const stmt *s, const stmt_info &si) {
+    const uint32_t et = si.iter_elem_tid;
+    require_value(et, s->loc);
+    const uint32_t st = strip_ref(si.iter_src_tid);
+    const auto &stt = sema_.types[st];
+    place src;
+    operand len;
+    if (stt.kind == sem_type_kind::view_t) {
+      // The view is read once.
+      local_id v = new_temp(st, s->loc);
+      coerce_into(s->expr1.get(), st, place::local(v));
+      src = place::local(v);
+      place lp = src;
+      push_field(lp, 1, tid_usize_, s->loc);
+      len = operand::copy_of(std::move(lp));
+    } else if (stt.kind == sem_type_kind::array_t) {
+      auto p = lower_place(s->expr1.get());
+      if (p) {
+        deref_all(*p);
+      } else {
+        if (needs_drop(st)) throw unsupported{"for over a temporary with a destructor", s->loc};
+        local_id t = new_temp(st, s->loc);
+        lower_into(s->expr1.get(), place::local(t));
+        p = place::local(t);
+      }
+      if (place_type(b_, sema_, *p) != st) throw unsupported{"for source conversion", s->loc};
+      src = *p;
+      len = int_const(tid_usize_, static_cast<int64_t>(stt.array_len));
+    } else {
+      throw unsupported{"for over " + stt.name, s->loc};
+    }
+    if (stt.elem_type_id != et) throw unsupported{"for element type", s->loc};
+
+    local_id idx = new_temp(tid_usize_, s->loc);
+    assign(place::local(idx), use_rv(int_const(tid_usize_, 0)), s->loc);
+    block_id cond_bb = new_block();
+    block_id body_bb = new_block();
+    block_id step_bb = new_block();
+    block_id exit_bb = new_block();
+    goto_block(cond_bb, s->loc);
+    cur_ = cond_bb;
+    operand c = bool_temp(binary_rv(binop::lt, operand::copy_of(place::local(idx)), len, tid_bool_), s->loc);
+    branch(std::move(c), body_bb, exit_bb, s->loc);
+
+    cur_ = body_bb;
+    scopes_.emplace_back();
+    place elem = src;
+    projection_elem pe;
+    pe.kind = proj_kind::index;
+    pe.a = idx;
+    pe.type_id = et;
+    elem.proj.push_back(pe);
+    if (s->is_mut) {
+      scopes_.back().names.push_back({s->name, elem, std::nullopt});
+    } else {
+      local_id var = new_local(et, local_kind::user, s->name, false, s->loc);
+      storage(statement_kind::storage_live, var, s->loc);
+      scopes_.back().storage.push_back(var);
+      assign(place::local(var), use_of(operand::copy_of(elem)), s->loc);
+      scopes_.back().names.push_back({s->name, place::local(var), std::nullopt});
+    }
+    loops_.push_back({step_bb, exit_bb, scopes_.size() - 1});
+    lower_block(s->body);
+    loops_.pop_back();
+    if (!terminated()) {
+      unwind(scopes_.size() - 1, std::nullopt, false, s->loc);
+      goto_block(step_bb, s->loc);
+    }
+    scopes_.pop_back();
+
+    cur_ = step_bb;
+    assign(place::local(idx), binary_rv(binop::add, operand::copy_of(place::local(idx)), int_const(tid_usize_, 1), tid_usize_),
+           s->loc);
+    goto_block(cond_bb, s->loc);
+    cur_ = exit_bb;
+  }
+
+  // `for x := c` by the iterator protocol: `it := c.iter()`, then `c.next(it)` until it gives
+  // something other than an element. The source temporary and the iterator are owned by the
+  // loop's scope, each element by its iteration.
+  void lower_for_iter(const stmt *s, const stmt_info &si) {
+    auto init_it = mod_.fns.find(si.iter_init_sym);
+    auto next_it = mod_.fns.find(si.iter_next_sym);
+    if (init_it == mod_.fns.end() || next_it == mod_.fns.end()) throw unsupported{"iterator functions", s->loc};
+    const sem_fn &init_fn = sema_.functions[init_it->second];
+    const sem_fn &next_fn = sema_.functions[next_it->second];
+    for (const sem_fn *f : {&init_fn, &next_fn}) {
+      if (f->params.empty() || !param_passed_by_ptr(f->params[0], sema_.types[f->params[0].type_id], f->is_copy, f->export_abi == "C")) {
+        throw unsupported{"iterator passing", s->loc};
+      }
+    }
+    if (init_fn.params.size() != 1 || next_fn.params.size() != 1 || init_fn.ret_type_id != si.iter_state_tid ||
+        next_fn.params[0].type_id != si.iter_state_tid || next_fn.ret_type_id != si.iter_res_tid) {
+      throw unsupported{"iterator signature", s->loc};
+    }
+    require_value(si.iter_state_tid, s->loc);
+    require_value(si.iter_res_tid, s->loc);
+    scopes_.emplace_back(); // the loop: source temporary and iterator
+    const size_t iter_depth = scopes_.size() - 1;
+    auto src = lower_place(s->expr1.get());
+    if (src) {
+      deref_all(*src);
+    } else {
+      const uint32_t st = info(s->expr1.get()).type_id;
+      require_value(st, s->loc);
+      local_id t = new_temp(st, s->loc);
+      lower_into(s->expr1.get(), place::local(t));
+      src = place::local(t);
+      own(*src, s->loc);
+    }
+    if (place_type(b_, sema_, *src) != init_fn.params[0].type_id) throw unsupported{"iterator source type", s->loc};
+    local_id it = new_temp(si.iter_state_tid, s->loc);
+    emit_call(init_it->second, {operand::copy_of(*src)}, place::local(it), s->loc);
+    own(place::local(it), s->loc);
+
+    block_id hdr_bb = new_block();
+    block_id body_bb = new_block();
+    block_id exit_bb = new_block();
+    goto_block(hdr_bb, s->loc);
+    cur_ = hdr_bb;
+    local_id res = new_temp(si.iter_res_tid, s->loc);
+    emit_call(next_it->second, {operand::copy_of(place::local(it))}, place::local(res), s->loc);
+    branch(holds(place::local(res), si.iter_elem_alt, s->loc), body_bb, exit_bb, s->loc);
+
+    cur_ = body_bb;
+    scopes_.emplace_back();
+    local_id var = new_local(si.iter_elem_tid, local_kind::user, s->name, s->is_mut, s->loc);
+    storage(statement_kind::storage_live, var, s->loc);
+    scopes_.back().storage.push_back(var);
+    assign(place::local(var), use_of(operand::move_of(downcast(place::local(res), si.iter_elem_alt))), s->loc);
+    std::optional<local_id> flag = own(place::local(var), s->loc);
+    scopes_.back().names.push_back({s->name, place::local(var), flag});
+    loops_.push_back({hdr_bb, exit_bb, scopes_.size() - 1});
+    lower_block(s->body);
+    loops_.pop_back();
+    if (!terminated()) {
+      unwind(scopes_.size() - 1, std::nullopt, false, s->loc);
+      goto_block(hdr_bb, s->loc);
+    }
+    scopes_.pop_back();
+
+    cur_ = exit_bb;
+    unwind(iter_depth, std::nullopt, false, s->loc);
+    scopes_.pop_back();
+  }
+
+  // `for const x := tuple` is unrolled: each iteration has its own semantic tables.
+  void lower_for_const(const stmt *s, const stmt_info &si) {
+    std::optional<place> tup;
+    if (!si.is_const_for_type_tuple) {
+      const uint32_t tt = si.iter_src_tid;
+      if (s->is_mut) {
+        tup = lower_place(s->expr1.get());
+        if (!tup) throw unsupported{"for const mut over a temporary", s->loc};
+        deref_all(*tup);
+      } else {
+        // The tuple is read once (with user `copy`); its elements are bitwise copies.
+        if (needs_drop(tt)) throw unsupported{"for const over a value with a destructor", s->loc};
+        require_value(tt, s->loc);
+        local_id t = new_temp(tt, s->loc);
+        lower_into(s->expr1.get(), place::local(t));
+        tup = place::local(t);
+      }
+      if (place_type(b_, sema_, *tup) != tt || sema_.types[tt].kind != sem_type_kind::tuple_t) {
+        throw unsupported{"for const source", s->loc};
+      }
+    }
+    const auto *saved_e = einfo_;
+    const auto *saved_s = sinfo_;
+    for (const auto &it : si.const_for_iters) {
+      if (terminated()) break;
+      auto eit = sema_.fn_expr_info.find(it.sub_key);
+      auto sit = sema_.fn_stmt_info.find(it.sub_key);
+      einfo_ = eit != sema_.fn_expr_info.end() ? &eit->second : nullptr;
+      sinfo_ = sit != sema_.fn_stmt_info.end() ? &sit->second : nullptr;
+      scopes_.emplace_back();
+      if (!it.is_type_iter) {
+        if (!tup) throw unsupported{"for const element", s->loc};
+        place f = *tup;
+        push_field(f, it.field_idx, it.elem_tid, s->loc);
+        if (s->is_mut) {
+          scopes_.back().names.push_back({s->name, f, std::nullopt});
+        } else {
+          local_id var = new_local(it.elem_tid, local_kind::user, s->name, false, s->loc);
+          storage(statement_kind::storage_live, var, s->loc);
+          scopes_.back().storage.push_back(var);
+          assign(place::local(var), use_of(operand::copy_of(f)), s->loc);
+          scopes_.back().names.push_back({s->name, place::local(var), std::nullopt});
+        }
+      }
+      for (const auto &bs : s->body) {
+        if (terminated()) break;
+        lower_stmt(bs.get());
+      }
+      if (!terminated()) unwind(scopes_.size() - 1, std::nullopt, false, s->loc);
+      scopes_.pop_back();
+    }
+    einfo_ = saved_e;
+    sinfo_ = saved_s;
   }
 
   void lower_for_c(const stmt *s) {

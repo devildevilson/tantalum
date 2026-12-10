@@ -1,0 +1,335 @@
+// SPDX-FileCopyrightText: 2026 Tantalum Project Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+module mir_features_exec
+
+error feat_err {
+  bad_init
+  bad_name
+}
+
+static drops : mut i32 = 0
+
+// ---- for over arrays, views and the iterator protocol; for const ----
+
+fn sum_array(a : array(i32, 4)) : i32 {
+  s : mut i32 = 0
+  for x := a {
+    if x < 0 {
+      continue
+    }
+    if x > 100 {
+      break
+    }
+    s += x
+  }
+  return s
+}
+
+fn double_all(v : view(mut i32)) {
+  for x : mut = v {
+    x *= 2
+  }
+}
+
+class tracked {
+  n : i32
+
+  dtor(this : mut self) {
+    drops += 1
+  }
+}
+
+class bag_iter {
+  bag : ref bag
+  idx : usize = 0
+
+  fn next(this : mut self) : variant(ref i32, void) {
+    if this.idx >= this.bag.len {
+      return {}
+    }
+    i := this.idx
+    this.idx += usize(1)
+    return this.bag.data[i]
+  }
+}
+
+class bag {
+  data : array(i32, 4) = {}
+  len : usize = 0
+
+  fn push(this : mut self, v : i32) {
+    if this.len < usize(4) {
+      this.data[this.len] = v
+      this.len += usize(1)
+    }
+  }
+
+  fn iter(this : self) : bag_iter {
+    return bag_iter{this, usize(0)}
+  }
+
+  fn operator[](this : self, i : usize) : ref i32 {
+    return this.data[i]
+  }
+}
+
+fn sum_bag(b : bag) : i32 {
+  s : mut i32 = 0
+  for x := b {
+    t : tracked = {x}
+    if t.n == 7 {
+      return s + 1000
+    }
+    s += t.n
+  }
+  return s
+}
+
+fn sum_va(xs : vaargs i32) : i32 {
+  acc : mut i32 = 0
+  for const v := xs {
+    acc += v
+  }
+  return acc
+}
+
+// ---- calls: defaults, spreads, vaargs, args ----
+
+fn add3(a : i32, b : i32 = 20, c : i32 = 300) : i32 {
+  return a + b + c
+}
+
+fn forward(a : i32, b : i32, c : i32) : i32 {
+  return add3(...args)
+}
+
+fn call_forms() : i32 {
+  p := {2, 3}
+  t := {0, ...p, 9}
+  r : mut i32 = add3(1) + add3(1, 2) + add3(1, ...p)
+  r += sum_va(1, ...p, 10) + forward(4, 5, 6)
+  return r + t[1] * 1000 + t[3] * 10000
+}
+
+// ---- views, strings, enums ----
+
+enum color : u8 {
+  red = 1,
+  green,
+  blue = 10
+}
+
+enum flags perm : u32 {
+  read,
+  write,
+  exec,
+  rw = read | write
+}
+
+fn get_or(a : array(i32, 3), i : usize) : i32 {
+  return a.get(i) or -1
+}
+
+fn slice_sum(v : view(i32), a : usize, b : usize) : i32 {
+  s : mut i32 = 0
+  for x := v.slice(a, b) {
+    s += x
+  }
+  return s
+}
+
+fn same_text(a : view(u8), b : view(u8)) : bool {
+  return a == b && !(a != b)
+}
+
+fn color_name(c : color) : view(u8) {
+  return ta::enum_name(c)
+}
+
+fn parse_color(s : view(u8)) : i32 {
+  r := ta::enum_from_name(color, s)
+  match r {
+    color { return i32(u8(r)) }
+    error { return -1 }
+  }
+}
+
+fn flag_ops() : u32 {
+  m : mut flags(perm) = flags(perm){}
+  m = perm::read
+  m |= perm::write
+  if !(perm::rw in m) {
+    return u32(999)
+  }
+  inv := ~m
+  return u32(m) * u32(10) + u32(inv)
+}
+
+// ---- unions, fn_ptr, operators, inheritance, tuple-to-class, placement ----
+
+union bits abi(std) {
+  f : f32
+  u : u32
+}
+
+unsafe fn bits_of(x : f32) : u32 {
+  b : mut bits = {f := x}
+  return b.u
+}
+
+fn twice(a : i32, b : i32) : i32 {
+  return (a + b) * 2
+}
+
+fn via_fn_ptr(x : i32) : i32 {
+  p : mut fn_ptr(i32, i32) : i32 = null
+  if p != null {
+    return -1
+  }
+  p = twice
+  unsafe {
+    return p(x, 1)
+  }
+}
+
+class v2 {
+  x : i32 = 0
+  y : i32 = 0
+
+  pure fn operator+(this : self, o : self) : v2 {
+    return v2{this.x + o.x, this.y + o.y}
+  }
+
+  pure fn operator-(this : self) : v2 {
+    return v2{-this.x, -this.y}
+  }
+
+  fn operator+=(this : mut self, o : self) {
+    this.x += o.x
+    this.y += o.y
+  }
+}
+
+fn vec_math() : i32 {
+  a : v2 = {1, 2}
+  b : v2 = {10, 20}
+  c : mut v2 = -(a + b)
+  c += a
+  return c.x * 100 + c.y
+}
+
+class base_t {
+  id : i32 = 1
+
+  fn id_plus(this : self, d : i32) : i32 {
+    return this.id + d
+  }
+}
+
+class derived_t : base_t {
+  extra : i32 = 5
+}
+
+fn read_base(b : ref base_t) : i32 {
+  return b.id
+}
+
+fn inheritance(d : derived_t) : i32 {
+  return d.id_plus(10) + read_base(d) * 100 + d.extra * 1000
+}
+
+class point {
+  x : i32 = 0
+  y : i32 = 7
+}
+
+fn tuple_to_class() : i32 {
+  nt := {y := 4, x := 3}
+  p : point = nt
+  part := {x := 5}
+  q : point = part
+  return p.x * 1000 + p.y * 100 + q.x * 10 + q.y
+}
+
+class byte_pair {
+  a : mut u8 = 1
+  b : mut u8 = 2
+}
+
+class guarded {
+  val : u8 = 0
+
+  ctor(x : i32) : error {
+    if x < 0 {
+      return feat_err::bad_init
+    }
+    val = u8(x)
+    return error(0)
+  }
+}
+
+fn placement() : i32 {
+  raw : mut array(u8, 4) = {}
+  buf := raw.view_mut()
+  ta::construct(byte_pair, buf.slice(usize(0), usize(2)), byte_pair{11, 22})
+  pairs := ta::view_as(byte_pair, raw.view().slice(usize(0), usize(2)))
+  r : mut i32 = i32(pairs[0].a) * 100 + i32(pairs[0].b)
+  ta::destroy(byte_pair, buf.slice(usize(0), usize(2)))
+  e := ta::construct(guarded, buf.slice(usize(2), usize(3)), guarded{-1})
+  if e == feat_err::bad_init {
+    r += 10000
+  }
+  return r
+}
+
+test "for over arrays, views, iterators and for const" {
+  assert(sum_array({1, -5, 2, 3}) == 6)
+  assert(sum_array({1, 200, 2, 3}) == 1)
+  arr : mut array(i32, 3) = {1, 2, 3}
+  double_all(arr.view_mut())
+  assert(arr[0] == 2 && arr[2] == 6)
+  b : mut bag = {}
+  b.push(1)
+  b.push(2)
+  b.push(3)
+  drops = 0
+  assert(sum_bag(b) == 6)
+  assert(drops == 3)
+  b.push(7)
+  drops = 0
+  assert(sum_bag(b) == 1006)
+  assert(drops == 4)
+  assert(b[usize(1)] == 2)
+  assert(sum_va(1, 2, 3) == 6)
+}
+
+test "defaults, spreads, vaargs and args" {
+  assert(call_forms() == 321 + 303 + 6 + 16 + 15 + 2000 + 90000)
+}
+
+test "get, slice, strings and enums" {
+  a : array(i32, 3) = {4, 5, 6}
+  assert(get_or(a, usize(1)) == 5)
+  assert(get_or(a, usize(3)) == -1)
+  assert(slice_sum(a.view(), usize(1), usize(3)) == 11)
+  assert(same_text("abc", "abc"))
+  assert(!same_text("abc", "abd"))
+  assert(color_name(color::green) == "green")
+  assert(color_name(color(u8(5))) == "")
+  assert(parse_color("blue") == 10)
+  assert(parse_color("pink") == -1)
+  assert(flag_ops() == u32(34))
+}
+
+test "unions, fn_ptr, operators, inheritance, tuple-to-class, placement" {
+  unsafe {
+    assert(bits_of(1.0) == 0x3F800000)
+  }
+  assert(via_fn_ptr(4) == 10)
+  assert(vec_math() == -1000 - 20)
+  d : derived_t = {}
+  assert(inheritance(d) == 11 + 100 + 5000)
+  assert(tuple_to_class() == 3457)
+  assert(placement() == 10000 + 1122)
+}

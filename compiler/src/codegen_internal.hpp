@@ -231,6 +231,7 @@ private:
   LLVMValueRef emit_make_smart(bool is_unique, uint32_t elem_tid, uint32_t res_tid, LLVMValueRef init_val,
                                const smart_alloc_desc *with_alloc, LLVMValueRef drop_err_slot);
   // `s.clone()` / `s.strong_count()` on a `shared T` or `shared runtime I` value.
+  LLVMValueRef emit_error_hook_view(LLVMValueRef ev, bool owner, uint32_t res_tid);
   LLVMValueRef emit_shared_clone(LLVMValueRef sval, uint32_t stid);
   LLVMValueRef emit_shared_strong_count(LLVMValueRef sval, uint32_t stid);
   LLVMValueRef lookup_witness(uint32_t class_tid, uint32_t iface_idx);

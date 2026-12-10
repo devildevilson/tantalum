@@ -99,6 +99,14 @@ bool llvm_emitter::emit_mir_body(const sem_fn &sf, const mir::body &b) {
           case proj_kind::downcast:
             ptr = em.emit_variant_payload_ptr(ptr, tid);
             break;
+          case proj_kind::upcast:
+          case proj_kind::union_field:
+            break; // the same address
+          case proj_kind::view_data: {
+            LLVMValueRef dp = LLVMBuildStructGEP2(B, lty(tid), ptr, 0, "");
+            ptr = LLVMBuildLoad2(B, em.ptr_type(), dp, "");
+            break;
+          }
           case proj_kind::dyn_field: {
             LLVMValueRef rv = LLVMBuildLoad2(B, lty(tid), ptr, "");
             LLVMValueRef data = nullptr, wit = nullptr;
@@ -165,6 +173,9 @@ bool llvm_emitter::emit_mir_body(const sem_fn &sf, const mir::body &b) {
         case const_kind::unit: return nullptr;
         case const_kind::zero:
         case const_kind::null: return LLVMConstNull(lty(c.type_id));
+        case const_kind::fn_ref: return em.fn_vals_.at(em.sema_.functions[c.fn].elf_symbol);
+        case const_kind::str:
+          return c.elem_tid == UINT32_MAX ? em.emit_str_lit_view(c.s) : em.make_const_str_view_for_elem(c.s, c.elem_tid);
         default:
           ok = false;
           fail("constant kind not supported yet");
@@ -329,12 +340,89 @@ bool llvm_emitter::emit_mir_body(const sem_fn &sf, const mir::body &b) {
         return nullptr;
       }
       const auto &st = type(place_type(b, em.sema_, rv.p));
-      if (st.kind != sem_type_kind::array_t) {
+      if (st.kind != sem_type_kind::array_t && st.kind != sem_type_kind::tuple_t) {
         ok = false;
         fail("view of a non-array");
         return nullptr;
       }
-      return em.make_view_value(ptr, LLVMConstInt(LLVMInt64TypeInContext(em.ctx_), st.array_len, 0));
+      const uint64_t n = st.kind == sem_type_kind::array_t ? st.array_len : st.fields.size();
+      return em.make_view_value(ptr, LLVMConstInt(LLVMInt64TypeInContext(em.ctx_), n, 0));
+    }
+
+    LLVMValueRef intrinsic(const rvalue &rv, bool &ok) {
+      std::vector<LLVMValueRef> v;
+      for (const auto &o : rv.ops) {
+        v.push_back(value(o, ok));
+        if (!ok) return nullptr;
+      }
+      const uint32_t st = operand_type(b, em.sema_, rv.ops[0]);
+      LLVMBuilderRef B = bld();
+      LLVMTypeRef i64_ty = LLVMInt64TypeInContext(em.ctx_);
+      auto c64 = [&](uint64_t x) { return LLVMConstInt(i64_ty, x, 0); };
+      auto align_mask = [&](uint32_t tid) {
+        const auto &t = type(tid);
+        return c64(t.align > 1 ? static_cast<uint64_t>(t.align - 1u) : 0u);
+      };
+      switch (static_cast<intrinsic_id>(rv.aux)) {
+        case intrinsic_id::shared_clone: return em.emit_shared_clone(v[0], st);
+        case intrinsic_id::strong_count: return em.emit_shared_strong_count(v[0], st);
+        case intrinsic_id::view_ro: return v[0];
+        case intrinsic_id::str_eq:
+          return em.emit_view_elem_eq(v[0], v[1], rv.aux2 == UINT32_MAX ? LLVMInt8TypeInContext(em.ctx_) : lty(rv.aux2));
+        case intrinsic_id::view_sub: {
+          LLVMValueRef ptr = LLVMBuildExtractValue(B, v[0], 0, "");
+          LLVMValueRef start = v[1];
+          LLVMValueRef np = LLVMBuildGEP2(B, lty(type(st).elem_type_id), ptr, &start, 1, "");
+          return em.make_view_value(np, LLVMBuildSub(B, v[2], v[1], ""));
+        }
+        case intrinsic_id::raw_view: return em.make_view_value(v[0], v[1]);
+        case intrinsic_id::raw_view_ok: {
+          const auto &et = type(rv.aux2);
+          const uint64_t max_elems = et.size > 0 ? (UINT64_MAX / et.size) : UINT64_MAX;
+          LLVMValueRef addr = LLVMBuildPtrToInt(B, v[0], i64_ty, "");
+          LLVMValueRef c_null = LLVMBuildOr(B, LLVMBuildICmp(B, LLVMIntEQ, v[1], c64(0), ""),
+                                            LLVMBuildICmp(B, LLVMIntNE, addr, c64(0), ""), "");
+          LLVMValueRef c_align = LLVMBuildICmp(B, LLVMIntEQ, LLVMBuildAnd(B, addr, align_mask(rv.aux2), ""), c64(0), "");
+          LLVMValueRef c_ovf = LLVMBuildICmp(B, LLVMIntULE, v[1], c64(max_elems), "");
+          return LLVMBuildAnd(B, LLVMBuildAnd(B, c_null, c_align, ""), c_ovf, "");
+        }
+        case intrinsic_id::view_as: {
+          const auto &et = type(type(rv.type_id).elem_type_id);
+          LLVMValueRef ptr = LLVMBuildExtractValue(B, v[0], 0, "");
+          LLVMValueRef len = LLVMBuildExtractValue(B, v[0], 1, "");
+          return em.make_view_value(ptr, LLVMBuildUDiv(B, len, c64(et.size), ""));
+        }
+        case intrinsic_id::view_as_ok: {
+          const auto &et = type(rv.aux2);
+          LLVMValueRef ptr = LLVMBuildExtractValue(B, v[0], 0, "");
+          LLVMValueRef len = LLVMBuildExtractValue(B, v[0], 1, "");
+          LLVMValueRef addr = LLVMBuildPtrToInt(B, ptr, i64_ty, "");
+          LLVMValueRef c_rem = LLVMBuildICmp(B, LLVMIntEQ, LLVMBuildURem(B, len, c64(et.size), ""), c64(0), "");
+          LLVMValueRef c_lz = LLVMBuildICmp(B, LLVMIntEQ, len, c64(0), "");
+          LLVMValueRef c_nn = LLVMBuildICmp(B, LLVMIntNE, addr, c64(0), "");
+          LLVMValueRef c_al = LLVMBuildICmp(B, LLVMIntEQ, LLVMBuildAnd(B, addr, align_mask(rv.aux2), ""), c64(0), "");
+          LLVMValueRef c_ptr = LLVMBuildOr(B, c_lz, LLVMBuildAnd(B, c_nn, c_al, ""), "");
+          return LLVMBuildAnd(B, c_rem, c_ptr, "");
+        }
+        case intrinsic_id::place_ok: {
+          const auto &tt = type(rv.aux2);
+          LLVMValueRef ptr = LLVMBuildExtractValue(B, v[0], 0, "");
+          LLVMValueRef len = LLVMBuildExtractValue(B, v[0], 1, "");
+          LLVMValueRef addr = LLVMBuildPtrToInt(B, ptr, i64_ty, "");
+          LLVMValueRef c_sz = LLVMBuildICmp(B, LLVMIntUGE, len, c64(tt.size), "");
+          LLVMValueRef c_al = LLVMBuildICmp(B, LLVMIntEQ, LLVMBuildAnd(B, addr, align_mask(rv.aux2), ""), c64(0), "");
+          LLVMValueRef ok_c = LLVMBuildAnd(B, c_sz, c_al, "");
+          if (tt.size > 0) ok_c = LLVMBuildAnd(B, ok_c, LLVMBuildICmp(B, LLVMIntNE, addr, c64(0), ""), "");
+          return ok_c;
+        }
+        case intrinsic_id::error_str:
+        case intrinsic_id::error_owner:
+          return em.emit_error_hook_view(v[0], static_cast<intrinsic_id>(rv.aux) == intrinsic_id::error_owner, rv.type_id);
+        default: break;
+      }
+      ok = false;
+      fail("intrinsic not supported");
+      return nullptr;
     }
 
     LLVMValueRef rvalue_value(const rvalue &rv, bool &ok) {
@@ -374,18 +462,13 @@ bool llvm_emitter::emit_mir_body(const sem_fn &sf, const mir::body &b) {
           }
           return em.make_runtime_value(src, st, rv.type_id);
         }
-        case rvalue_kind::intrinsic: {
-          LLVMValueRef v = value(rv.ops[0], ok);
-          if (!ok) return nullptr;
-          const uint32_t st = operand_type(b, em.sema_, rv.ops[0]);
-          switch (static_cast<intrinsic_id>(rv.aux)) {
-            case intrinsic_id::shared_clone: return em.emit_shared_clone(v, st);
-            case intrinsic_id::strong_count: return em.emit_shared_strong_count(v, st);
-            default: break;
-          }
-          ok = false;
-          fail("intrinsic not supported");
-          return nullptr;
+        case rvalue_kind::intrinsic: return intrinsic(rv, ok);
+        case rvalue_kind::link_id: {
+          LLVMValueRef ld = LLVMBuildLoad2(bld(), LLVMInt64TypeInContext(em.ctx_),
+                                           em.lid_globals_.at(em.sema_.link_id_reqs[rv.aux].slot_symbol), "lid");
+          LLVMSetVolatile(ld, 1);
+          LLVMSetAlignment(ld, 8);
+          return ld;
         }
         default:
           ok = false;
@@ -445,6 +528,7 @@ bool llvm_emitter::emit_mir_body(const sem_fn &sf, const mir::body &b) {
         case terminator_kind::call: {
           if (t.ck == callee_kind::intrinsic) return intrinsic_call(t);
           if (t.ck == callee_kind::virtual_) return virtual_call(t);
+          if (t.ck == callee_kind::fn_ptr) return fn_ptr_call(t);
           if (t.ck != callee_kind::direct) return fail("indirect calls not supported yet");
           const sem_fn &callee = em.sema_.functions[t.fn];
           std::vector<LLVMValueRef> args;
@@ -495,7 +579,7 @@ bool llvm_emitter::emit_mir_body(const sem_fn &sf, const mir::body &b) {
           return true;
         case terminator_kind::drop: {
           // The first error of a fallible destructor goes to the body's drop-error local.
-          LLVMValueRef derr = drop_error_slot();
+          LLVMValueRef derr = t.type_args.empty() ? drop_error_slot() : place_ptr(t.dest);
           em.emit_drop_in_place(place_ptr(t.drop_place), place_type(b, em.sema_, t.drop_place), derr);
           LLVMBuildBr(B, bbs[t.target]);
           return true;
@@ -511,6 +595,37 @@ bool llvm_emitter::emit_mir_body(const sem_fn &sf, const mir::body &b) {
         if (b.locals[i].kind == local_kind::drop_error) return slots[i];
       }
       return nullptr;
+    }
+
+    // A raw `fn_ptr` call with the standard return ABI; arguments flagged in `type_args` are
+    // passed by address.
+    bool fn_ptr_call(const mir::terminator &t) {
+      bool ok = true;
+      LLVMValueRef fp = value(t.callee, ok);
+      if (!ok) return false;
+      const auto &fpt = type(operand_type(b, em.sema_, t.callee));
+      std::vector<LLVMTypeRef> ptypes;
+      std::vector<LLVMValueRef> args;
+      for (size_t i = 0; i < t.args.size(); ++i) {
+        const bool by_ptr = t.type_args[i] != 0;
+        ptypes.push_back(by_ptr ? em.ptr_type() : lty(fpt.fn_ptr_params[i]));
+        LLVMValueRef a = by_ptr ? place_ptr(t.args[i].p) : value(t.args[i], ok);
+        if (!ok || !a) return false;
+        args.push_back(a);
+      }
+      abi_slot_desc rabi = em.compute_std_ret_abi(fpt.fn_ptr_ret);
+      LLVMTypeRef fty = LLVMFunctionType(em.abi_ret_llvm_type(rabi), ptypes.empty() ? nullptr : ptypes.data(),
+                                         static_cast<unsigned>(ptypes.size()), 0);
+      LLVMValueRef rv = LLVMBuildCall2(bld(), fty, fp, args.empty() ? nullptr : args.data(),
+                                       static_cast<unsigned>(args.size()), "");
+      rv = em.uncoerce_abi_ret(rv, fpt.fn_ptr_ret, rabi);
+      if (!is_void(fpt.fn_ptr_ret)) {
+        LLVMValueRef dp = place_ptr(t.dest);
+        if (!dp) return false;
+        store_value(rv, dp, fpt.fn_ptr_ret);
+      }
+      LLVMBuildBr(bld(), bbs[t.target]);
+      return true;
     }
 
     bool virtual_call(const mir::terminator &t) {

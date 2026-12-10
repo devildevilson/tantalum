@@ -1,0 +1,143 @@
+// SPDX-FileCopyrightText: 2026 Tantalum Project Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+module mir_features
+
+error feat_err {
+  bad_init
+}
+
+fn sum_view(v : view(i32)) : i32 {
+  s : mut i32 = 0
+  for x := v {
+    s += x
+  }
+  return s
+}
+
+class it_state {
+  n : i32 = 0
+
+  fn next(this : mut self) : variant(i32, void) {
+    if this.n >= 3 {
+      return {}
+    }
+    this.n += 1
+    return this.n
+  }
+}
+
+class counter {
+  fn iter(this : self) : it_state {
+    return it_state{0}
+  }
+}
+
+fn count_up(c : counter) : i32 {
+  s : mut i32 = 0
+  for x := c {
+    s += x
+  }
+  return s
+}
+
+fn sum_va(xs : vaargs i32) : i32 {
+  acc : mut i32 = 0
+  for const v := xs {
+    acc += v
+  }
+  return acc
+}
+
+fn add3(a : i32, b : i32 = 20, c : i32 = 300) : i32 {
+  return a + b + c
+}
+
+fn spreads(p : {i32, i32}) : i32 {
+  t := {0, ...p}
+  return add3(...p) + add3(1) + sum_va(...t) + t[2]
+}
+
+fn get_or(a : array(i32, 3), i : usize) : i32 {
+  return a.get(i) or -1
+}
+
+fn tail(v : view(i32)) : view(i32) {
+  return v.slice(usize(1), v.len)
+}
+
+fn same(a : view(u8)) : bool {
+  return a == "abc"
+}
+
+enum color : u8 {
+  red = 1,
+  green
+}
+
+enum flags perm : u32 {
+  read,
+  write
+}
+
+fn name_of(c : color) : view(u8) {
+  return ta::enum_name(c)
+}
+
+fn has_write(m : flags(perm)) : bool {
+  return perm::write in (m | perm::read)
+}
+
+union bits abi(std) {
+  f : f32
+  u : u32
+}
+
+unsafe fn bits_of(x : f32) : u32 {
+  b : bits = {f := x}
+  return b.u
+}
+
+fn call_ptr(p : fn_ptr(i32) : i32, x : i32) : i32 {
+  unsafe {
+    return p(x)
+  }
+}
+
+class v2 {
+  x : i32 = 0
+
+  pure fn operator+(this : self, o : self) : v2 {
+    return v2{this.x + o.x}
+  }
+}
+
+fn add_v2(a : v2, b : v2) : i32 {
+  return (a + b).x
+}
+
+class base_t {
+  id : i32 = 1
+
+  fn get_id(this : self) : i32 {
+    return this.id
+  }
+}
+
+class derived_t : base_t {
+  extra : i32 = 5
+}
+
+fn upcast(d : derived_t) : i32 {
+  return d.get_id()
+}
+
+class pair_b {
+  a : u8 = 1
+  b : u8 = 2
+}
+
+fn place_pair(buf : view(mut u8)) {
+  ta::construct(pair_b, buf, pair_b{3, 4})
+  ta::destroy(pair_b, buf)
+}

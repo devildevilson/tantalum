@@ -79,6 +79,8 @@ const char *trap_name(trap_kind k) {
     case trap_kind::missing_return: return "missing_return";
     case trap_kind::bad_enum: return "bad_enum";
     case trap_kind::assert_failed: return "assert_failed";
+    case trap_kind::slice: return "slice";
+    case trap_kind::bad_view: return "bad_view";
   }
   return "?";
 }
@@ -187,6 +189,21 @@ private:
           return fail(err, "dyn_field of " + tname(cur));
         }
       }
+      if (pe.kind == proj_kind::view_data && sema_.types[cur].kind != sem_type_kind::view_t) {
+        return fail(err, "view_data of " + tname(cur));
+      }
+      if (pe.kind == proj_kind::union_field) {
+        const auto &ut = sema_.types[cur];
+        if (ut.kind != sem_type_kind::union_t || pe.a >= ut.fields.size() || ut.fields[pe.a].type_id != pe.type_id) {
+          return fail(err, "union_field of " + tname(cur));
+        }
+      }
+      if (pe.kind == proj_kind::upcast) {
+        uint32_t c = cur < sema_.types.size() && sema_.types[cur].kind == sem_type_kind::class_t ? sema_.types[cur].base_class_tid
+                                                                                                 : UINT32_MAX;
+        while (c != UINT32_MAX && c != pe.type_id) c = sema_.types[c].base_class_tid;
+        if (c == UINT32_MAX) return fail(err, "upcast of " + tname(cur) + " to " + tname(pe.type_id));
+      }
       if (pe.kind == proj_kind::downcast) {
         const auto &vt = sema_.types[cur];
         if (vt.kind != sem_type_kind::variant_t || pe.a >= vt.variant_alts.size() || vt.variant_alts[pe.a] != pe.type_id) {
@@ -270,9 +287,10 @@ private:
       }
       case rvalue_kind::intrinsic: {
         const auto id = static_cast<intrinsic_id>(rv.aux);
-        if (id != intrinsic_id::shared_clone && id != intrinsic_id::strong_count) {
+        if (id == intrinsic_id::make_unique || id == intrinsic_id::make_shared) {
           return fail(err, "intrinsic " + std::to_string(rv.aux) + " is not an rvalue");
         }
+        if (id != intrinsic_id::shared_clone && id != intrinsic_id::strong_count) return check_view_intrinsic(id, rv, err);
         if (rv.ops.size() != 1) return fail(err, std::string(intrinsic_name(id)) + " needs one operand");
         const uint32_t ot = operand_type(b_, sema_, rv.ops[0]);
         const auto &st = sema_.types[ot];
@@ -348,6 +366,66 @@ private:
     }
   }
 
+  bool is_kind(uint32_t tid, sem_type_kind k) const { return tid < sema_.types.size() && sema_.types[tid].kind == k; }
+
+  // The view and error intrinsics: operand count and kinds, result type.
+  bool check_view_intrinsic(intrinsic_id id, const rvalue &rv, std::string &err) {
+    const std::string n = intrinsic_name(id);
+    std::vector<uint32_t> ot;
+    for (const auto &o : rv.ops) ot.push_back(operand_type(b_, sema_, o));
+    auto arity = [&](size_t k) { return rv.ops.size() == k || fail(err, n + " needs " + std::to_string(k) + " operands"); };
+    const bool bool_res = is_kind(rv.type_id, sem_type_kind::bool_t);
+    const bool view_res = is_kind(rv.type_id, sem_type_kind::view_t);
+    switch (id) {
+      case intrinsic_id::view_ro:
+        if (!arity(1)) return false;
+        if (!is_kind(ot[0], sem_type_kind::view_t) || !view_res ||
+            sema_.types[ot[0]].elem_type_id != sema_.types[rv.type_id].elem_type_id) {
+          return fail(err, "view_ro of " + tname(ot[0]) + " as " + tname(rv.type_id));
+        }
+        return true;
+      case intrinsic_id::str_eq:
+        if (!arity(2)) return false;
+        if (!is_kind(ot[0], sem_type_kind::view_t) || !is_kind(ot[1], sem_type_kind::view_t) || !bool_res) {
+          return fail(err, "str_eq operands");
+        }
+        return true;
+      case intrinsic_id::view_sub:
+        if (!arity(3)) return false;
+        if (!is_kind(ot[0], sem_type_kind::view_t) || rv.type_id != ot[0] || !is_kind(ot[1], sem_type_kind::usize) ||
+            !is_kind(ot[2], sem_type_kind::usize)) {
+          return fail(err, "view_sub operands");
+        }
+        return true;
+      case intrinsic_id::raw_view:
+      case intrinsic_id::raw_view_ok:
+        if (!arity(2)) return false;
+        if (!is_kind(ot[0], sem_type_kind::pointer) || !is_kind(ot[1], sem_type_kind::usize) ||
+            !(id == intrinsic_id::raw_view ? view_res : bool_res)) {
+          return fail(err, n + " operands");
+        }
+        return true;
+      case intrinsic_id::place_ok:
+        if (!arity(1)) return false;
+        if (!is_kind(ot[0], sem_type_kind::view_t) || !bool_res || rv.aux2 >= sema_.types.size()) return fail(err, n + " operands");
+        return true;
+      case intrinsic_id::view_as:
+      case intrinsic_id::view_as_ok:
+        if (!arity(1)) return false;
+        if (!is_kind(ot[0], sem_type_kind::view_t) || !(id == intrinsic_id::view_as ? view_res : bool_res)) {
+          return fail(err, n + " operands");
+        }
+        return true;
+      case intrinsic_id::error_str:
+      case intrinsic_id::error_owner:
+        if (!arity(1)) return false;
+        if (!view_res) return fail(err, n + " result type");
+        return true;
+      default:
+        return fail(err, "intrinsic " + n + " is not an rvalue");
+    }
+  }
+
   bool check_statement(const statement &st, std::string &err) {
     switch (st.kind) {
       case statement_kind::assign: {
@@ -419,6 +497,24 @@ private:
           }
           if (place_type(b_, sema_, t.dest) != m.ret_type) return fail(err, "virtual call of " + m.name + ": destination type");
         }
+        if (t.ck == callee_kind::fn_ptr) {
+          if (!check_operand(t.callee, err)) return false;
+          const uint32_t ft = operand_type(b_, sema_, t.callee);
+          if (ft >= sema_.types.size() || sema_.types[ft].kind != sem_type_kind::fn_ptr_t) return fail(err, "fn_ptr call of " + tname(ft));
+          const auto &fpt = sema_.types[ft];
+          if (fpt.fn_ptr_params.size() != t.args.size() || t.type_args.size() != t.args.size()) {
+            return fail(err, "fn_ptr call: argument count");
+          }
+          for (size_t i = 0; i < t.args.size(); ++i) {
+            if (operand_type(b_, sema_, t.args[i]) != fpt.fn_ptr_params[i]) {
+              return fail(err, "fn_ptr call: argument " + std::to_string(i) + " type");
+            }
+            if (t.type_args[i] != 0 && t.args[i].kind == operand_kind::constant) {
+              return fail(err, "fn_ptr call: argument " + std::to_string(i) + " must be a place");
+            }
+          }
+          if (place_type(b_, sema_, t.dest) != fpt.fn_ptr_ret) return fail(err, "fn_ptr call: destination type");
+        }
         if (t.ck == callee_kind::intrinsic) {
           const auto id = static_cast<intrinsic_id>(t.fn);
           if (id != intrinsic_id::make_unique && id != intrinsic_id::make_shared) {
@@ -471,6 +567,10 @@ private:
       }
       case terminator_kind::drop:
         if (!check_place(t.drop_place, err)) return false;
+        if (!t.type_args.empty()) {
+          if (t.type_args.size() != 1 || !check_place(t.dest, err)) return fail(err, "drop error destination");
+          if (sema_.types[place_type(b_, sema_, t.dest)].kind != sem_type_kind::error_t) return fail(err, "drop error destination type");
+        }
         return check_target(t.target, err);
       case terminator_kind::return_:
       case terminator_kind::trap:
@@ -489,6 +589,16 @@ const char *intrinsic_name(intrinsic_id id) {
     case intrinsic_id::make_shared: return "make_shared";
     case intrinsic_id::shared_clone: return "shared_clone";
     case intrinsic_id::strong_count: return "strong_count";
+    case intrinsic_id::view_ro: return "view_ro";
+    case intrinsic_id::str_eq: return "str_eq";
+    case intrinsic_id::view_sub: return "view_sub";
+    case intrinsic_id::raw_view: return "raw_view";
+    case intrinsic_id::raw_view_ok: return "raw_view_ok";
+    case intrinsic_id::view_as: return "view_as";
+    case intrinsic_id::view_as_ok: return "view_as_ok";
+    case intrinsic_id::place_ok: return "place_ok";
+    case intrinsic_id::error_str: return "error_str";
+    case intrinsic_id::error_owner: return "error_owner";
   }
   return "?";
 }
@@ -632,6 +742,9 @@ private:
         case proj_kind::index: s += "[_" + std::to_string(pe.a) + "]"; break;
         case proj_kind::const_index: s += "[" + std::to_string(pe.c) + "]"; break;
         case proj_kind::downcast: s = "(" + s + " as " + tname(pe.type_id) + ")"; break;
+        case proj_kind::upcast: s = "(" + s + " : " + tname(pe.type_id) + ")"; break;
+        case proj_kind::union_field: s += ".u" + std::to_string(pe.a); break;
+        case proj_kind::view_data: s = "(*" + s + ".data as " + tname(pe.type_id) + ")"; break;
         case proj_kind::dyn_field: s += ".dyn" + std::to_string(pe.c); break;
       }
     }
@@ -725,11 +838,18 @@ private:
       case rvalue_kind::link_id: os_ << "link_id #" << rv.aux; break;
       case rvalue_kind::size_of: os_ << "size_of " << tname(rv.aux); break;
       case rvalue_kind::align_of: os_ << "align_of " << tname(rv.aux); break;
-      case rvalue_kind::intrinsic:
-        os_ << intrinsic_name(static_cast<intrinsic_id>(rv.aux)) << "(";
+      case rvalue_kind::intrinsic: {
+        const auto id = static_cast<intrinsic_id>(rv.aux);
+        os_ << intrinsic_name(id);
+        // The type the check or comparison is about.
+        const bool typed = id == intrinsic_id::place_ok || id == intrinsic_id::raw_view_ok || id == intrinsic_id::view_as_ok ||
+                           (id == intrinsic_id::str_eq && rv.aux2 != UINT32_MAX);
+        if (typed) os_ << "<" << tname(rv.aux2) << ">";
+        os_ << "(";
         operands_str(rv.ops);
         os_ << ")";
         break;
+      }
     }
   }
 
@@ -810,7 +930,15 @@ private:
         }
         os_ << ") -> bb" << t.target;
         break;
-      case terminator_kind::drop: os_ << "drop("; place_str(t.drop_place); os_ << ") -> bb" << t.target; break;
+      case terminator_kind::drop:
+        if (!t.type_args.empty()) {
+          place_str(t.dest);
+          os_ << " = ";
+        }
+        os_ << "drop(";
+        place_str(t.drop_place);
+        os_ << ") -> bb" << t.target;
+        break;
       case terminator_kind::return_: os_ << "return"; break;
       case terminator_kind::trap: os_ << "trap(" << trap_name(t.trap) << ")"; break;
       case terminator_kind::unreachable: os_ << "unreachable"; break;

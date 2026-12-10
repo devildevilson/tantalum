@@ -834,42 +834,7 @@ LLVMValueRef llvm_emitter::emit_expr(const expr *e) {
       if (ei.builtin == expr_builtin_op::error_str_op || ei.builtin == expr_builtin_op::error_owner_op) {
         LLVMValueRef ev = emit_expr(e->elems[0].get());
         if (!ev) return nullptr;
-        LLVMTypeRef i64_ty = LLVMInt64TypeInContext(ctx_);
-        LLVMTypeRef i32_ty = LLVMInt32TypeInContext(ctx_);
-        LLVMTypeRef arr_ty = LLVMArrayType2(i64_ty, 3);
-        LLVMValueRef idx0[2] = {LLVMConstInt(i64_ty, 0, 0), LLVMConstInt(i64_ty, 0, 0)};
-        LLVMValueRef idx_fn[2] = {
-            LLVMConstInt(i64_ty, 0, 0),
-            LLVMConstInt(i64_ty, ei.builtin == expr_builtin_op::error_str_op ? 1 : 2, 0)
-        };
-        LLVMValueRef reg_i = LLVMBuildLoad2(builder_, i64_ty,
-                                            LLVMBuildGEP2(builder_, arr_ty, rt_hooks_global_, idx0, 2, "rh.regp"),
-                                            "rh.regi");
-        LLVMSetVolatile(reg_i, 1);
-        LLVMValueRef fn_i  = LLVMBuildLoad2(builder_, i64_ty,
-                                            LLVMBuildGEP2(builder_, arr_ty, rt_hooks_global_, idx_fn, 2, "rh.fnp"),
-                                            "rh.fni");
-        LLVMSetVolatile(fn_i, 1);
-        LLVMValueRef has_fn = LLVMBuildICmp(builder_, LLVMIntNE, fn_i, LLVMConstInt(i64_ty, 0, 0), "rh.ok");
-        LLVMValueRef res_slot = create_entry_alloca(ei.type_id, "rh.res");
-        LLVMBuildStore(builder_, LLVMConstNull(view_struct_type()), res_slot);
-
-        LLVMBasicBlockRef call_bb = LLVMAppendBasicBlockInContext(ctx_, cur_llvm_fn_, "rh.call");
-        LLVMBasicBlockRef done_bb = LLVMAppendBasicBlockInContext(ctx_, cur_llvm_fn_, "rh.done");
-        LLVMBuildCondBr(builder_, has_fn, call_bb, done_bb);
-
-        LLVMPositionBuilderAtEnd(builder_, call_bb);
-        LLVMValueRef reg_p = LLVMBuildIntToPtr(builder_, reg_i, ptr_type(), "rh.reg");
-        LLVMValueRef fn_p  = LLVMBuildIntToPtr(builder_, fn_i, ptr_type(), "rh.fn");
-        LLVMTypeRef ptypes[2] = {ptr_type(), i32_ty};
-        LLVMTypeRef fty = LLVMFunctionType(view_struct_type(), ptypes, 2, 0);
-        LLVMValueRef cargs[2] = {reg_p, ev};
-        LLVMValueRef rv = LLVMBuildCall2(builder_, fty, fn_p, cargs, 2, "rh.v");
-        LLVMBuildStore(builder_, rv, res_slot);
-        LLVMBuildBr(builder_, done_bb);
-
-        LLVMPositionBuilderAtEnd(builder_, done_bb);
-        return LLVMBuildLoad2(builder_, view_struct_type(), res_slot, "rh.out");
+        return emit_error_hook_view(ev, ei.builtin == expr_builtin_op::error_owner_op, ei.type_id);
       }
       if (ei.builtin == expr_builtin_op::enum_name_op) {
         LLVMValueRef ev = emit_expr(e->elems[0].get());
@@ -1510,6 +1475,47 @@ LLVMValueRef llvm_emitter::emit_expr(const expr *e) {
       err_ = "unsupported expression in LLVM codegen";
       return nullptr;
   }
+}
+
+// `ta::error_str(e)` / `ta::error_owner(e)`: the runtime hook's view for the error code `ev`,
+// or an empty view when no hook is registered.
+LLVMValueRef llvm_emitter::emit_error_hook_view(LLVMValueRef ev, bool owner, uint32_t res_tid) {
+  LLVMTypeRef i64_ty = LLVMInt64TypeInContext(ctx_);
+  LLVMTypeRef i32_ty = LLVMInt32TypeInContext(ctx_);
+  LLVMTypeRef arr_ty = LLVMArrayType2(i64_ty, 3);
+  LLVMValueRef idx0[2] = {LLVMConstInt(i64_ty, 0, 0), LLVMConstInt(i64_ty, 0, 0)};
+  LLVMValueRef idx_fn[2] = {
+      LLVMConstInt(i64_ty, 0, 0),
+      LLVMConstInt(i64_ty, owner ? 2 : 1, 0)
+  };
+  LLVMValueRef reg_i = LLVMBuildLoad2(builder_, i64_ty,
+                                      LLVMBuildGEP2(builder_, arr_ty, rt_hooks_global_, idx0, 2, "rh.regp"),
+                                      "rh.regi");
+  LLVMSetVolatile(reg_i, 1);
+  LLVMValueRef fn_i  = LLVMBuildLoad2(builder_, i64_ty,
+                                      LLVMBuildGEP2(builder_, arr_ty, rt_hooks_global_, idx_fn, 2, "rh.fnp"),
+                                      "rh.fni");
+  LLVMSetVolatile(fn_i, 1);
+  LLVMValueRef has_fn = LLVMBuildICmp(builder_, LLVMIntNE, fn_i, LLVMConstInt(i64_ty, 0, 0), "rh.ok");
+  LLVMValueRef res_slot = create_entry_alloca(res_tid, "rh.res");
+  LLVMBuildStore(builder_, LLVMConstNull(view_struct_type()), res_slot);
+
+  LLVMBasicBlockRef call_bb = LLVMAppendBasicBlockInContext(ctx_, cur_llvm_fn_, "rh.call");
+  LLVMBasicBlockRef done_bb = LLVMAppendBasicBlockInContext(ctx_, cur_llvm_fn_, "rh.done");
+  LLVMBuildCondBr(builder_, has_fn, call_bb, done_bb);
+
+  LLVMPositionBuilderAtEnd(builder_, call_bb);
+  LLVMValueRef reg_p = LLVMBuildIntToPtr(builder_, reg_i, ptr_type(), "rh.reg");
+  LLVMValueRef fn_p  = LLVMBuildIntToPtr(builder_, fn_i, ptr_type(), "rh.fn");
+  LLVMTypeRef ptypes[2] = {ptr_type(), i32_ty};
+  LLVMTypeRef fty = LLVMFunctionType(view_struct_type(), ptypes, 2, 0);
+  LLVMValueRef cargs[2] = {reg_p, ev};
+  LLVMValueRef rv = LLVMBuildCall2(builder_, fty, fn_p, cargs, 2, "rh.v");
+  LLVMBuildStore(builder_, rv, res_slot);
+  LLVMBuildBr(builder_, done_bb);
+
+  LLVMPositionBuilderAtEnd(builder_, done_bb);
+  return LLVMBuildLoad2(builder_, view_struct_type(), res_slot, "rh.out");
 }
 
 LLVMValueRef llvm_emitter::emit_shared_clone(LLVMValueRef sval, uint32_t stid) {

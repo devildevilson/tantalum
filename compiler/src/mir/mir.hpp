@@ -53,6 +53,9 @@ enum class proj_kind : uint8_t {
   const_index, // c = constant index
   downcast,    // a = variant alternative
   dyn_field,   // a = interface index, c = field index (offset taken from the witness)
+  upcast,      // a derived class seen as its base class (type_id): the base's fields lead it
+  union_field, // a = field index of a union: its bytes from the start, as the field's type
+  view_data,   // the memory a view's data pointer points at, as type_id (`ta::construct`)
 };
 
 struct projection_elem {
@@ -88,7 +91,7 @@ struct const_value {
   double f = 0.0;
   bool b = false;
   std::string s;     // str: UTF-8 bytes
-  uint32_t elem_tid = 0;
+  uint32_t elem_tid = 0; // str: encoded for this element type; UINT32_MAX: the bytes as they are
   uint32_t fn = 0;   // fn_ref: index into sema_result::functions
 };
 
@@ -160,6 +163,33 @@ enum class intrinsic_id : uint32_t {
   // reference and gives the same value; `strong_count` reads the count (u64).
   shared_clone,
   strong_count,
+  // rvalue: ops = a `view_mut T`; the same view, read-only.
+  view_ro,
+  // rvalue: ops = two views of the same element type (aux2 = element type, UINT32_MAX for
+  // bytes); bool: equal lengths and elements.
+  str_eq,
+  // rvalue: ops = a view, start, end (usize, start <= end <= len checked before); the
+  // elements [start, end).
+  view_sub,
+  // rvalue: ops = a raw pointer and a count; the view over them (checked before by
+  // `raw_view_ok`).
+  raw_view,
+  // rvalue: bool: ops = a raw pointer and a count, aux2 = element type: the count is 0 or the
+  // pointer is non-null and aligned, and the byte size does not overflow.
+  raw_view_ok,
+  // rvalue: ops = a byte view; the view of its bytes as elements of the result's element type
+  // (checked before by `view_as_ok`).
+  view_as,
+  // rvalue: bool: ops = a byte view, aux2 = element type: the length is a multiple of its size
+  // and the data is empty or non-null and aligned.
+  view_as_ok,
+  // rvalue: bool: ops = a byte view, aux2 = a type: the view is large enough for it, aligned for
+  // it and non-null unless the type is empty (`ta::construct` / `ta::destroy`).
+  place_ok,
+  // rvalue: ops = an error code; the view the runtime hook gives for it (`error_str` /
+  // `error_owner`), empty without a hook.
+  error_str,
+  error_owner,
 };
 
 const char *intrinsic_name(intrinsic_id id);
@@ -220,6 +250,8 @@ enum class trap_kind : uint8_t {
   missing_return, // fell off the end of a value-returning function
   bad_enum,       // enum value outside the declared set in an exhaustive match
   assert_failed,
+  slice,          // a slice `v.slice(a, b)` outside the view
+  bad_view,       // `ta::unsafe_view` / `ta::view_as` over memory that does not fit
 };
 
 enum class terminator_kind : uint8_t { none, goto_, switch_int, call, drop, return_, trap, unreachable };
@@ -246,9 +278,11 @@ struct terminator {
   uint32_t method = 0;          // virtual: method index
   operand callee;               // fn_ptr: pointer; virtual: receiver
   std::vector<operand> args;
-  std::vector<uint32_t> type_args; // intrinsic arguments (see intrinsic_id)
+  std::vector<uint32_t> type_args; // intrinsic arguments (see intrinsic_id); fn_ptr: 1 for an
+                                   // argument passed by address
   place dest;                   // call result
-  // drop
+  // drop; with type_args = {1} a destructor's error goes to `dest` (kept when it already holds
+  // one) instead of the body's drop-error local
   place drop_place;
   // trap
   trap_kind trap = trap_kind::assert_failed;
