@@ -464,6 +464,23 @@ struct stmt_info {
   std::vector<lambda_cap_init> local_fn_caps;
 };
 
+// The checks sema and MIR analyses both make (MIR is compared with sema in shadow mode).
+enum class flow_check : uint8_t {
+  moved,       // use of a moved value: after the move, on the next loop iteration, in a pending defer
+  return_path, // a value-returning function can fall off its end
+  borrow_conflict, // an access to a place conflicts with a live borrow of it (narrowing included)
+  borrow_escape,   // a borrow outlives the borrowed value (returned, stored further out, dangling)
+};
+
+struct flow_diag {
+  flow_check kind = flow_check::moved;
+  std::string fn_sym; // elf symbol of the function being checked
+  std::string file;
+  uint32_t line = 0;
+  uint32_t col = 0;
+  std::string msg; // as `error` would hold it: "line:col: text"
+};
+
 struct sema_result {
   std::string module_name;
   // std::deque: push_back never invalidates references to existing elements.
@@ -491,6 +508,11 @@ struct sema_result {
   std::string error_file;
   uint32_t error_line = 0;
   uint32_t error_col = 0;
+  // Shadow mode (`sema_context::shadow_flow`): the diagnostics of the checks MIR analyses are
+  // to replace, kept here instead of `error`; checking goes on after them.
+  std::vector<flow_diag> flow_diags;
+  // A flow diagnostic came before the first other error: it is the one to report.
+  bool flow_diag_first = false;
 
   bool ok() const { return error.empty(); }
 };
@@ -506,6 +528,8 @@ struct sema_context {
   const tavl_value *build_config = nullptr;
   const std::vector<imported_export_input> *library_exports = nullptr;
   const std::vector<resolved_source_module> *source_modules = nullptr;
+  // Keep flow diagnostics in `flow_diags` and go on checking (MIR shadow mode).
+  bool shadow_flow = false;
 };
 
 bool is_signed_int(sem_type_kind k);

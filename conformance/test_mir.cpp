@@ -9,7 +9,11 @@
 //     compile error), and the corpus must lower at least one body;
 //   - execution: every function outside the tests of `<golden>/exec/*.ta` must lower to MIR, and
 //     the tests must pass with `--backend=ast` and `--backend=auto` at -O0 and -O2;
-//   - backend selection: `mir` rejects a function outside the subset, an unknown name is an error.
+//   - backend selection: `mir` rejects a function outside the subset, an unknown name is an error;
+//   - shadow mode: the corpus is compiled with the MIR flow analyses next to the sema checks and
+//     no divergence is allowed; every `<golden>/shadow/*.ta` lists the functions both must reject
+//     (`// expect: <check> in <fn>`), and only those, and the known gaps of sema: functions only
+//     the analysis rejects (`// sema misses: <check> in <fn>`).
 //
 // Usage: test_mir <path/to/ta> <fixtures/mir> <fixtures>
 
@@ -122,12 +126,21 @@ void test_corpus(const fs::path &root) {
       ta_comp::compile_options opts;
       opts.include_tests = tests;
       opts.emit_mir = true;
+      opts.mir_shadow = true;
       opts.source_name = src.filename().string();
       auto r = ta_comp::compile_source(text, opts);
       if (r.error.find("invalid MIR") != std::string::npos) {
         std::cerr << src.string() << (tests ? " (with tests)" : "") << ": " << r.error << "\n";
         ++g_failures;
         continue;
+      }
+      std::istringstream rep(r.shadow_report);
+      const bool own_test = src.parent_path().filename() == "shadow"; // checked by test_shadow
+      for (std::string line; std::getline(rep, line);) {
+        if (!own_test && line.rfind("mir-shadow:", 0) == 0) {
+          std::cerr << line << "\n";
+          ++g_failures;
+        }
       }
       if (!r.ok()) continue; // needs imports or is a negative fixture: not a MIR concern
       ++compiled;
@@ -176,6 +189,85 @@ void test_exec(const std::string &ta, const fs::path &dir) {
   }
 }
 
+void test_shadow(const fs::path &dir) {
+  size_t n = 0, expected = 0;
+  for (const auto &src : ta_files(dir, false)) {
+    ++n;
+    const std::string text = read_file(src);
+    const std::string name = src.filename().string();
+    std::vector<std::string> want, gaps; // "<check> in <fn>"
+    std::istringstream in(text);
+    for (std::string line; std::getline(in, line);) {
+      const std::string tag = "// expect: ";
+      const std::string gap = "// sema misses: ";
+      if (line.rfind(tag, 0) == 0) want.push_back(line.substr(tag.size()));
+      if (line.rfind(gap, 0) == 0) gaps.push_back(line.substr(gap.size()));
+    }
+    expected += want.size() + gaps.size();
+    ta_comp::compile_options opts;
+    opts.mir_shadow = true;
+    opts.source_name = name;
+    auto r = ta_comp::compile_source(text, opts);
+    if (want.empty() && gaps.empty()) {
+      std::cerr << name << ": no expectations\n";
+      ++g_failures;
+    }
+    if (r.ok() != want.empty()) {
+      std::cerr << name << ": sema " << (r.ok() ? "accepted the source" : "rejected the source: " + r.error) << "\n";
+      ++g_failures;
+    }
+    std::vector<std::string> got, got_gaps;
+    std::istringstream rep(r.shadow_report);
+    for (std::string line; std::getline(rep, line);) {
+      const std::string ok = "mir-shadow-ok: " + name + ": ";
+      const std::string div = "mir-shadow: " + name + ": ";
+      if (line.rfind(ok, 0) == 0) {
+        std::string rest = line.substr(ok.size());
+        got.push_back(rest.substr(0, rest.find(": "))); // a function name may hold "::"
+        continue;
+      }
+      if (line.rfind(div, 0) == 0) {
+        // "<check> mir-only in <fn>: ..." is a gap of sema
+        std::string rest = line.substr(div.size());
+        rest = rest.substr(0, rest.find(": "));
+        auto at = rest.find(" mir-only in ");
+        if (at != std::string::npos) {
+          std::string g = rest.substr(0, at) + " in " + rest.substr(at + 13);
+          if (std::find(gaps.begin(), gaps.end(), g) != gaps.end()) {
+            got_gaps.push_back(g);
+            continue;
+          }
+        }
+      }
+      std::cerr << line << "\n";
+      ++g_failures;
+    }
+    for (const auto &g : gaps) {
+      if (std::find(got_gaps.begin(), got_gaps.end(), g) == got_gaps.end()) {
+        std::cerr << name << ": expected only MIR to report " << g << " (a known gap of sema)\n" << r.shadow_report;
+        ++g_failures;
+      }
+    }
+    for (const auto &w : want) {
+      if (std::find(got.begin(), got.end(), w) == got.end()) {
+        std::cerr << name << ": expected both sema and MIR to report " << w << "\n" << r.shadow_report;
+        ++g_failures;
+      }
+    }
+    for (const auto &g : got) {
+      if (std::find(want.begin(), want.end(), g) == want.end()) {
+        std::cerr << name << ": unexpected " << g << "\n";
+        ++g_failures;
+      }
+    }
+  }
+  std::cout << "MIR shadow: " << n << " files, " << expected << " expected rejections\n";
+  if (n == 0) {
+    std::cerr << "no shadow sources in " << dir.string() << "\n";
+    ++g_failures;
+  }
+}
+
 void expect_error(const std::string &src, const std::string &backend, const std::string &substr, int line) {
   ta_comp::compile_options opts;
   opts.backend = backend;
@@ -215,6 +307,7 @@ int main(int argc, char **argv) {
   test_golden(argv[2]);
   test_corpus(argv[3]);
   test_exec(argv[1], fs::path(argv[2]) / "exec");
+  test_shadow(fs::path(argv[2]) / "shadow");
   test_backend_selection();
   if (g_failures != 0) {
     std::cerr << g_failures << " failure(s)\n";

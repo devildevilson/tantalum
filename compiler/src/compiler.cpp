@@ -14,7 +14,10 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <set>
+#include <sstream>
+#include <unordered_map>
 
 namespace ta_comp {
 
@@ -97,6 +100,96 @@ bool load_source_module_from_dir(const std::filesystem::path &dir,
     }
   }
   return true;
+}
+
+const char *flow_check_name(flow_check k) {
+  switch (k) {
+    case flow_check::moved: return "moved";
+    case flow_check::return_path: return "return-path";
+    case flow_check::borrow_conflict: return "borrow-conflict";
+    case flow_check::borrow_escape: return "borrow-escape";
+  }
+  return "?";
+}
+
+// Compares the flow diagnostics of sema with the findings of the MIR analyses, function by
+// function and check by check. `complete`: sema checked every function (else only the functions
+// sema reported on are compared). `dump`: the MIR of a function that diverges follows its lines.
+std::string shadow_compare(const sema_result &sema, const std::string &source_name, bool complete, bool dump) {
+  std::ostringstream rep;
+  std::unordered_map<std::string, uint32_t> by_sym;
+  for (uint32_t i = 0; i < sema.functions.size(); ++i) by_sym.emplace(sema.functions[i].elf_symbol, i);
+
+  // function -> check -> first sema diagnostic
+  std::map<uint32_t, std::map<flow_check, const flow_diag *>> sema_has;
+  for (const auto &d : sema.flow_diags) {
+    auto it = by_sym.find(d.fn_sym);
+    if (it == by_sym.end()) {
+      rep << "mir-shadow: " << source_name << ": " << flow_check_name(d.kind) << " not compared (outside a function '"
+          << d.fn_sym << "'): " << d.msg << "\n";
+      continue;
+    }
+    sema_has[it->second].emplace(d.kind, &d);
+  }
+
+  mir::module m = mir::lower_module(sema);
+  std::set<uint32_t> lowered;
+  for (const auto &b : m.bodies) {
+    lowered.insert(b.fn_index);
+    const std::string &fname = sema.functions[b.fn_index].source_name;
+    if (!complete && !sema_has.count(b.fn_index)) continue;
+    std::string verr;
+    if (!mir::validate(sema, b, verr)) {
+      rep << "mir-shadow: " << source_name << ": internal: invalid MIR for " << fname << ": " << verr << "\n";
+      continue;
+    }
+    auto findings = mir::check_flow(sema, b);
+    for (auto &f : mir::check_borrows(sema, b)) findings.push_back(std::move(f));
+    std::map<flow_check, const mir::flow_finding *> mir_has;
+    for (const auto &f : findings) {
+      if (!f.internal) mir_has.emplace(f.kind, &f);
+    }
+    // A finding on a compiler temporary alone is a defect of the lowering (or one sema cannot
+    // see); next to a finding on a variable it is the same error seen twice.
+    for (const auto &f : findings) {
+      if (!f.internal || mir_has.count(f.kind)) continue;
+      rep << "mir-shadow: " << source_name << ": internal in " << fname << ": " << f.loc.line << ":" << f.loc.col << ": "
+          << f.msg << "\n";
+    }
+    auto sit = sema_has.find(b.fn_index);
+    const size_t before = rep.tellp();
+    for (flow_check k : {flow_check::moved, flow_check::return_path, flow_check::borrow_conflict,
+                         flow_check::borrow_escape}) {
+      const flow_diag *sd = nullptr;
+      if (sit != sema_has.end()) {
+        auto kit = sit->second.find(k);
+        if (kit != sit->second.end()) sd = kit->second;
+      }
+      auto mit = mir_has.find(k);
+      const mir::flow_finding *mf = mit == mir_has.end() ? nullptr : mit->second;
+      if (sd && mf) {
+        rep << "mir-shadow-ok: " << source_name << ": " << flow_check_name(k) << " in " << fname << ": sema "
+            << sd->line << ":" << sd->col << ", mir " << mf->loc.line << ":" << mf->loc.col << ": " << mf->msg << "\n";
+      } else if (sd && !mf) {
+        rep << "mir-shadow: " << source_name << ": " << flow_check_name(k) << " sema-only in " << fname << ": "
+            << sd->msg << "\n";
+      } else if (mf && !sd) {
+        rep << "mir-shadow: " << source_name << ": " << flow_check_name(k) << " mir-only in " << fname << ": "
+            << mf->loc.line << ":" << mf->loc.col << ": " << mf->msg << "\n";
+      }
+    }
+    if (dump && static_cast<size_t>(rep.tellp()) != before && rep.str().find("mir-shadow:", before) != std::string::npos) {
+      rep << mir::print_body(sema, b);
+    }
+  }
+  for (const auto &[fi, kinds] : sema_has) {
+    if (lowered.count(fi)) continue;
+    for (const auto &[k, d] : kinds) {
+      rep << "mir-shadow: " << source_name << ": " << flow_check_name(k) << " not compared (" << sema.functions[fi].source_name
+          << " not lowered): " << d->msg << "\n";
+    }
+  }
+  return rep.str();
 }
 
 } // namespace
@@ -358,7 +451,31 @@ compile_output compile_source(const std::string &source, const compile_options &
   sctx.library_exports = &resolved_exps;
   sctx.source_modules = &resolved_mods;
 
+  const char *shadow_log = std::getenv("TA_MIR_SHADOW");
+  const bool shadow = opts.mir_shadow || (shadow_log && *shadow_log);
+  sctx.shadow_flow = shadow;
+
   auto sema = analyze_module(parsed.mod, opts.include_tests, sctx);
+  if (shadow) {
+    std::string report;
+    if (sema.ok() || sema.flow_diag_first) report = shadow_compare(sema, opts.source_name, sema.ok(), opts.emit_mir);
+    if (!report.empty() && shadow_log && *shadow_log) {
+      if (FILE *f = std::fopen(shadow_log, "a")) {
+        std::fwrite(report.data(), 1, report.size(), f);
+        std::fclose(f);
+      }
+    }
+    out.shadow_report = report;
+    if (!sema.flow_diags.empty() && (sema.ok() || sema.flow_diag_first)) {
+      // Without shadow mode sema would have stopped at the first of them.
+      const auto &d = sema.flow_diags.front();
+      out.error = "sema error: " + d.msg;
+      out.error_file = d.file;
+      out.error_line = d.line;
+      out.error_col = d.col;
+      return out;
+    }
+  }
   if (!sema.ok()) {
     out.error = "sema error: " + sema.error;
     out.error_file = sema.error_file;
@@ -399,6 +516,7 @@ compile_output compile_source(const std::string &source, const compile_options &
 
   auto res = emit_llvm_taobj(sema, opts, backend != "ast" ? &m : nullptr);
   if (opts.emit_mir) res.mir_text = mir::print_module(sema, m);
+  res.shadow_report = std::move(out.shadow_report);
   return res;
 }
 

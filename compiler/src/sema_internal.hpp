@@ -488,6 +488,9 @@ private:
 
   bool ok() const;
   void fail(source_loc loc, const std::string &msg);
+  // A diagnostic of a check MIR analyses also make. Returns true when it was only recorded
+  // (shadow mode): the caller goes on checking as if nothing was wrong.
+  bool fail_flow(flow_check kind, source_loc loc, const std::string &msg);
   void init_builtin_types();
   uint32_t materialize_tavl_type(const tavl_value &v);
   expr_info make_tavl_expr_info(const tavl_value &v, uint32_t tid);

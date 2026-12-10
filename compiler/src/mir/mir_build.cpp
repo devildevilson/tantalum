@@ -692,11 +692,24 @@ private:
 
   // A block in its own scope; `bind` names a place in it (a narrowed variant).
   void lower_block(const std::vector<stmt_ptr> &stmts, std::optional<binding> bind = std::nullopt) {
+    std::optional<place> narrowed;
+    if (bind && std::any_of(bind->p.proj.begin(), bind->p.proj.end(),
+                            [](const projection_elem &e) { return e.kind == proj_kind::downcast; })) {
+      narrowed = bind->p;
+    }
     scopes_.emplace_back();
     if (bind) scopes_.back().names.push_back(std::move(*bind));
     for (const auto &s : stmts) lower_stmt(s.get());
     if (!terminated()) {
       source_loc loc = stmts.empty() ? source_loc{} : stmts.back()->loc;
+      if (narrowed) {
+        // The narrowing lasts to the end of the block.
+        statement st;
+        st.kind = statement_kind::fake_read;
+        st.dst = *narrowed;
+        st.loc = loc;
+        push(std::move(st));
+      }
       unwind(scopes_.size() - 1, std::nullopt, false, loc);
     }
     scopes_.pop_back();
@@ -1045,7 +1058,9 @@ private:
         }
       }
       local_id u = new_temp(tid_unit_, loc);
-      emit_call(fit->second, {operand::copy_of(dst), operand::copy_of(src)}, place::local(u), loc);
+      // A user `move` consumes its source (passed by address): a move operand says so.
+      emit_call(fit->second, {operand::copy_of(dst), move_ ? operand::move_of(src) : operand::copy_of(src)},
+                place::local(u), loc);
       return;
     }
     for (const auto &f : t.fields) {
@@ -3101,6 +3116,13 @@ private:
         // temporary holding its value.
         std::optional<place> a = lower_place(es[i]);
         if (a) deref_all(*a);
+        if (a && p.is_mut && !a->proj.empty() && a->proj.back().kind == proj_kind::downcast) {
+          // A narrowed variant passed as a mutable variant is the variant itself (sema rejects
+          // it: the callee could change the alternative; the borrow analysis sees the same).
+          place whole = *a;
+          whole.proj.pop_back();
+          if (place_type(b_, sema_, whole) == p.type_id) a = std::move(whole);
+        }
         if (!a || place_type(b_, sema_, *a) != p.type_id) {
           local_id t = new_temp(p.type_id, es[i]->loc);
           coerce_into(es[i], p.type_id, place::local(t));
@@ -3159,10 +3181,19 @@ private:
       }
       return;
     }
-    local_id tmp = new_temp(tid, loc);
-    assign(place::local(tmp), use_of(operand::move_of(a)), loc);
-    assign(a, use_of(operand::move_of(b)), loc);
-    assign(b, use_of(operand::move_of(place::local(tmp))), loc);
+    // Both places are borrowed mutably for the exchange (`swap(x, x)` is a borrow conflict).
+    terminator st;
+    st.kind = terminator_kind::call;
+    st.ck = callee_kind::intrinsic;
+    st.fn = static_cast<uint32_t>(intrinsic_id::swap);
+    st.type_args = {tid};
+    st.args = {operand::copy_of(a), operand::copy_of(b)};
+    st.dest = place::local(new_temp(tid_unit_, loc));
+    st.loc = loc;
+    block_id next = new_block();
+    st.target = next;
+    terminate(std::move(st));
+    cur_ = next;
   }
 
   void emit_call(uint32_t fn_index, std::vector<operand> args, const place &dst, source_loc loc) {
@@ -3798,6 +3829,9 @@ private:
     block_id body_bb = new_block();
     block_id step_bb = new_block();
     block_id exit_bb = new_block();
+    // The container is borrowed for the whole loop (its elements are read by index).
+    const bool pinned = stt.kind == sem_type_kind::array_t;
+    if (pinned) push_pin(src, idx, true, s->loc);
     goto_block(cond_bb, s->loc);
     cur_ = cond_bb;
     operand c = bool_temp(binary_rv(binop::lt, operand::copy_of(place::local(idx)), len, tid_bool_), s->loc);
@@ -3830,10 +3864,21 @@ private:
     scopes_.pop_back();
 
     cur_ = step_bb;
+    if (pinned) push_pin(src, idx, false, s->loc);
     assign(place::local(idx), binary_rv(binop::add, operand::copy_of(place::local(idx)), int_const(tid_usize_, 1), tid_usize_),
            s->loc);
     goto_block(cond_bb, s->loc);
     cur_ = exit_bb;
+  }
+
+  void push_pin(const place &p, local_id idx, bool start, source_loc loc) {
+    statement st;
+    st.kind = statement_kind::pin;
+    st.dst = p;
+    st.local = idx;
+    st.flag = start;
+    st.loc = loc;
+    push(std::move(st));
   }
 
   // `for x := c` by the iterator protocol: `it := c.iter()`, then `c.next(it)` until it gives

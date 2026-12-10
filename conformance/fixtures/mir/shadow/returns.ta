@@ -1,0 +1,61 @@
+// SPDX-FileCopyrightText: 2026 Tantalum Project Contributors
+// SPDX-License-Identifier: Apache-2.0
+//
+// Return on every path: sema and the MIR analysis must both reject each `bad_*` function and
+// accept each `ok_*` one.
+//
+// expect: return-path in bad_if
+// expect: return-path in bad_int_match
+// expect: return-path in bad_loop_break
+// expect: return-path in bad_cond_loop
+
+module shadow_returns
+
+enum color { red, green }
+
+fn bad_if(x : i32) : i32 {
+  if x > 0 { return 1 }
+}
+
+fn bad_int_match(x : i32) : i32 {
+  match x {
+    1 { return 1 }
+    2 { return 2 }
+  }
+}
+
+fn bad_loop_break(x : i32) : i32 {
+  while true {
+    if x > 0 { break }
+  }
+}
+
+fn bad_cond_loop(x : i32) : i32 {
+  n : mut i32 = x
+  while n > 0 {
+    return n
+  }
+}
+
+fn ok_if_else(x : i32) : i32 {
+  if x > 0 { return 1 } else { return 2 }
+}
+
+fn ok_enum_match(c : color) : i32 {
+  match c {
+    red { return 1 }
+    green { return 2 }
+  }
+}
+
+fn ok_endless(x : i32) : i32 {
+  while true {
+    if x > 0 { return 1 }
+  }
+}
+
+fn ok_for_endless(x : i32) : i32 {
+  for ;; {
+    if x > 0 { return 1 }
+  }
+}

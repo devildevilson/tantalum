@@ -108,9 +108,10 @@ bool analyzer::check_function_body(size_t fn_idx) {
     const auto &rt = res_.types[cur_ret_type_];
     if (body && !cur_is_test_ && rt.kind != sem_type_kind::unit && rt.kind != sem_type_kind::error_t &&
         !block_always_returns(*body)) {
-      fail(body->empty() ? source_loc{} : body->back()->loc, "function '" + cur_fn_source_name_ + "' returning " + rt.name +
-                                       " does not return a value on every path");
-      return false;
+      if (!fail_flow(flow_check::return_path, body->empty() ? source_loc{} : body->back()->loc,
+                     "function '" + cur_fn_source_name_ + "' returning " + rt.name + " does not return a value on every path")) {
+        return false;
+      }
     }
   }
 
@@ -215,9 +216,11 @@ bool analyzer::check_loop_back_edge(const loop_move_ctx &ctx, source_loc loc) {
       if (was_moved || (i == ctx.iter_scope && name == ctx.iter_var)) continue;
       auto it = scopes_[i].find(name);
       if (it != scopes_[i].end() && it->second.is_moved) {
-        fail(loc, "variable '" + name + "' is moved inside a loop and would be used again on the next "
-                  "iteration; reassign it before the iteration ends or leave the loop after the move");
-        return false;
+        if (!fail_flow(flow_check::moved, loc,
+                       "variable '" + name + "' is moved inside a loop and would be used again on the next "
+                       "iteration; reassign it before the iteration ends or leave the loop after the move")) {
+          return false;
+        }
       }
     }
   }
@@ -231,8 +234,9 @@ bool analyzer::check_no_new_moves(const moved_snapshot &before, source_loc loc, 
       if (was_moved) continue;
       auto it = scopes_[i].find(name);
       if (it != scopes_[i].end() && it->second.is_moved) {
-        fail(loc, "variable '" + name + "' is moved in " + what + ", which runs on every iteration");
-        return false;
+        if (!fail_flow(flow_check::moved, loc, "variable '" + name + "' is moved in " + what + ", which runs on every iteration")) {
+          return false;
+        }
       }
     }
   }
@@ -819,8 +823,10 @@ bool analyzer::check_stmt(const stmt *s) {
         }
       }
       if (res_.types[ei.type_id].has_ref_capture) {
-        fail(s->loc, "lambda with reference capture '[&...]' cannot escape enclosing function via return");
-        return false;
+        if (!fail_flow(flow_check::borrow_escape, s->loc,
+                       "lambda with reference capture '[&...]' cannot escape enclosing function via return")) {
+          return false;
+        }
       }
       if (!types_assignable(ei.type_id, cur_ret_type_)) {
         fail(s->loc, "return type mismatch: expected " + res_.types[cur_ret_type_].name +
@@ -832,8 +838,11 @@ bool analyzer::check_stmt(const stmt *s) {
         auto ret_borrows = borrows_for(s->expr1.get(), cur_ret_type_, false, true);
         for (const auto &bo : ret_borrows) {
           if (!bo.is_param) {
-            fail(s->loc, "cannot return reference/borrow to local variable '" + bo.root_var + "'");
-            return false;
+            if (!fail_flow(flow_check::borrow_escape, s->loc,
+                           "cannot return reference/borrow to local variable '" + bo.root_var + "'")) {
+              return false;
+            }
+            break;
           }
         }
       }

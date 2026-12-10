@@ -495,6 +495,8 @@ bool llvm_emitter::emit_mir_body(const sem_fn &sf, const mir::body &b) {
         case statement_kind::storage_live:
         case statement_kind::storage_dead:
         case statement_kind::nop:
+        case statement_kind::fake_read:
+        case statement_kind::pin:
           return true;
         case statement_kind::set_drop_flag:
           return fail("drop flags not supported yet");
@@ -656,6 +658,15 @@ bool llvm_emitter::emit_mir_body(const sem_fn &sf, const mir::body &b) {
 
     bool intrinsic_call(const mir::terminator &t) {
       const auto id = static_cast<intrinsic_id>(t.fn);
+      if (id == intrinsic_id::swap) {
+        LLVMValueRef pa = place_ptr(t.args[0].p);
+        LLVMValueRef pb = place_ptr(t.args[1].p);
+        if (!pa || !pb) return false;
+        // Field by field for a class: a base seen through a derived object keeps its tail.
+        em.emit_swap_in_place(pa, pb, t.type_args[0]);
+        LLVMBuildBr(bld(), bbs[t.target]);
+        return true;
+      }
       if (id != intrinsic_id::make_unique && id != intrinsic_id::make_shared) return fail("intrinsic call");
       const uint32_t et = t.type_args[0];
       const bool with = t.type_args[1] != 0;

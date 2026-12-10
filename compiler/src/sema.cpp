@@ -495,7 +495,25 @@ sema_result analyzer::run() {
 bool analyzer::ok() const { return res_.error.empty(); }
 
 
+bool analyzer::fail_flow(flow_check kind, source_loc loc, const std::string &msg) {
+  if (!ctx_.shadow_flow) {
+    fail(loc, msg);
+    return false;
+  }
+  flow_diag d;
+  d.kind = kind;
+  d.fn_sym = cur_fn_sym_;
+  d.line = loc.line;
+  d.col = loc.col;
+  d.file = loc.file_id < ast_.source_files.size() ? ast_.source_files[loc.file_id] : ctx_.source_name;
+  d.msg = std::to_string(loc.line) + ":" + std::to_string(loc.col) + ": " + msg;
+  res_.flow_diags.push_back(std::move(d));
+  return true;
+}
+
+
 void analyzer::fail(source_loc loc, const std::string &msg) {
+  if (res_.error.empty() && !res_.flow_diags.empty()) res_.flow_diag_first = true;
   if (res_.error.empty()) {
     res_.error_line = loc.line;
     res_.error_col = loc.col;

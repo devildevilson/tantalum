@@ -43,7 +43,8 @@ fn through_params() : i32 {
   bump_ref(x, 4);
   rm : ref mut = x;
   bump_ref(rm, 1);
-  return read_ref(x) * 100 + read_ref(rm);
+  through := read_ref(rm);
+  return read_ref(x) * 100 + through;
 }
 
 fn chosen(flag : bool) : i32 {

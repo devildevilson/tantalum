@@ -1,0 +1,204 @@
+// SPDX-FileCopyrightText: 2026 Tantalum Project Contributors
+// SPDX-License-Identifier: Apache-2.0
+//
+// Borrows: sema and the MIR analysis must both reject each `bad_*` function and accept each
+// `ok_*` one.
+//
+// expect: borrow-conflict in bad_write_while_borrowed
+// expect: borrow-conflict in bad_read_while_mut
+// expect: borrow-conflict in bad_same_call
+// expect: borrow-conflict in bad_swap_same
+// expect: borrow-conflict in bad_swap_same_field
+// expect: borrow-conflict in bad_iter_mutate
+// expect: borrow-conflict in bad_narrowed_mut_arg
+// expect: borrow-conflict in bad_narrow_with_alias
+// expect: borrow-escape in bad_return_local
+// expect: borrow-escape in bad_return_ref_capture
+// expect: borrow-escape in bad_outer_variable
+// expect: borrow-escape in bad_store_through_call
+// expect: borrow-escape in bad_static
+// expect: borrow-escape in __lambda_1::operator()
+
+module shadow_borrows
+
+class buf {
+  a : mut array(i32, 4) = {42, 42, 42, 42}
+  dtor { this.a[0] = 0 }
+}
+
+class vholder { v : view(i32) }
+class pt {
+  x : i32 = 0
+  y : i32 = 0
+}
+
+fn setv(h : mut vholder, v : view(i32)) { h.v = v }
+fn cp(d : view(mut i32), s : view(i32)) { d[0] = s[0] }
+fn reset(v : mut variant(i64, view(i32)), w : view(i32)) { v = w }
+fn read_ref(r : ref i32) : i32 { return r }
+fn bump_ref(r : ref mut i32, d : i32) { r += d }
+
+static sv : mut view(i32) = {}
+
+fn bad_write_while_borrowed() : i32 {
+  x : mut i32 = 1
+  r : ref i32 = x
+  x = 2
+  return r
+}
+
+fn bad_read_while_mut() : i32 {
+  x : mut i32 = 1
+  r : ref mut i32 = x
+  y := x
+  r = 3
+  return y
+}
+
+fn bad_same_call() : i32 {
+  a : mut array(i32, 2) = {1, 1}
+  cp(a.view_mut(), a.view())
+  return 0
+}
+
+fn bad_swap_same() : i32 {
+  x : mut i32 = 1
+  swap(x, x)
+  return x
+}
+
+fn bad_swap_same_field() : i32 {
+  p : mut pt = {}
+  swap(p.x, p.x)
+  return p.x
+}
+
+fn bad_iter_mutate() : i32 {
+  a : mut array(i32, 4) = {1, 2, 3, 4}
+  s : mut i32 = 0
+  for x := a {
+    a[0] = 9
+    s += x
+  }
+  return s
+}
+
+fn bad_narrowed_mut_arg() : i32 {
+  arr : array(i32, 2) = {1, 2}
+  v : mut variant(i64, view(i32)) = i64(5)
+  if v is i64 {
+    reset(v, arr.view())
+  }
+  return 0
+}
+
+fn bad_narrow_with_alias() : i32 {
+  v : mut variant(i64, f64) = i64(5)
+  r : ref mut variant(i64, f64) = v
+  match v {
+    i64 { r = f64(1.0) }
+    else { }
+  }
+  return 0
+}
+
+fn bad_return_local(p : view(i32)) : ref view(i32) {
+  v : view(i32) = p
+  return v
+}
+
+fn bad_return_ref_capture() : runtime fn() : i32 {
+  x : i32 = 42
+  return fn [&x] () : i32 { return x }
+}
+
+fn bad_outer_variable() : i32 {
+  c : array(i32, 4) = {1, 1, 1, 1}
+  v : mut view(i32) = c.view()
+  do {
+    b : buf = {}
+    v = b.a.view()
+  }
+  return 0
+}
+
+fn bad_store_through_call() : i32 {
+  h : mut vholder = {}
+  do {
+    b : buf = {}
+    setv(h, b.a.view())
+  }
+  return 0
+}
+
+fn bad_static() : i32 {
+  b : buf = {}
+  sv = b.a.view()
+  return 0
+}
+
+// The store is in the lambda's body (`__lambda_1`).
+fn bad_capture_store() : i32 {
+  c : array(i32, 4) = {1, 1, 1, 1}
+  v : mut view(i32) = c.view()
+  do {
+    b : buf = {}
+    st := fn [&v, &b] () { v = b.a.view() }
+    st()
+  }
+  return 0
+}
+
+// The borrow ends at its last use.
+fn ok_nll() : i32 {
+  x : mut i32 = 1
+  r : ref i32 = x
+  y : i32 = r
+  x = 2
+  return x + y
+}
+
+// Disjoint fields are borrowed independently.
+fn ok_disjoint_fields() : i32 {
+  p : mut pt = {x := 1, y := 2}
+  swap(p.x, p.y)
+  rx : ref mut i32 = p.x
+  ry : ref mut i32 = p.y
+  rx = ry + 10
+  return p.x
+}
+
+// A shared reborrow of a `ref mut` leaves only a shared borrow once the `ref mut` is dead.
+fn ok_downgrade() : i32 {
+  x : mut i32 = 10
+  r : ref mut i32 = x
+  r = 25
+  rr : ref i32 = r
+  return x + rr
+}
+
+// `view(mut T)` is not exclusive: the memory is read directly while the view lives.
+fn ok_mut_view_log() : i32 {
+  ev : mut array(i32, 2) = {}
+  evv := ev.view_mut()
+  evv[0] = 1
+  seen := ev[0]
+  evv[1] = 2
+  return seen + ev[1]
+}
+
+// A `for` loop may write the container through its own element.
+fn ok_iter_mut_elem() : i32 {
+  a : mut array(i32, 3) = {1, 2, 3}
+  for x : mut = a { x = x * 2 }
+  return a[0] + a[1] + a[2]
+}
+
+// A borrow stored into a variable of the same scope.
+fn ok_same_scope() : i32 {
+  c : array(i32, 4) = {1, 1, 1, 1}
+  v : mut view(i32) = c.view()
+  b : buf = {}
+  v = b.a.view()
+  return v[0]
+}

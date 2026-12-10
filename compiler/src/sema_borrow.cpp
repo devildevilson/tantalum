@@ -720,8 +720,7 @@ bool analyzer::synthesize_lambda_or_local_fn(const fn_decl &lf,
     bool vmut = false;
     if (var_binding *vb = lookup_var(vname)) {
       if (vb->is_moved) {
-        fail(cloc, "cannot capture moved variable '" + vname + "'");
-        return false;
+        if (!fail_flow(flow_check::moved, cloc, "cannot capture moved variable '" + vname + "'")) return false;
       }
       vtid = vb->type_id;
       vmut = vb->is_mut;
@@ -1362,8 +1361,10 @@ std::string analyzer::call_result_alloc(const std::vector<call_effect_arg> &args
 bool analyzer::check_move_vs_pending_defers(const std::string &vname, source_loc loc) {
   for (const stmt *ds : active_defers_) {
     if (stmt_uses_var(ds, vname)) {
-      fail(loc, "cannot move '" + vname + "': a pending defer/errdefer uses it and would run after the move");
-      return false;
+      if (!fail_flow(flow_check::moved, loc,
+                     "cannot move '" + vname + "': a pending defer/errdefer uses it and would run after the move")) {
+        return false;
+      }
     }
   }
   return true;
@@ -1607,15 +1608,19 @@ bool analyzer::check_borrow_conflict(source_loc loc, const std::string &target_v
         if (!borrows_overlap(bo.root_var, bo.field_name, target_var, target_field)) continue;
         std::string holder = vb.is_pinned_borrow ? "for loop iterator" : ("'" + bname + "'");
         if (want_mut) {
-          fail(loc, "cannot mutably access '" + target_var +
-                    (target_field.empty() ? "" : ("." + target_field)) +
-                    "' while borrowed by " + holder);
+          if (fail_flow(flow_check::borrow_conflict, loc,
+                        "cannot mutably access '" + target_var + (target_field.empty() ? "" : ("." + target_field)) +
+                            "' while borrowed by " + holder)) {
+            return true;
+          }
           return false;
         }
         if (bo.is_mut) {
-          fail(loc, "cannot read '" + target_var +
-                    (target_field.empty() ? "" : ("." + target_field)) +
-                    "' while mutably borrowed by " + holder);
+          if (fail_flow(flow_check::borrow_conflict, loc,
+                        "cannot read '" + target_var + (target_field.empty() ? "" : ("." + target_field)) +
+                            "' while mutably borrowed by " + holder)) {
+            return true;
+          }
           return false;
         }
       }
@@ -1630,10 +1635,9 @@ bool analyzer::check_call_aliasing(source_loc loc, const std::vector<call_borrow
     for (size_t j = i + 1; j < acc.size(); ++j) {
       if (!acc[i].is_mut && !acc[j].is_mut) continue;
       if (borrows_overlap(acc[i].root_var, acc[i].field_name, acc[j].root_var, acc[j].field_name)) {
-        fail(loc, "conflicting mutable borrow of '" + acc[i].root_var +
-                  (acc[i].field_name.empty() ? "" : ("." + acc[i].field_name)) +
-                  "' in the same call");
-        return false;
+        return fail_flow(flow_check::borrow_conflict, loc,
+                         "conflicting mutable borrow of '" + acc[i].root_var +
+                             (acc[i].field_name.empty() ? "" : ("." + acc[i].field_name)) + "' in the same call");
       }
     }
   }
@@ -1662,14 +1666,14 @@ bool analyzer::check_borrow_store(source_loc loc, const expr *dst, uint32_t dst_
       // `[&v]` writes the enclosing function's variable, whose lifetime the lambda cannot see.
       const auto &bo = rhs.front();
       const std::string what = (bo.root_var == "this" && !bo.field_name.empty()) ? bo.field_name : bo.root_var;
-      fail(loc, "cannot store a borrow of '" + what + "' into by-reference capture '" + lroot->text + "'");
-      return false;
+      return fail_flow(flow_check::borrow_escape, loc,
+                       "cannot store a borrow of '" + what + "' into by-reference capture '" + lroot->text + "'");
     }
     for (const auto &bo : rhs) {
       if (this_field && bo.is_param) continue;
-      fail(loc, "borrowed value from '" + bo.root_var + "' does not live long enough for " +
-                (this_field ? "field '" : "static '") + lroot->text + "'");
-      return false;
+      return fail_flow(flow_check::borrow_escape, loc,
+                       "borrowed value from '" + bo.root_var + "' does not live long enough for " +
+                           (this_field ? "field '" : "static '") + lroot->text + "'");
     }
     return true;
   }
@@ -1681,9 +1685,12 @@ bool analyzer::check_borrow_store(source_loc loc, const expr *dst, uint32_t dst_
     for (const auto &bo : rhs) {
       if (bo.root_var == dst->text) continue; // a value cannot outlive itself
       if ((dst_vb->is_param && !bo.is_param) || (!bo.is_param && bo.root_scope > dst_scope)) {
-        fail(loc, "borrowed value from '" + bo.root_var +
-                  "' does not live long enough for outer variable '" + dst->text + "'");
-        return false;
+        if (!fail_flow(flow_check::borrow_escape, loc,
+                       "borrowed value from '" + bo.root_var + "' does not live long enough for outer variable '" +
+                           dst->text + "'")) {
+          return false;
+        }
+        continue;
       }
       if (bo.enforce_exclusivity &&
           !check_borrow_conflict(loc, bo.root_var, bo.field_name, bo.is_mut, dst->text)) {
@@ -1718,8 +1725,11 @@ bool analyzer::check_borrow_store(source_loc loc, const expr *dst, uint32_t dst_
   if (min_dst_scope == UINT32_MAX) return true;
   for (const auto &bo : rhs) {
     if ((dst_is_param && !bo.is_param) || (!bo.is_param && bo.root_scope > min_dst_scope)) {
-      fail(loc, "borrowed value from '" + bo.root_var + "' does not live long enough for '" + dst_desc + "'");
-      return false;
+      if (!fail_flow(flow_check::borrow_escape, loc,
+                     "borrowed value from '" + bo.root_var + "' does not live long enough for '" + dst_desc + "'")) {
+        return false;
+      }
+      continue;
     }
     if (bo.enforce_exclusivity &&
         !check_borrow_conflict(loc, bo.root_var, bo.field_name, bo.is_mut, dst_desc)) {
@@ -1832,9 +1842,9 @@ bool analyzer::check_narrowed_mut_arg(const expr *arg, uint32_t param_tid) {
   uint32_t target = param_tid;
   if (res_.types[target].kind == sem_type_kind::ref_t) target = res_.types[target].elem_type_id;
   if (target == vb->type_id) return true;
-  fail(arg->loc, "cannot pass '" + arg->text + "' (narrowed to " + res_.types[vb->type_id].name +
-                 ") as mutable " + res_.types[target].name + ": the callee could change its alternative");
-  return false;
+  return fail_flow(flow_check::borrow_conflict, arg->loc,
+                   "cannot pass '" + arg->text + "' (narrowed to " + res_.types[vb->type_id].name + ") as mutable " +
+                       res_.types[target].name + ": the callee could change its alternative");
 }
 
 
@@ -1902,10 +1912,7 @@ bool analyzer::check_lvalue_mutable(const expr *e) {
       fail(e->loc, "unknown variable: " + e->text);
       return false;
     }
-    if (vb->is_moved) {
-      fail(e->loc, "use of moved variable '" + e->text + "'");
-      return false;
-    }
+    if (vb->is_moved && !fail_flow(flow_check::moved, e->loc, "use of moved variable '" + e->text + "'")) return false;
     if (res_.types[vb->type_id].kind == sem_type_kind::ref_t) {
       if (!res_.types[vb->type_id].is_mut_ref) {
         fail(e->loc, "cannot mutate through immutable reference '" + e->text + "'");

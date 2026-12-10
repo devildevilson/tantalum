@@ -190,6 +190,9 @@ enum class intrinsic_id : uint32_t {
   // `error_owner`), empty without a hook.
   error_str,
   error_owner,
+  // call: args = two places of type_args[0], passed by address; exchanges their values bitwise
+  // (the built-in `swap` of a type without a user `swap`). The destination is a unit temporary.
+  swap,
 };
 
 const char *intrinsic_name(intrinsic_id id);
@@ -232,12 +235,18 @@ struct rvalue {
 // ---------------------------------------------------------------------------
 // Statements and terminators
 
-enum class statement_kind : uint8_t { assign, storage_live, storage_dead, set_drop_flag, nop };
+// Statements without code, for the analyses:
+//   `fake_read(dst)`: the place is used here without being read. It ends a narrowed region: the
+//     alternative of the variant must stay as matched up to this point.
+//   `pin(dst, local)` (flag = true): a `for` loop starts iterating `dst` with the index `local`;
+//     `pin(dst)` (flag = false): one more iteration may follow. In between `dst` is borrowed
+//     shared, except through its own index.
+enum class statement_kind : uint8_t { assign, storage_live, storage_dead, set_drop_flag, nop, fake_read, pin };
 
 struct statement {
   statement_kind kind = statement_kind::nop;
   source_loc loc;
-  place dst;          // assign
+  place dst;          // assign, fake_read, pin
   rvalue rv;          // assign
   local_id local = 0; // storage_live / storage_dead / set_drop_flag
   bool flag = false;  // set_drop_flag
@@ -327,6 +336,17 @@ bool validate(const sema_result &sema, const body &b, std::string &err);
 
 // Removes blocks unreachable from bb0 and renumbers the rest.
 void remove_unreachable_blocks(body &b);
+
+// Flow analyses: initialization and moves over move paths, return on every path.
+struct flow_finding {
+  flow_check kind = flow_check::moved;
+  bool internal = false; // a defect of the lowering (a compiler temporary), not of the program
+  source_loc loc;
+  std::string msg;
+};
+std::vector<flow_finding> check_flow(const sema_result &sema, const body &b);
+// Borrow analysis: conflicts with live borrows, borrows outliving what they borrow.
+std::vector<flow_finding> check_borrows(const sema_result &sema, const body &b);
 
 // Stable textual form.
 std::string print_body(const sema_result &sema, const body &b);

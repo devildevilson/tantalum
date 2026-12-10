@@ -1,0 +1,184 @@
+// SPDX-FileCopyrightText: 2026 Tantalum Project Contributors
+// SPDX-License-Identifier: Apache-2.0
+//
+// Uses of moved values: sema and the MIR analysis must both reject each `bad_*` function and
+// accept each `ok_*` one.
+//
+// expect: moved in bad_after_move
+// expect: moved in bad_loop
+// expect: moved in bad_while
+// expect: moved in bad_loop_branch
+// expect: moved in bad_loop_continue
+// expect: moved in bad_loop_tuple
+// expect: moved in bad_loop_assign
+// expect: moved in bad_loop_capture
+// expect: moved in bad_nested_loop
+// expect: moved in bad_shared_loop
+// expect: moved in bad_loop_cond
+// expect: moved in bad_loop_step
+// expect: moved in bad_pending_defer
+// expect: moved in bad_capture_moved
+// expect: moved in bad_one_branch
+
+module shadow_moves
+
+static heap : mut array(u8, 256) = {}
+error oom
+
+fn allocate(size : usize, align : usize) : variant(pointer, error) {
+  v := heap.view_mut()
+  return pointer(usize(v.ptr))
+}
+
+fn free(ptr : pointer, size : usize, align : usize) : error { return error(0) }
+
+class res { v : i32 = 0 }
+
+fn take(u : move unique res) {}
+fn takes(s : move shared res) {}
+fn eat(u : move unique res) : bool { return false }
+fn peek(u : unique res) : i32 { return u.v }
+
+fn bad_after_move() : error {
+  u := unique(res, {v := 1}) or return oom
+  take(move u)
+  x := peek(u)
+  return error(0)
+}
+
+fn bad_loop() : error {
+  u := unique(res, {v := 1}) or return oom
+  for i := 0..3 { take(move u) }
+  return error(0)
+}
+
+fn bad_while() : error {
+  u := unique(res, {v := 1}) or return oom
+  n : mut i32 = 0
+  while n < 3 {
+    n += 1
+    take(move u)
+  }
+  return error(0)
+}
+
+fn bad_loop_branch() : error {
+  u := unique(res, {v := 1}) or return oom
+  for i := 0..3 {
+    if i == 1 { take(move u) }
+  }
+  return error(0)
+}
+
+fn bad_loop_continue() : error {
+  u : mut unique res = unique(res, {v := 1}) or return oom
+  for i := 0..3 {
+    take(move u)
+    if i == 1 { continue }
+    u = unique(res, {v := 2}) or return oom
+  }
+  return error(0)
+}
+
+fn bad_loop_tuple() : error {
+  u := unique(res, {v := 1}) or return oom
+  for i := 0..2 { t := {move u, 1} }
+  return error(0)
+}
+
+fn bad_loop_assign() : error {
+  u := unique(res, {v := 1}) or return oom
+  w : mut unique res = unique(res, {v := 6}) or return oom
+  for i := 0..2 { w = move u }
+  return error(0)
+}
+
+fn bad_loop_capture() : error {
+  u := unique(res, {v := 1}) or return oom
+  for i := 0..2 {
+    l := fn [move u] () : i32 { return 1 }
+  }
+  return error(0)
+}
+
+fn bad_nested_loop() : error {
+  u := unique(res, {v := 1}) or return oom
+  for i := 0..2 {
+    for j := 0..2 {
+      take(move u)
+      break
+    }
+  }
+  return error(0)
+}
+
+fn bad_shared_loop() : error {
+  s := shared(res, {v := 5}) or return oom
+  for i := 0..3 { takes(move s) }
+  return error(0)
+}
+
+fn bad_loop_cond() : error {
+  u := unique(res, {v := 1}) or return oom
+  while eat(move u) { }
+  return error(0)
+}
+
+fn bad_loop_step() : error {
+  u := unique(res, {v := 1}) or return oom
+  for i : mut i32 = 0; i < 3; take(move u) { }
+  return error(0)
+}
+
+fn bad_pending_defer() : error {
+  u := unique(res, {v := 1}) or return oom
+  seen : mut i32 = 0
+  defer seen = peek(u)
+  take(move u)
+  return error(0)
+}
+
+fn bad_capture_moved() : error {
+  u := unique(res, {v := 1}) or return oom
+  take(move u)
+  l := fn [&u] () : i32 { return 1 }
+  return error(0)
+}
+
+fn bad_one_branch(c : bool) : error {
+  u := unique(res, {v := 1}) or return oom
+  if c { take(move u) }
+  x := peek(u)
+  return error(0)
+}
+
+fn ok_reassign() : error {
+  u : mut unique res = unique(res, {v := 1}) or return oom
+  for i := 0..3 {
+    take(move u)
+    u = unique(res, {v := 2}) or return oom
+  }
+  x := peek(u)
+  return error(0)
+}
+
+fn ok_break() : error {
+  u := unique(res, {v := 1}) or return oom
+  for i := 0..3 {
+    if i == 1 {
+      take(move u)
+      break
+    }
+  }
+  return error(0)
+}
+
+fn ok_branches(c : bool) : error {
+  u := unique(res, {v := 1}) or return oom
+  if c {
+    take(move u)
+  } else {
+    x := peek(u)
+  }
+  return error(0)
+}

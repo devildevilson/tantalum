@@ -34,6 +34,11 @@ struct compile_options {
   // error if one cannot be lowered); "auto" — through MIR where lowering supports the function,
   // from the syntax tree otherwise. Empty: the TA_BACKEND environment variable, else "ast".
   std::string backend;
+  // Shadow mode: the move and return-path checks of sema are also made by MIR analyses and the
+  // two are compared; divergences go to `compile_output::shadow_report`. The program is accepted
+  // or rejected by sema as without it. The TA_MIR_SHADOW environment variable (a file path)
+  // turns it on as well and appends the report to that file.
+  bool mir_shadow = false;
   std::vector<imported_export_input> library_exports;
   std::vector<imported_module_input> source_modules;
   std::vector<std::string> sys_roots;    // system search roots (searched first)
@@ -63,6 +68,7 @@ struct compile_output {
   std::vector<emitted_export_block> exports;
   std::string llvm_ir;
   std::string mir_text;
+  std::string shadow_report; // one line per divergence (shadow mode)
   std::vector<compiled_test_entry> tests;
   std::string error;
   std::string error_file;

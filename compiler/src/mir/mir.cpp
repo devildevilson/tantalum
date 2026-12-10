@@ -287,7 +287,7 @@ private:
       }
       case rvalue_kind::intrinsic: {
         const auto id = static_cast<intrinsic_id>(rv.aux);
-        if (id == intrinsic_id::make_unique || id == intrinsic_id::make_shared) {
+        if (id == intrinsic_id::make_unique || id == intrinsic_id::make_shared || id == intrinsic_id::swap) {
           return fail(err, "intrinsic " + std::to_string(rv.aux) + " is not an rvalue");
         }
         if (id != intrinsic_id::shared_clone && id != intrinsic_id::strong_count) return check_view_intrinsic(id, rv, err);
@@ -442,6 +442,11 @@ private:
         return true;
       case statement_kind::nop:
         return true;
+      case statement_kind::fake_read:
+        return check_place(st.dst, err);
+      case statement_kind::pin:
+        if (st.flag && st.local >= b_.locals.size()) return fail(err, "pin: index local");
+        return check_place(st.dst, err);
     }
     return true;
   }
@@ -517,6 +522,18 @@ private:
         }
         if (t.ck == callee_kind::intrinsic) {
           const auto id = static_cast<intrinsic_id>(t.fn);
+          if (id == intrinsic_id::swap) {
+            if (t.type_args.size() != 1 || t.type_args[0] >= sema_.types.size() || t.args.size() != 2) {
+              return fail(err, "swap: arguments");
+            }
+            for (const auto &a : t.args) {
+              if (a.kind != operand_kind::copy || place_type(b_, sema_, a.p) != t.type_args[0]) {
+                return fail(err, "swap: an argument is not a place of " + tname(t.type_args[0]));
+              }
+            }
+            if (sema_.types[place_type(b_, sema_, t.dest)].kind != sem_type_kind::unit) return fail(err, "swap: destination");
+            return true;
+          }
           if (id != intrinsic_id::make_unique && id != intrinsic_id::make_shared) {
             return fail(err, "intrinsic " + std::to_string(t.fn) + " is not a call");
           }
@@ -599,6 +616,7 @@ const char *intrinsic_name(intrinsic_id id) {
     case intrinsic_id::place_ok: return "place_ok";
     case intrinsic_id::error_str: return "error_str";
     case intrinsic_id::error_owner: return "error_owner";
+    case intrinsic_id::swap: return "swap";
   }
   return "?";
 }
@@ -864,6 +882,13 @@ private:
       case statement_kind::storage_dead: os_ << "storage_dead(_" << st.local << ")"; break;
       case statement_kind::set_drop_flag: os_ << "_" << st.local << " = " << (st.flag ? "true" : "false"); break;
       case statement_kind::nop: os_ << "nop"; break;
+      case statement_kind::fake_read: os_ << "fake_read("; place_str(st.dst); os_ << ")"; break;
+      case statement_kind::pin:
+        os_ << "pin(";
+        place_str(st.dst);
+        if (st.flag) os_ << ", _" << st.local;
+        os_ << ")";
+        break;
     }
   }
 
@@ -920,6 +945,12 @@ private:
               place_str(t.args[i].p);
               continue;
             }
+          }
+          if (t.ck == callee_kind::intrinsic && static_cast<intrinsic_id>(t.fn) == intrinsic_id::swap &&
+              t.args[i].kind != operand_kind::constant) {
+            os_ << "ref mut "; // by address
+            place_str(t.args[i].p);
+            continue;
           }
           if (t.ck == callee_kind::intrinsic && t.type_args.size() == 2 && t.type_args[1] != 0 && i + 1 == t.args.size()) {
             os_ << "ref mut "; // the allocator, by address

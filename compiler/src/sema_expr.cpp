@@ -260,10 +260,7 @@ expr_info analyzer::check_expr(const expr *e, uint32_t expected_tid) {
       }
       auto *vb = lookup_var(e->text);
       if (vb) {
-        if (vb->is_moved) {
-          fail(e->loc, "use of moved variable '" + e->text + "'");
-          return ei;
-        }
+        if (vb->is_moved && !fail_flow(flow_check::moved, e->loc, "use of moved variable '" + e->text + "'")) return ei;
         // Reading a variable while it is mutably borrowed is forbidden (except when inside field/mut-lvalue check)
         if (!in_mut_lvalue_ctx_ && res_.types[vb->type_id].kind != sem_type_kind::ref_t &&
             res_.types[vb->type_id].kind != sem_type_kind::class_t &&
@@ -515,10 +512,7 @@ expr_info analyzer::check_expr(const expr *e, uint32_t expected_tid) {
         fail(e->loc, "unknown variable in 'move': " + vname);
         return ei;
       }
-      if (vb->is_moved) {
-        fail(e->loc, "use of moved variable '" + vname + "'");
-        return ei;
-      }
+      if (vb->is_moved && !fail_flow(flow_check::moved, e->loc, "use of moved variable '" + vname + "'")) return ei;
       if (vname == "this" || vb->is_borrow_param) {
         fail(e->loc, "cannot move out of borrowed parameter '" + vname + "'");
         return ei;
