@@ -25,10 +25,15 @@
 
 namespace ta_comp {
 
+namespace mir {
+struct body;
+struct module;
+}
+
 class llvm_emitter {
 public:
-  llvm_emitter(const sema_result &sema, const compile_options &opts)
-      : sema_(sema), opts_(opts) {}
+  llvm_emitter(const sema_result &sema, const compile_options &opts, const mir::module *mir = nullptr)
+      : sema_(sema), opts_(opts), mir_(mir) {}
 
   compile_output emit();
 
@@ -36,6 +41,8 @@ private:
   const sema_result &sema_;
 
   const compile_options &opts_;
+
+  const mir::module *mir_ = nullptr; // bodies to emit through the MIR backend
 
   LLVMContextRef ctx_ = nullptr;
 
@@ -173,6 +180,7 @@ private:
   void emit_freestanding_mem_builtins();
   LLVMValueRef get_or_emit_udivrem128();
   static uint32_t int_kind_bits(sem_type_kind k);
+  LLVMValueRef emit_int_div_rem(LLVMValueRef l, LLVMValueRef r, sem_type_kind k, bool is_rem);
   LLVMValueRef emit_checked_int_div_rem(LLVMValueRef l, LLVMValueRef r, sem_type_kind k, bool is_rem);
   LLVMValueRef emit_checked_int_shift(LLVMValueRef l, LLVMValueRef r, sem_type_kind k, bool is_right);
   bool fn_pure_has_mut_param(const sem_fn &sf) const;
@@ -184,6 +192,8 @@ private:
   LLVMTypeRef abi_ret_llvm_type(const abi_slot_desc &rabi);
   LLVMValueRef uncoerce_abi_ret(LLVMValueRef raw_ret, uint32_t ret_tid, const abi_slot_desc &rabi);
   fn_abi_desc compute_fn_abi(const sem_fn &sf);
+  LLVMValueRef load_incoming_param(const abi_slot_desc &pd, uint32_t tid, const std::string &name);
+  LLVMValueRef emit_direct_abi_call(const std::string &sym, const std::vector<LLVMValueRef> &args, uint32_t ret_tid);
   void declare_functions();
   void emit_witness_tables();
   bool build_exported_taexps(std::vector<emitted_export_block> &out_exps, std::string &out_err);
@@ -225,6 +235,7 @@ private:
   void emit_fallible_ctor_rollback(LLVMValueRef err_val);
   LLVMValueRef emit_class_ctor_expr(const expr *e, const expr_info &ei);
   bool emit_function_body(const sem_fn &sf);
+  bool emit_mir_body(const sem_fn &sf, const mir::body &b); // MIR backend (mir/mir_llvm.cpp)
   bool emit_block(const std::vector<stmt_ptr> &stmts);
   LLVMValueRef emit_outer_var_ptr(const std::string &vname, uint32_t &out_tid);
   LLVMValueRef emit_lambda_value(uint32_t ctid, const std::vector<lambda_cap_init> &caps);

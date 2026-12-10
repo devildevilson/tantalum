@@ -1,0 +1,40 @@
+// `&&` and `||` evaluate the right operand only when the left one does not decide the result.
+
+fn div_positive(x : i32) : bool {
+  return 10 / x > 0;
+}
+
+fn at(v : view(i32), i : usize) : i32 {
+  return v[i];
+}
+
+fn bump(c : mut i32) : bool {
+  c += 1;
+  return true;
+}
+
+test "&& skips the right operand when the left is false" {
+  z := 0;
+  assert(!(z != 0 && div_positive(z)));
+}
+
+test "|| skips the right operand when the left is true" {
+  z := 0;
+  assert(z == 0 || div_positive(z));
+}
+
+test "bounds guard on the left protects the index on the right" {
+  a : array(i32, 3) = {1, 2, 3};
+  i := usize(3);
+  assert(!(i < a.len && at(a.view(), i) > 0));
+}
+
+test "side effects of the right operand happen only when it runs" {
+  n : mut = 0;
+  ok1 := false && bump(n);
+  ok2 := true || bump(n);
+  ok3 := true && bump(n);
+  ok4 := false || bump(n);
+  assert(!ok1 && ok2 && ok3 && ok4);
+  assert(n == 2);
+}

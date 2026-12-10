@@ -11,6 +11,7 @@
 #include "tavl.hpp"
 
 #include <algorithm>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <set>
@@ -366,9 +367,19 @@ compile_output compile_source(const std::string &source, const compile_options &
     return out;
   }
 
-  std::string mir_text;
-  if (opts.emit_mir) {
-    auto m = mir::lower_module(sema);
+  std::string backend = opts.backend;
+  if (backend.empty()) {
+    const char *env = std::getenv("TA_BACKEND");
+    backend = (env && *env) ? env : "ast";
+  }
+  if (backend != "ast" && backend != "mir" && backend != "auto") {
+    out.error = "unknown backend '" + backend + "' (expected ast, mir or auto)";
+    return out;
+  }
+
+  mir::module m;
+  if (opts.emit_mir || backend != "ast") {
+    m = mir::lower_module(sema);
     for (const auto &b : m.bodies) {
       std::string verr;
       if (!mir::validate(sema, b, verr)) {
@@ -376,11 +387,18 @@ compile_output compile_source(const std::string &source, const compile_options &
         return out;
       }
     }
-    mir_text = mir::print_module(sema, m);
+    if (backend == "mir" && !m.skipped.empty()) {
+      const auto &s = m.skipped.front();
+      out.error = "mir backend error: " + std::to_string(s.loc.line) + ":" + std::to_string(s.loc.col) +
+                  ": function '" + sema.functions[s.fn_index].source_name + "' is not supported: " + s.reason;
+      out.error_line = s.loc.line;
+      out.error_col = s.loc.col;
+      return out;
+    }
   }
 
-  auto res = emit_llvm_taobj(sema, opts);
-  res.mir_text = std::move(mir_text);
+  auto res = emit_llvm_taobj(sema, opts, backend != "ast" ? &m : nullptr);
+  if (opts.emit_mir) res.mir_text = mir::print_module(sema, m);
   return res;
 }
 

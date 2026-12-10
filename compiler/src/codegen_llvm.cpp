@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 #include "codegen_internal.hpp"
+#include "mir/mir.hpp"
 
 namespace ta_comp {
 
@@ -113,9 +114,16 @@ compile_output llvm_emitter::emit() {
   declare_functions();
   emit_witness_tables();
 
-  for (const auto &sf : sema_.functions) {
+  std::unordered_map<uint32_t, const mir::body *> mir_bodies;
+  if (mir_) {
+    for (const auto &b : mir_->bodies) mir_bodies.emplace(b.fn_index, &b);
+  }
+  for (uint32_t fi = 0; fi < sema_.functions.size(); ++fi) {
+    const auto &sf = sema_.functions[fi];
     if (sf.is_extern) continue;
-    if (!emit_function_body(sf)) {
+    auto mit = mir_bodies.find(fi);
+    bool ok = (mit != mir_bodies.end()) ? emit_mir_body(sf, *mit->second) : emit_function_body(sf);
+    if (!ok) {
       cleanup();
       out.error = err_;
       return out;
@@ -1281,8 +1289,8 @@ bool llvm_emitter::build_exported_taexps(std::vector<emitted_export_block> &out_
 
 
 
-compile_output emit_llvm_taobj(const sema_result &sema, const compile_options &opts) {
-  llvm_emitter em(sema, opts);
+compile_output emit_llvm_taobj(const sema_result &sema, const compile_options &opts, const mir::module *mir) {
+  llvm_emitter em(sema, opts, mir);
   return em.emit();
 }
 

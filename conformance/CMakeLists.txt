@@ -413,10 +413,12 @@ if(TA_BUILD_TOOLS)
       target_link_libraries(test_mir PRIVATE ta_compiler ta_runtime)
       target_compile_features(test_mir PRIVATE cxx_std_20)
       target_compile_options(test_mir PRIVATE -Wall -Wextra -Wpedantic -Werror)
+      add_dependencies(test_mir ta)
 
       add_test(
         NAME conformance_mir
         COMMAND test_mir
+          $<TARGET_FILE:ta>
           "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/mir"
           "${CMAKE_CURRENT_SOURCE_DIR}/fixtures"
       )

@@ -1,0 +1,170 @@
+// Every function outside the tests is lowered to MIR: classes, tuples, arrays and views
+// through fields, checked indexing, `this` and parameters passed by pointer.
+
+class point {
+  x : i32 = 0
+  y : i32 = 0
+
+  fn sum(this : self) : i32 {
+    return this.x + y;
+  }
+
+  fn shift(this : mut self, d : i32) {
+    this.x += d;
+    y = y * 2;
+  }
+
+  fn scaled(this : self, k : i32) : {i32, i32} {
+    return {x * k, this.y * k};
+  }
+}
+
+class segment {
+  a : point
+  b : point
+  tag : u8 = u8(0)
+}
+
+class base_t {
+  v : i64 = 0
+  small : u8 = u8(0)
+
+  fn assign_from(this : mut self, o : self) {
+    this = o;
+  }
+}
+
+class derived_t : base_t {
+  extra : u8 = u8(0)
+}
+
+fn moved(p : mut point, d : i32) : i32 {
+  p.shift(d);
+  return p.sum();
+}
+
+fn stretch(s : mut segment) {
+  s.b.shift(5);
+  s.a.x -= 1;
+  s.tag += u8(1);
+}
+
+fn length2(s : segment) : i32 {
+  dx := s.b.x - s.a.x;
+  dy := s.b.y - s.a.y;
+  return dx * dx + dy * dy;
+}
+
+fn swap_pair(t : {i32, i64}) : {i64, i32} {
+  return {t.1, t.0};
+}
+
+fn nested(t : {i32, {u8, f64}}) : f64 {
+  inner := t.1;
+  return f64(t.0) + f64(inner.0) + inner.1;
+}
+
+fn pick(a : array(i32, 4), i : usize) : i32 {
+  return a[i];
+}
+
+fn fill(a : mut array(i32, 4), v : i32) {
+  for i := usize(0)..a.len {
+    a[i] = v + i32(i);
+  }
+}
+
+fn total(v : view(i32)) : i64 {
+  s : mut = i64(0);
+  for i := usize(0)..v.len {
+    s += i64(v[i]);
+  }
+  return s;
+}
+
+fn bump_all(v : view(mut i32)) {
+  for i := usize(0)..v.len {
+    v[i] += 1;
+  }
+}
+
+fn local_array() : i64 {
+  a : mut array(i32, 4) = {1, 2, 3, 4};
+  fill(a, 10);
+  a[0] *= 3;
+  bump_all(a.view_mut());
+  return total(a.view());
+}
+
+fn grid_sum() : i32 {
+  g : mut array(array(i32, 3), 2) = {{1, 2, 3}, {4, 5, 6}};
+  g[1][2] = 60;
+  s : mut = 0;
+  for r := usize(0)..g.len {
+    for c := usize(0)..g[r].len {
+      s += g[r][c];
+    }
+  }
+  return s;
+}
+
+fn index_fixed_before_call(a : mut array(i32, 4)) : i32 {
+  i : mut = usize(1);
+  return a[i] + bump_index(i);
+}
+
+fn bump_index(i : mut usize) : i32 {
+  i += usize(1);
+  return 100;
+}
+
+fn make_segment(x : i32) : segment {
+  return {{0, 0}, {x, x + 1}, u8(3)};
+}
+
+fn tuple_locals() : i64 {
+  t : mut {i32, i64} = {3, i64(4)};
+  t.0 += 10;
+  u := swap_pair(t);
+  return u.0 * i64(u.1);
+}
+
+test "methods and fields" {
+  p : mut = point{1, 2};
+  assert(moved(p, 3) == 4 + 4);
+  assert(p.x == 4 && p.y == 4);
+  r := p.scaled(3);
+  assert(r.0 == 12 && r.1 == 12);
+  s : mut = segment{point{0, 0}, point{3, 4}};
+  assert(length2(s) == 25);
+  stretch(s);
+  assert(s.a.x == -1 && s.b.x == 8 && s.b.y == 8 && s.tag == u8(1));
+  m := make_segment(5);
+  assert(m.b.x == 5 && m.b.y == 6 && m.tag == u8(3));
+}
+
+test "writing a base class does not clobber derived fields" {
+  d : mut = derived_t{};
+  d.extra = u8(42);
+  d.assign_from(base_t{i64(9), u8(7)});
+  assert(d.v == i64(9) && d.small == u8(7) && d.extra == u8(42));
+}
+
+test "tuples" {
+  t := swap_pair({7, i64(8)});
+  assert(t.0 == i64(8) && t.1 == 7);
+  assert(nested({1, {u8(2), 0.5}}) == 3.5);
+  assert(tuple_locals() == i64(52));
+}
+
+test "arrays and views" {
+  a : mut array(i32, 4) = {5, 6, 7, 8};
+  assert(pick(a, usize(2)) == 7);
+  fill(a, 1);
+  assert(a[0] == 1 && a[3] == 4);
+  assert(total(a.view()) == i64(10));
+  assert(local_array() == i64(30 + 11 + 12 + 13 + 4));
+  assert(grid_sum() == 1 + 2 + 3 + 4 + 5 + 60);
+  b : mut array(i32, 4) = {1, 2, 3, 4};
+  assert(index_fixed_before_call(b) == 102);
+}

@@ -12,7 +12,8 @@
 //   - borrows cannot outlive their owner through call side effects, `swap`, destructuring,
 //     by-reference lambda captures, statics, types first built inside a body, or owners
 //     allocated by a local arena; one call cannot get a mutable and a shared view of the same
-//     object; a narrowed variant cannot be retyped through a `ref mut` alias or a `mut` call.
+//     object; a narrowed variant cannot be retyped through a `ref mut` alias or a `mut` call;
+//   - `&&` / `||` evaluate the right operand only when the left one does not decide the result.
 //
 // Usage: test_compiler_regressions <path/to/ta> <fixtures/regressions>
 
@@ -251,6 +252,10 @@ void test_borrow_escapes(const std::string &ta, const fs::path &fixtures) {
   expect_fixture_tests_pass(ta, fixtures / "borrow_effects.ta", __LINE__);
 }
 
+void test_short_circuit(const std::string &ta, const fs::path &fixtures) {
+  expect_fixture_tests_pass(ta, fixtures / "short_circuit.ta", __LINE__);
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -265,6 +270,7 @@ int main(int argc, char **argv) {
   test_const_arithmetic(ta, fixtures);
   test_loop_moves(ta, fixtures);
   test_borrow_escapes(ta, fixtures);
+  test_short_circuit(ta, fixtures);
 
   if (g_failures == 0) {
     std::cout << "COMPILER REGRESSION TESTS PASSED\n";

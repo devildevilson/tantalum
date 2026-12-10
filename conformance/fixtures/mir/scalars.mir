@@ -135,7 +135,6 @@ fn loops(_1 : i64) : i64 {
   let mut _19 : i32  // c
   let mut _20 : bool
   let mut _21 : i64
-  let mut _22 : i64
 
   bb0: {
     storage_live(_2)
@@ -278,9 +277,8 @@ fn loops(_1 : i64) : i64 {
 
   bb26: {
     storage_dead(_19)
-    _21 = copy _2
-    _22 = cast.int_to_int(copy _16) as i64
-    _0 = add(copy _21, copy _22)
+    _21 = cast.int_to_int(copy _16) as i64
+    _0 = add(copy _2, copy _21)
     storage_dead(_16)
     storage_dead(_2)
     return
@@ -384,4 +382,4 @@ fn test "scalar test body"() : u32 {
   }
 }
 
-// fn not_yet: not lowered (parameter type view(c8) at 59:3)
+// fn not_yet: not lowered (string literal at 59:10)

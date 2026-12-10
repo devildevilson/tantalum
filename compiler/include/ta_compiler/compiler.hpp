@@ -30,6 +30,10 @@ struct compile_options {
   bool include_tests = false;
   bool emit_llvm_ir = false;
   bool emit_mir = false; // lower to MIR, validate and print it (functions outside the supported subset are listed)
+  // Code generation path: "ast" — from the syntax tree; "mir" — every function through MIR (an
+  // error if one cannot be lowered); "auto" — through MIR where lowering supports the function,
+  // from the syntax tree otherwise. Empty: the TA_BACKEND environment variable, else "ast".
+  std::string backend;
   std::vector<imported_export_input> library_exports;
   std::vector<imported_module_input> source_modules;
   std::vector<std::string> sys_roots;    // system search roots (searched first)

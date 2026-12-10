@@ -572,6 +572,33 @@ LLVMValueRef llvm_emitter::emit_expr(const expr *e) {
         }
         return rv;
       }
+      if (e->op == token_kind::amp_amp || e->op == token_kind::pipe_pipe) {
+        // Short-circuit: the right operand runs only when the left one does not decide the result.
+        const bool is_and = (e->op == token_kind::amp_amp);
+        LLVMValueRef l = emit_expr(e->lhs.get());
+        if (!l) return nullptr;
+        uint32_t ltid = cur_einfo_->at(e->lhs.get()).type_id;
+        l = maybe_deref_ref(l, ltid);
+        LLVMBasicBlockRef lhs_end = LLVMGetInsertBlock(builder_);
+        LLVMBasicBlockRef rhs_bb = LLVMAppendBasicBlockInContext(ctx_, cur_llvm_fn_, is_and ? "and.rhs" : "or.rhs");
+        LLVMBasicBlockRef join_bb = LLVMAppendBasicBlockInContext(ctx_, cur_llvm_fn_, is_and ? "and.end" : "or.end");
+        LLVMBuildCondBr(builder_, l, is_and ? rhs_bb : join_bb, is_and ? join_bb : rhs_bb);
+        LLVMPositionBuilderAtEnd(builder_, rhs_bb);
+        LLVMValueRef r = emit_expr(e->rhs.get());
+        if (!r) return nullptr;
+        uint32_t rtid = cur_einfo_->at(e->rhs.get()).type_id;
+        r = maybe_deref_ref(r, rtid);
+        LLVMBasicBlockRef rhs_end = LLVMGetInsertBlock(builder_);
+        const bool rhs_falls = !block_terminated();
+        if (rhs_falls) LLVMBuildBr(builder_, join_bb);
+        LLVMPositionBuilderAtEnd(builder_, join_bb);
+        LLVMTypeRef i1 = LLVMInt1TypeInContext(ctx_);
+        LLVMValueRef phi = LLVMBuildPhi(builder_, i1, is_and ? "and" : "or");
+        LLVMValueRef short_v = LLVMConstInt(i1, is_and ? 0 : 1, 0);
+        LLVMAddIncoming(phi, &short_v, &lhs_end, 1);
+        if (rhs_falls) LLVMAddIncoming(phi, &r, &rhs_end, 1);
+        return phi;
+      }
       LLVMValueRef l = emit_expr(e->lhs.get());
       LLVMValueRef r = emit_expr(e->rhs.get());
       if (!l || !r) return nullptr;
@@ -1621,97 +1648,7 @@ LLVMValueRef llvm_emitter::emit_expr(const expr *e) {
         }
       }
 
-      LLVMValueRef callee = fn_vals_.at(ei.resolved_symbol);
-      LLVMTypeRef fty = fn_types_.at(ei.resolved_symbol);
-      const auto &cabi = fn_abis_.at(ei.resolved_symbol);
-      std::vector<LLVMValueRef> lowered_args;
-      std::vector<std::pair<unsigned, uint32_t>> byval_sites;
-      LLVMValueRef sret_slot = nullptr;
-      if (cabi.ret.mode == abi_slot_desc::mode_t::indirect_sret) {
-        sret_slot = create_entry_alloca(ei.type_id, "sret.tmp");
-        lowered_args.push_back(sret_slot);
-      }
-      for (size_t pi = 0; pi < args.size(); ++pi) {
-        if (pi < cabi.params.size()) {
-          const auto &pd = cabi.params[pi];
-          if (pd.mode == abi_slot_desc::mode_t::ignore) continue;
-          if (pd.mode == abi_slot_desc::mode_t::indirect_byval) {
-            LLVMValueRef bv_slot = create_entry_alloca(pd.orig_tid, "byval.arg");
-            LLVMBuildStore(builder_, args[pi], bv_slot);
-            byval_sites.push_back({static_cast<unsigned>(lowered_args.size() + 1u), pd.orig_tid});
-            lowered_args.push_back(bv_slot);
-            continue;
-          }
-          if (pd.mode == abi_slot_desc::mode_t::coerced_single ||
-              pd.mode == abi_slot_desc::mode_t::coerced_pair) {
-            uint32_t sz = sema_.types[pd.orig_tid].size;
-            uint32_t al = sema_.types[pd.orig_tid].align ? sema_.types[pd.orig_tid].align : 1u;
-            if (al < 8u) al = 8u;
-            LLVMValueRef raw = create_entry_alloca_type(
-                LLVMArrayType2(LLVMInt8TypeInContext(ctx_), sz < 16u ? 16u : sz), "abi.arg");
-            LLVMSetAlignment(raw, al);
-            LLVMBuildStore(builder_, args[pi], raw);
-            lowered_args.push_back(LLVMBuildLoad2(builder_, pd.ty0, raw, "abi.a0"));
-            if (pd.mode == abi_slot_desc::mode_t::coerced_pair) {
-              LLVMValueRef off8 = LLVMConstInt(LLVMInt64TypeInContext(ctx_), 8, 0);
-              LLVMValueRef p1 = LLVMBuildGEP2(builder_, LLVMInt8TypeInContext(ctx_), raw, &off8, 1, "abi.ap1");
-              lowered_args.push_back(LLVMBuildLoad2(builder_, pd.ty1, p1, "abi.a1"));
-            }
-            continue;
-          }
-        }
-        lowered_args.push_back(args[pi]);
-      }
-      bool llvm_ret_void = (cabi.ret.mode == abi_slot_desc::mode_t::indirect_sret) ||
-                           (sema_.types[ei.type_id].kind == sem_type_kind::unit) ||
-                           (cabi.is_c_abi && sema_.types[ei.type_id].size == 0);
-      const char *res_name = llvm_ret_void ? "" : "call";
-      LLVMValueRef raw_ret = LLVMBuildCall2(builder_, fty, callee,
-                                            lowered_args.empty() ? nullptr : lowered_args.data(),
-                                            static_cast<unsigned>(lowered_args.size()), res_name);
-      unsigned sret_kind  = LLVMGetEnumAttributeKindForName("sret", 4);
-      unsigned byval_kind = LLVMGetEnumAttributeKindForName("byval", 5);
-      unsigned align_kind = LLVMGetEnumAttributeKindForName("align", 5);
-      if (sret_slot && sret_kind != 0) {
-        LLVMAddCallSiteAttribute(raw_ret, 1, LLVMCreateTypeAttribute(ctx_, sret_kind, llvm_types_[ei.type_id]));
-        if (align_kind != 0) {
-          uint32_t al = sema_.types[ei.type_id].align ? sema_.types[ei.type_id].align : 1u;
-          LLVMAddCallSiteAttribute(raw_ret, 1, LLVMCreateEnumAttribute(ctx_, align_kind, al));
-        }
-      }
-      for (const auto &[cidx, btid] : byval_sites) {
-        if (byval_kind != 0) {
-          LLVMAddCallSiteAttribute(raw_ret, cidx, LLVMCreateTypeAttribute(ctx_, byval_kind, llvm_types_[btid]));
-          if (align_kind != 0) {
-            uint32_t al = sema_.types[btid].align ? sema_.types[btid].align : 1u;
-            LLVMAddCallSiteAttribute(raw_ret, cidx, LLVMCreateEnumAttribute(ctx_, align_kind, al));
-          }
-        }
-      }
-      LLVMValueRef call_ret = raw_ret;
-      if (sret_slot) {
-        call_ret = LLVMBuildLoad2(builder_, llvm_types_[ei.type_id], sret_slot, "sret.ld");
-      } else if (cabi.ret.mode == abi_slot_desc::mode_t::coerced_single ||
-                 cabi.ret.mode == abi_slot_desc::mode_t::coerced_pair) {
-        uint32_t sz = sema_.types[ei.type_id].size;
-        uint32_t al = sema_.types[ei.type_id].align ? sema_.types[ei.type_id].align : 1u;
-        if (al < 8u) al = 8u;
-        LLVMValueRef raw = create_entry_alloca_type(
-            LLVMArrayType2(LLVMInt8TypeInContext(ctx_), sz < 16u ? 16u : sz), "abi.cr");
-        LLVMSetAlignment(raw, al);
-        if (cabi.ret.mode == abi_slot_desc::mode_t::coerced_single) {
-          LLVMBuildStore(builder_, raw_ret, raw);
-        } else {
-          LLVMBuildStore(builder_, LLVMBuildExtractValue(builder_, raw_ret, 0, "abi.cr0"), raw);
-          LLVMValueRef off8 = LLVMConstInt(LLVMInt64TypeInContext(ctx_), 8, 0);
-          LLVMValueRef p1 = LLVMBuildGEP2(builder_, LLVMInt8TypeInContext(ctx_), raw, &off8, 1, "abi.crp1");
-          LLVMBuildStore(builder_, LLVMBuildExtractValue(builder_, raw_ret, 1, "abi.cr1"), p1);
-        }
-        call_ret = LLVMBuildLoad2(builder_, llvm_types_[ei.type_id], raw, "abi.cr.ld");
-      } else if (cabi.is_c_abi && sema_.types[ei.type_id].size == 0 &&
-                 sema_.types[ei.type_id].kind != sem_type_kind::unit) {
-        call_ret = LLVMConstNull(llvm_types_[ei.type_id]);
-      }
+      LLVMValueRef call_ret = emit_direct_abi_call(ei.resolved_symbol, args, ei.type_id);
       for (size_t i = temp_drops.size(); i > 0; --i) {
         emit_drop_in_place(temp_drops[i - 1].first, temp_drops[i - 1].second, fn_drop_err_slot_);
       }

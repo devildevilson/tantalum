@@ -6,9 +6,12 @@
 //     `--emit-mir`, and the printout must equal `<name>.mir` (set TA_UPDATE_GOLDEN=1 to rewrite);
 //   - corpus: every `.ta` under the fixture root is compiled with `--emit-mir`, with and
 //     without tests; every lowered body must pass the MIR validator (an invalid body is a
-//     compile error), and the corpus must lower at least one body.
+//     compile error), and the corpus must lower at least one body;
+//   - execution: every function outside the tests of `<golden>/exec/*.ta` must lower to MIR, and
+//     the tests must pass with `--backend=ast` and `--backend=auto` at -O0 and -O2;
+//   - backend selection: `mir` rejects a function outside the subset, an unknown name is an error.
 //
-// Usage: test_mir <fixtures/mir> <fixtures>
+// Usage: test_mir <path/to/ta> <fixtures/mir> <fixtures>
 
 #include "ta_compiler/compiler.hpp"
 
@@ -139,15 +142,78 @@ void test_corpus(const fs::path &root) {
   }
 }
 
+void test_exec(const std::string &ta, const fs::path &dir) {
+  size_t n = 0;
+  for (const auto &src : ta_files(dir, false)) {
+    ++n;
+    ta_comp::compile_options opts;
+    opts.emit_mir = true;
+    opts.source_name = src.filename().string();
+    auto r = ta_comp::compile_source(read_file(src), opts);
+    if (!r.ok()) {
+      std::cerr << src.filename().string() << ": compile failed: " << r.error << "\n";
+      ++g_failures;
+      continue;
+    }
+    if (r.mir_text.find("not lowered") != std::string::npos) {
+      std::cerr << src.filename().string() << ": a function is not lowered to MIR:\n" << r.mir_text << "\n";
+      ++g_failures;
+    }
+    for (const char *backend : {"ast", "auto"}) {
+      for (const char *opt : {"-O0", "-O2"}) {
+        const std::string cmd = "\"" + ta + "\" test \"" + src.string() + "\" " + opt + " --backend=" + backend +
+                                " >/dev/null 2>&1";
+        if (std::system(cmd.c_str()) != 0) {
+          std::cerr << src.filename().string() << ": tests failed with --backend=" << backend << " " << opt << "\n";
+          ++g_failures;
+        }
+      }
+    }
+  }
+  if (n == 0) {
+    std::cerr << "no executable sources in " << dir.string() << "\n";
+    ++g_failures;
+  }
+}
+
+void expect_error(const std::string &src, const std::string &backend, const std::string &substr, int line) {
+  ta_comp::compile_options opts;
+  opts.backend = backend;
+  auto r = ta_comp::compile_source(src, opts);
+  if (r.ok() || r.error.find(substr) == std::string::npos) {
+    std::cerr << __FILE__ << ":" << line << " expected error containing '" << substr << "', got: "
+              << (r.ok() ? "success" : r.error) << "\n";
+    ++g_failures;
+  }
+}
+
+void test_backend_selection() {
+  const std::string subset = "fn f(a : i32) : i32 {\n  return a * 2;\n}\n";
+  for (const char *backend : {"ast", "mir", "auto"}) {
+    ta_comp::compile_options opts;
+    opts.backend = backend;
+    auto r = ta_comp::compile_source(subset, opts);
+    if (!r.ok()) {
+      std::cerr << __FILE__ << ":" << __LINE__ << " backend " << backend << " failed: " << r.error << "\n";
+      ++g_failures;
+    }
+  }
+  expect_error("fn greeting() : view(u8) {\n  return \"hi\";\n}\n", "mir",
+               "function 'greeting' is not supported: string literal", __LINE__);
+  expect_error(subset, "llvm", "unknown backend 'llvm'", __LINE__);
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
-  if (argc != 3) {
-    std::cerr << "usage: test_mir <fixtures/mir> <fixtures>\n";
+  if (argc != 4) {
+    std::cerr << "usage: test_mir <path/to/ta> <fixtures/mir> <fixtures>\n";
     return 2;
   }
-  test_golden(argv[1]);
-  test_corpus(argv[2]);
+  test_golden(argv[2]);
+  test_corpus(argv[3]);
+  test_exec(argv[1], fs::path(argv[2]) / "exec");
+  test_backend_selection();
   if (g_failures != 0) {
     std::cerr << g_failures << " failure(s)\n";
     return 1;

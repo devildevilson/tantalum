@@ -1,0 +1,50 @@
+// Places: fields, checked indexing, `this`, parameters passed by pointer, tuple and array
+// literals, views of arrays, method calls.
+
+class point {
+  x : i32 = 0
+  y : i32 = 0
+
+  fn sum(this : self) : i32 {
+    return this.x + y;
+  }
+
+  fn shift(this : mut self, d : i32) {
+    this.x += d;
+    y = y * 2;
+  }
+}
+
+fn moved(p : mut point, d : i32) : i32 {
+  p.shift(d);
+  return p.sum();
+}
+
+fn swap_pair(t : {i32, i64}) : {i64, i32} {
+  return {t.1, t.0};
+}
+
+fn pick(a : array(i32, 4), i : usize) : i32 {
+  return a[i];
+}
+
+fn fill(a : mut array(i32, 4), v : i32) {
+  for i := usize(0)..a.len {
+    a[i] = v + i32(i);
+  }
+}
+
+fn total(v : view(i32)) : i64 {
+  s : mut = i64(0);
+  for i := usize(0)..v.len {
+    s += i64(v[i]);
+  }
+  return s;
+}
+
+fn squares() : i64 {
+  a : mut array(i32, 4) = {1, 2, 3, 4};
+  fill(a, 10);
+  a[0] *= 3;
+  return total(a.view());
+}

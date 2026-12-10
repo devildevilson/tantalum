@@ -55,6 +55,7 @@ add_library(ta_compiler STATIC
   src/compiler.cpp
   src/mir/mir.cpp
   src/mir/mir_build.cpp
+  src/mir/mir_llvm.cpp
 )
 
 target_include_directories(ta_compiler

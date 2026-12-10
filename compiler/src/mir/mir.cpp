@@ -221,6 +221,23 @@ private:
       case rvalue_kind::cast:
         if (rv.ops.size() != 1) return fail(err, "cast needs one operand");
         return true;
+      case rvalue_kind::aggregate: {
+        const auto &t = sema_.types[rv.type_id];
+        if (t.kind == sem_type_kind::tuple_t || t.kind == sem_type_kind::class_t) {
+          if (rv.ops.size() != t.fields.size()) return fail(err, "aggregate " + t.name + ": field count");
+          for (size_t i = 0; i < rv.ops.size(); ++i) {
+            if (operand_type(b_, sema_, rv.ops[i]) != t.fields[i].type_id) {
+              return fail(err, "aggregate " + t.name + ": field " + std::to_string(i) + " type");
+            }
+          }
+        } else if (t.kind == sem_type_kind::array_t) {
+          if (rv.ops.size() != t.array_len) return fail(err, "aggregate " + t.name + ": element count");
+          for (const auto &o : rv.ops) {
+            if (operand_type(b_, sema_, o) != t.elem_type_id) return fail(err, "aggregate " + t.name + ": element type");
+          }
+        }
+        return true;
+      }
       case rvalue_kind::ref:
       case rvalue_kind::make_view:
       case rvalue_kind::len:
@@ -289,7 +306,11 @@ private:
             uint32_t at = operand_type(b_, sema_, t.args[i]);
             uint32_t pt = f.params[i].type_id;
             bool by_ptr = param_passed_by_ptr(f.params[i], sema_.types[pt], f.is_copy, f.export_abi == "C");
-            if (!by_ptr && at != pt) {
+            if (by_ptr && t.args[i].kind == operand_kind::constant) {
+              return fail(err, "call of " + f.source_name + ": argument " + std::to_string(i) +
+                               " is passed by pointer and must be a place");
+            }
+            if (at != pt) {
               return fail(err, "call of " + f.source_name + ": argument " + std::to_string(i) + " is " + tname(at) +
                                ", parameter is " + tname(pt));
             }
@@ -384,6 +405,7 @@ public:
     for (uint32_t i = 1; i <= b_.arg_count; ++i) {
       if (i > 1) os_ << ", ";
       os_ << "_" << i << " : " << tname(b_.locals[i].type_id);
+      if (b_.locals[i].is_ref_param) os_ << " [by pointer]";
     }
     os_ << ") : " << tname(b_.locals[0].type_id) << " {\n";
     for (size_t i = b_.arg_count + 1; i < b_.locals.size(); ++i) {
@@ -548,7 +570,21 @@ private:
           case callee_kind::intrinsic: os_ << "intrinsic #" << t.fn; break;
         }
         os_ << "(";
-        operands_str(t.args);
+        for (size_t i = 0; i < t.args.size(); ++i) {
+          if (i) os_ << ", ";
+          // An argument for a parameter passed by pointer is borrowed for the call.
+          if (t.ck == callee_kind::direct && i < sema_.functions[t.fn].params.size() &&
+              t.args[i].kind != operand_kind::constant) {
+            const auto &f = sema_.functions[t.fn];
+            const auto &p = f.params[i];
+            if (param_passed_by_ptr(p, sema_.types[p.type_id], f.is_copy, f.export_abi == "C")) {
+              os_ << (p.is_mut ? "ref mut " : "ref ");
+              place_str(t.args[i].p);
+              continue;
+            }
+          }
+          operand_str(t.args[i]);
+        }
         os_ << ") -> bb" << t.target;
         break;
       case terminator_kind::drop: os_ << "drop("; place_str(t.drop_place); os_ << ") -> bb" << t.target; break;

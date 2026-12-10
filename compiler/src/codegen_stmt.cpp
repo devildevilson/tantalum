@@ -51,46 +51,14 @@ bool llvm_emitter::emit_function_body(const sem_fn &sf) {
   for (size_t i = 0; i < sf.params.size(); ++i) {
     const auto &p = sf.params[i];
     const auto &pd = fabi.params[i];
-    if (pd.mode == abi_slot_desc::mode_t::ignore) {
-      LLVMValueRef slot = create_entry_alloca(p.type_id, p.name);
-      LLVMBuildStore(builder_, LLVMConstNull(llvm_types_[p.type_id]), slot);
-      register_owned_local(p.name, slot, p.type_id);
+    if (pd.mode == abi_slot_desc::mode_t::by_ptr) {
+      LLVMValueRef arg = LLVMGetParam(cur_llvm_fn_, pd.llvm_arg_idx);
+      scopes_.back().vars[p.is_this ? std::string("this") : p.name] = {arg, p.type_id, nullptr};
       continue;
     }
-    LLVMValueRef arg = LLVMGetParam(cur_llvm_fn_, pd.llvm_arg_idx);
-    if (p.is_this) {
-      scopes_.back().vars["this"] = {arg, p.type_id, nullptr};
-    } else if (pd.mode == abi_slot_desc::mode_t::by_ptr) {
-      scopes_.back().vars[p.name] = {arg, p.type_id, nullptr};
-    } else if (pd.mode == abi_slot_desc::mode_t::indirect_byval) {
-      LLVMValueRef slot = create_entry_alloca(p.type_id, p.name);
-      LLVMValueRef loaded = LLVMBuildLoad2(builder_, llvm_types_[p.type_id], arg, "byval.ld");
-      LLVMBuildStore(builder_, loaded, slot);
-      register_owned_local(p.name, slot, p.type_id);
-    } else if (pd.mode == abi_slot_desc::mode_t::coerced_single ||
-               pd.mode == abi_slot_desc::mode_t::coerced_pair) {
-      uint32_t sz = sema_.types[p.type_id].size;
-      uint32_t al = sema_.types[p.type_id].align ? sema_.types[p.type_id].align : 1u;
-      if (al < 8u) al = 8u;
-      LLVMValueRef raw = create_entry_alloca_type(
-          LLVMArrayType2(LLVMInt8TypeInContext(ctx_), sz < 16u ? 16u : sz), p.name + ".raw");
-      LLVMSetAlignment(raw, al);
-      LLVMBuildStore(builder_, arg, raw);
-      if (pd.mode == abi_slot_desc::mode_t::coerced_pair) {
-        LLVMValueRef arg1 = LLVMGetParam(cur_llvm_fn_, pd.llvm_arg_idx + 1u);
-        LLVMValueRef off8 = LLVMConstInt(LLVMInt64TypeInContext(ctx_), 8, 0);
-        LLVMValueRef p1 = LLVMBuildGEP2(builder_, LLVMInt8TypeInContext(ctx_), raw, &off8, 1, "arg.p1");
-        LLVMBuildStore(builder_, arg1, p1);
-      }
-      LLVMValueRef slot = create_entry_alloca(p.type_id, p.name);
-      LLVMValueRef val = LLVMBuildLoad2(builder_, llvm_types_[p.type_id], raw, "arg.unp");
-      LLVMBuildStore(builder_, val, slot);
-      register_owned_local(p.name, slot, p.type_id);
-    } else {
-      LLVMValueRef slot = create_entry_alloca(p.type_id, p.name);
-      LLVMBuildStore(builder_, arg, slot);
-      register_owned_local(p.name, slot, p.type_id);
-    }
+    LLVMValueRef slot = create_entry_alloca(p.type_id, p.name);
+    LLVMBuildStore(builder_, load_incoming_param(pd, p.type_id, p.name), slot);
+    register_owned_local(p.name, slot, p.type_id);
   }
 
   // For `ctor`: pre-initialize fields that have `default_expr` top-to-bottom before body
