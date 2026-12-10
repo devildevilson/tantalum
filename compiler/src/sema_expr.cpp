@@ -37,9 +37,30 @@ expr_info analyzer::check_expr(const expr *e, uint32_t expected_tid) {
           }
         }
       }
+      const bool negated = (negated_literal_ == e);
+      negated_literal_ = nullptr;
+      ct_int::kind lk{};
+      if (tid == tid_i32_ && expected_tid == UINT32_MAX &&
+          !ct_int::literal_fits(e->int_val, negated, {32, false})) {
+        // An untyped literal too large for the default i32 takes the first type that holds it.
+        tid = ct_int::literal_fits(e->int_val, negated, {64, false}) ? tid_i64_ : tid_u64_;
+      }
+      if (ct_int_kind_of(tid, lk) && !ct_int::literal_fits(e->int_val, negated, lk)) {
+        fail(e->loc, "integer literal " + std::string(negated ? "-" : "") + std::to_string(e->int_val) +
+                     " does not fit in " + res_.types[tid].name);
+        return ei;
+      }
       ei.type_id = tid;
-      ei.is_const_int = true;
-      ei.const_int = static_cast<int64_t>(e->int_val);
+      int64_t cv = 0;
+      if (ct_int_kind_of(tid, lk) &&
+          ct_int::from_wide(static_cast<ct_int::wide>(e->int_val), lk, cv) == ct_int::status::ok) {
+        ei.is_const_int = true;
+        ei.const_int = cv;
+      } else if (!ct_int_kind_of(tid, lk)) {
+        ei.is_const_int = true;
+        ei.const_int = static_cast<int64_t>(e->int_val);
+      }
+      // else: a 128-bit literal above INT64_MAX; code generation emits it from int_val
       return record_expr(e, ei);
     }
 
@@ -508,6 +529,12 @@ expr_info analyzer::check_expr(const expr *e, uint32_t expected_tid) {
         fail(e->loc, "move operation of type '" + res_.types[vtid].name + "' is deleted");
         return ei;
       }
+      if (!check_move_vs_pending_defers(vname, e->loc)) return ei;
+      {
+        std::string bound = alloc_bound_of(vname);
+        if (!bound.empty() && !bind_alloc_result(e, bound)) return ei;
+      }
+      if (!check_alloc_not_in_use(vname, e->loc, "move")) return ei;
       mark_var_moved(vname);
       ei.type_id = vtid;
       ei.resolved_symbol = vname;
@@ -748,7 +775,11 @@ expr_info analyzer::check_expr(const expr *e, uint32_t expected_tid) {
     }
 
     case expr_kind::unary: {
+      if (e->op == token_kind::minus && e->lhs && e->lhs->kind == expr_kind::int_lit) {
+        negated_literal_ = e->lhs.get();
+      }
       expr_info li = check_expr(e->lhs.get(), expected_tid);
+      negated_literal_ = nullptr;
       if (!ok()) return ei;
       uint32_t eff_ltid = strip_ref(li.type_id);
       if (res_.types[eff_ltid].kind == sem_type_kind::class_t) {
@@ -785,7 +816,14 @@ expr_info analyzer::check_expr(const expr *e, uint32_t expected_tid) {
           return ei;
         }
         ei.type_id = eff_ltid;
-        if (li.is_const_int) { ei.is_const_int = true; ei.const_int = -li.const_int; }
+        ct_int::kind nk{};
+        if (li.is_const_int && ct_int_kind_of(eff_ltid, nk)) {
+          int64_t v = 0;
+          if (ct_int::negate(li.const_int, nk, v) == ct_int::status::ok) {
+            ei.is_const_int = true;
+            ei.const_int = v;
+          }
+        }
         if (li.is_const_float) { ei.is_const_float = true; ei.const_float = -li.const_float; }
         return record_expr(e, ei);
       }
@@ -802,7 +840,13 @@ expr_info analyzer::check_expr(const expr *e, uint32_t expected_tid) {
         const auto &lt = res_.types[eff_ltid];
         if (is_int_type(lt.kind)) {
           ei.type_id = eff_ltid;
-          if (li.is_const_int) { ei.is_const_int = true; ei.const_int = ~li.const_int; }
+          ct_int::kind nk{};
+          int64_t v = 0;
+          if (li.is_const_int && ct_int_kind_of(eff_ltid, nk) &&
+              ct_int::bit_not(li.const_int, nk, v) == ct_int::status::ok) {
+            ei.is_const_int = true;
+            ei.const_int = v;
+          }
           return record_expr(e, ei);
         }
         if ((lt.kind == sem_type_kind::enum_t && lt.is_flags_enum) ||
@@ -1220,17 +1264,20 @@ expr_info analyzer::check_expr(const expr *e, uint32_t expected_tid) {
           return record_expr(e, ei);
         }
         ei.type_id = tid_bool_;
-        if (li.is_const_int && ri.is_const_int) {
+        ct_int::kind ck{};
+        if (li.is_const_int && ri.is_const_int && ct_int_kind_of(eff_ltid, ck)) {
           ei.is_const_bool = true;
+          ct_int::cmp c = ct_int::cmp::eq;
           switch (e->op) {
-            case token_kind::eq_eq:   ei.const_bool = li.const_int == ri.const_int; break;
-            case token_kind::bang_eq: ei.const_bool = li.const_int != ri.const_int; break;
-            case token_kind::lt:      ei.const_bool = li.const_int < ri.const_int; break;
-            case token_kind::lt_eq:   ei.const_bool = li.const_int <= ri.const_int; break;
-            case token_kind::gt:      ei.const_bool = li.const_int > ri.const_int; break;
-            case token_kind::gt_eq:   ei.const_bool = li.const_int >= ri.const_int; break;
+            case token_kind::eq_eq:   c = ct_int::cmp::eq; break;
+            case token_kind::bang_eq: c = ct_int::cmp::ne; break;
+            case token_kind::lt:      c = ct_int::cmp::lt; break;
+            case token_kind::lt_eq:   c = ct_int::cmp::le; break;
+            case token_kind::gt:      c = ct_int::cmp::gt; break;
+            case token_kind::gt_eq:   c = ct_int::cmp::ge; break;
             default: break;
           }
+          ei.const_bool = ct_int::compare(c, li.const_int, ri.const_int, ck);
         } else if (li.is_const_bool && ri.is_const_bool) {
           ei.is_const_bool = true;
           ei.const_bool = (e->op == token_kind::eq_eq) ? (li.const_bool == ri.const_bool)
@@ -1245,25 +1292,33 @@ expr_info analyzer::check_expr(const expr *e, uint32_t expected_tid) {
       }
       ei.type_id = eff_ltid;
       // Compile-time constant folding
-      if (li.is_const_int && ri.is_const_int) {
-        bool folded = true;
-        int64_t a = li.const_int, b = ri.const_int, v = 0;
+      ct_int::kind ak{};
+      if (li.is_const_int && ri.is_const_int && ct_int_kind_of(eff_ltid, ak)) {
+        bool known = true;
+        ct_int::op o = ct_int::op::add;
         switch (e->op) {
-          case token_kind::plus:    v = a + b; break;
-          case token_kind::minus:   v = a - b; break;
-          case token_kind::star:    v = a * b; break;
-          case token_kind::slash:   if (b != 0) v = a / b; else folded = false; break;
-          case token_kind::percent: if (b != 0) v = a % b; else folded = false; break;
-          case token_kind::amp:     v = a & b; break;
-          case token_kind::pipe:    v = a | b; break;
-          case token_kind::caret:   v = a ^ b; break;
-          case token_kind::shl:     v = a << b; break;
-          case token_kind::shr:     v = a >> b; break;
-          default: folded = false; break;
+          case token_kind::plus:    o = ct_int::op::add; break;
+          case token_kind::minus:   o = ct_int::op::sub; break;
+          case token_kind::star:    o = ct_int::op::mul; break;
+          case token_kind::slash:   o = ct_int::op::div; break;
+          case token_kind::percent: o = ct_int::op::rem; break;
+          case token_kind::amp:     o = ct_int::op::band; break;
+          case token_kind::pipe:    o = ct_int::op::bor; break;
+          case token_kind::caret:   o = ct_int::op::bxor; break;
+          case token_kind::shl:     o = ct_int::op::shl; break;
+          case token_kind::shr:     o = ct_int::op::shr; break;
+          default: known = false; break;
         }
-        if (folded) {
+        int64_t v = 0;
+        ct_int::status cs = known ? ct_int::binop(o, li.const_int, ri.const_int, ak, v)
+                                  : ct_int::status::not_representable;
+        if (cs == ct_int::status::ok) {
           ei.is_const_int = true;
           ei.const_int = v;
+        } else if (known && cs != ct_int::status::not_representable) {
+          // The same operation traps at run time: a constant expression that always traps is an error.
+          fail(e->loc, std::string(ct_int::message(cs)) + " (" + res_.types[eff_ltid].name + ")");
+          return ei;
         }
       } else if (li.is_const_float && ri.is_const_float) {
         ei.is_const_float = true;
@@ -1967,6 +2022,10 @@ expr_info analyzer::check_expr(const expr *e, uint32_t expected_tid) {
               fail(e->loc, ".clone() takes no arguments");
               return ei;
             }
+            if (e->lhs->lhs->kind == expr_kind::ident) {
+              std::string a = alloc_bound_of(e->lhs->lhs->text);
+              if (!a.empty() && !bind_alloc_result(e, a)) return ei;
+            }
             ei.type_id = obj_i.type_id;
             ei.builtin = expr_builtin_op::shared_clone;
             ei.target_elem_tid = elem_tid;
@@ -2076,11 +2135,16 @@ expr_info analyzer::check_expr(const expr *e, uint32_t expected_tid) {
         }
         // Borrow-checker: calling method on receiver checks conflict + same-call aliasing!
         std::vector<call_borrow_access> macc;
+        std::vector<call_effect_arg> meffects;
         {
           std::string rvar, rfld;
           if (extract_direct_lvalue_path(e->lhs->lhs.get(), rvar, rfld)) {
             if (!check_borrow_conflict(e->loc, rvar, rfld, sm.params[0].is_mut)) return ei;
             macc.push_back({rvar, rfld, sm.params[0].is_mut});
+          }
+          auto rit = res_.fn_expr_info[cur_fn_sym_].find(e->lhs->lhs.get());
+          if (rit != res_.fn_expr_info[cur_fn_sym_].end()) {
+            meffects.push_back({e->lhs->lhs.get(), strip_ref(rit->second.type_id), true, sm.params[0].is_mut});
           }
         }
         std::vector<expanded_call_arg> eargs;
@@ -2126,6 +2190,7 @@ expr_info analyzer::check_expr(const expr *e, uint32_t expected_tid) {
                 return ei;
               }
               if (pmut && !check_lvalue_mutable(ea.ast_expr)) return ei;
+              if ((pmut || want_rm) && !check_narrowed_mut_arg(ea.ast_expr, pt)) return ei;
               if (!by_ptr) {
                 if (!prepare_assignment_coercion(ea.ast_expr, ai.type_id, pt)) return ei;
               }
@@ -2136,6 +2201,9 @@ expr_info analyzer::check_expr(const expr *e, uint32_t expected_tid) {
                   macc.push_back({avar, afld, pmut || want_rm});
                 }
               }
+              meffects.push_back({ea.ast_expr, pt, by_ptr,
+                                  pmut || want_rm ||
+                                      (res_.types[pt].kind == sem_type_kind::view_t && res_.types[pt].is_mut_view)});
               call_srcs.push_back({call_arg_source::kind_t::expr_arg, ea.elem_idx, 0,
                                    ai.type_id, nullptr, by_ptr});
               ei.runtime_arg_indices.push_back(ea.elem_idx);
@@ -2159,6 +2227,11 @@ expr_info analyzer::check_expr(const expr *e, uint32_t expected_tid) {
           }
         }
         if (!check_call_aliasing(e->loc, macc)) return ei;
+        if (!check_call_borrow_effects(e->loc, meffects, macc)) return ei;
+        {
+          std::string ra = call_result_alloc(meffects, sm.ret_type_id);
+          if (!ra.empty() && !bind_alloc_result(e, ra)) return ei;
+        }
         if (used_spread || used_default) {
           ei.call_args = std::move(call_srcs);
         }
@@ -2386,6 +2459,13 @@ expr_info analyzer::check_expr(const expr *e, uint32_t expected_tid) {
         }
         bool prev_mlc = in_mut_lvalue_ctx_;
         in_mut_lvalue_ctx_ = true;
+        for (const auto &se : e->elems) {
+          std::string rv, rf;
+          if (extract_direct_lvalue_path(se.get(), rv, rf) &&
+              (!check_not_alloc_bound(rv, se->loc, "swap") || (rf.empty() && !check_alloc_not_in_use(rv, se->loc, "swap")))) {
+            return ei;
+          }
+        }
         bool m0 = check_lvalue_mutable(e->elems[0].get());
         bool m1 = m0 && check_lvalue_mutable(e->elems[1].get());
         if (!m1) { in_mut_lvalue_ctx_ = prev_mlc; return ei; }
@@ -2417,6 +2497,21 @@ expr_info analyzer::check_expr(const expr *e, uint32_t expected_tid) {
             sacc.push_back({r1, f1, true});
           }
           if (!check_call_aliasing(e->loc, sacc)) return ei;
+        }
+        if (res_.types[eff_a].contains_ref) {
+          // Each side now holds what the other one borrowed.
+          auto decl_of = [&](const expr *x, uint32_t fallback) {
+            if (x->kind == expr_kind::ident) {
+              if (var_binding *vb = lookup_var(x->text)) return vb->type_id;
+            }
+            return fallback;
+          };
+          auto b0 = extract_expr_borrows(e->elems[0].get(), false, false);
+          auto b1 = extract_expr_borrows(e->elems[1].get(), false, false);
+          if (!check_borrow_store(e->loc, e->elems[0].get(), decl_of(e->elems[0].get(), ai.type_id), b1, true) ||
+              !check_borrow_store(e->loc, e->elems[1].get(), decl_of(e->elems[1].get(), bi.type_id), b0, true)) {
+            return ei;
+          }
         }
         ei.type_id = tid_unit_;
         ei.builtin = expr_builtin_op::swap_op;
@@ -2645,6 +2740,7 @@ expr_info analyzer::check_expr(const expr *e, uint32_t expected_tid) {
         if (!ok()) return ei;
         if (!with_alloc_stack_.empty()) {
           const auto &wa = with_alloc_stack_.back();
+          if (!wa.local_alloc.empty() && !bind_alloc_result(e, wa.local_alloc)) return ei;
           ei.uses_with_alloc = true;
           ei.with_alloc_tid = wa.tid;
           ei.with_alloc_ret_tid = wa.ret_tid;
@@ -2681,7 +2777,14 @@ expr_info analyzer::check_expr(const expr *e, uint32_t expected_tid) {
           fail(e->loc, "explicit cast '" + cname + "(...)' requires 1 argument");
           return ei;
         }
-        expr_info ai = check_expr(e->elems[0].get(), UINT32_MAX);
+        // An integer literal argument takes the target type directly (and is range-checked
+        // against it): `u64(18446744073709551615)`, `i8(-128)`.
+        const expr *arg0 = e->elems[0].get();
+        const bool lit_arg = arg0->kind == expr_kind::int_lit ||
+                             (arg0->kind == expr_kind::unary && arg0->op == token_kind::minus && arg0->lhs &&
+                              arg0->lhs->kind == expr_kind::int_lit);
+        const bool int_target = is_int_type(res_.types[cast_tid].kind) || is_char_type(res_.types[cast_tid].kind);
+        expr_info ai = check_expr(arg0, (lit_arg && int_target) ? cast_tid : UINT32_MAX);
         if (!ok()) return ei;
         const auto &src_t = res_.types[strip_ref(ai.type_id)];
         bool ok_src = is_numeric_type(src_t.kind) ||
@@ -2700,18 +2803,17 @@ expr_info analyzer::check_expr(const expr *e, uint32_t expected_tid) {
                                 is_char_type(res_.types[ei.type_id].kind) ||
                                 res_.types[ei.type_id].kind == sem_type_kind::enum_t ||
                                 res_.types[ei.type_id].kind == sem_type_kind::flags_t)) {
-          ei.is_const_int = true;
-          ei.const_int = ai.const_int;
-          // CT == RT: integer narrowing casts truncate / wrap exactly like the runtime `trunc`
-          sem_type_kind dk = res_.types[ei.type_id].kind;
-          if (dk == sem_type_kind::enum_t || dk == sem_type_kind::flags_t) {
-            dk = res_.types[res_.types[ei.type_id].underlying_tid].kind;
-          }
-          if (dk == sem_type_kind::c8) dk = sem_type_kind::u8;
-          else if (dk == sem_type_kind::c16) dk = sem_type_kind::u16;
-          else if (dk == sem_type_kind::c32) dk = sem_type_kind::u32;
-          if (is_int_type(dk)) {
-            ei.const_int = wrap_ct_int(static_cast<uint64_t>(ai.const_int), dk);
+          // CT == RT: integer casts truncate / sign- / zero-extend exactly like the runtime
+          ct_int::kind sk{}, dk{};
+          int64_t v = ai.const_int;
+          if (ct_int_kind_of(ai.type_id, sk) && ct_int_kind_of(ei.type_id, dk)) {
+            if (ct_int::convert(ai.const_int, sk, dk, v) == ct_int::status::ok) {
+              ei.is_const_int = true;
+              ei.const_int = v;
+            }
+          } else {
+            ei.is_const_int = true;
+            ei.const_int = ai.const_int;
           }
         } else if (ai.is_const_int && is_float_type(res_.types[ei.type_id].kind)) {
           ei.is_const_float = true;

@@ -4,6 +4,7 @@
 #pragma once
 
 #include "sema.hpp"
+#include "ct_int.hpp"
 
 #include "ta/format_v0.h"
 #include "ta_runtime/format.h"
@@ -99,6 +100,10 @@ struct var_binding {
   std::vector<borrow_origin> borrows;
   bool is_narrow_alias = false;
   std::string narrow_origin_name;
+  // Owner (`unique`/`shared`) whose memory belongs to the local/parameter allocator variable
+  // named here (allocated inside `with allocator = ...`, or returned by a call that was given
+  // that allocator): it must not outlive the allocator.
+  std::string alloc_bound_to;
 };
 
 inline var_binding make_var_binding(uint32_t tid, bool is_mut = false, bool is_borrow_param = false,
@@ -369,6 +374,43 @@ private:
   };
 
   std::vector<stmt_frame> remaining_stmts_stack_;
+  // While a condition / match subject is checked, the bodies of that statement still run later:
+  // borrows used there are live at the condition.
+  struct pending_bodies_guard {
+    std::vector<stmt_frame> &stack;
+    size_t saved;
+    pending_bodies_guard(std::vector<stmt_frame> &st, uint32_t depth,
+                         std::initializer_list<const std::vector<stmt_ptr> *> bodies)
+        : stack(st), saved(st.size()) {
+      for (const auto *b : bodies) {
+        if (b && !b->empty()) stack.push_back(stmt_frame{b, 0, false, depth, nullptr});
+      }
+    }
+    void add(const std::vector<stmt_ptr> *b, uint32_t depth) {
+      if (b && !b->empty()) stack.push_back(stmt_frame{b, 0, false, depth, nullptr});
+    }
+    ~pending_bodies_guard() { stack.resize(saved); }
+  };
+  // A narrowed variable (`if v is T`) passed where the whole variant may be written.
+  bool check_narrowed_mut_arg(const expr *arg, uint32_t param_tid);
+  // Borrows of a value of `e` stored as `target_tid`: a `ref` made from an lvalue also borrows
+  // the lvalue's own storage, not just the references inside it.
+  std::vector<borrow_origin> borrows_for(const expr *e, uint32_t target_tid, bool as_mut, bool excl);
+
+  // Back edge of a loop: a variable that lives across iterations must not still be moved when
+  // control returns to the loop head (end of the body or `continue`), unless it already was.
+  using moved_snapshot = std::vector<std::unordered_map<std::string, bool>>;
+  struct loop_move_ctx {
+    moved_snapshot entry;
+    std::string iter_var;   // per-iteration loop variable (fresh binding each iteration)
+    size_t iter_scope = 0;
+  };
+  std::vector<loop_move_ctx> loop_move_stack_;
+  std::string next_loop_iter_var_;
+  bool check_loop_back_edge(const loop_move_ctx &ctx, source_loc loc);
+  // A loop condition / step runs on every iteration: it must not move an outer variable.
+  bool check_no_new_moves(const moved_snapshot &before, source_loc loc, const char *what);
+  bool check_move_vs_pending_defers(const std::string &vname, source_loc loc);
 
   std::vector<const stmt *> active_defers_;
 
@@ -377,9 +419,23 @@ private:
     uint32_t ret_tid = 0;
     std::string alloc_sym;
     std::string free_sym;
+    std::string local_alloc; // root variable of a local/parameter allocator ("" for a static)
   };
 
   std::vector<active_with_alloc> with_alloc_stack_;
+  // The one expression that may yield an allocator-bound owner: the initializer of the variable
+  // being declared, or the operand of `return` (`alloc_slot_is_return_`). A declaration learns the
+  // allocator through `alloc_init_bound_`.
+  const expr *alloc_init_slot_ = nullptr;
+  bool alloc_slot_is_return_ = false;
+  std::string alloc_init_bound_;
+  std::string alloc_bound_of(const std::string &name) const;
+  bool check_not_alloc_bound(const std::string &name, source_loc loc, const char *what);
+  // `e` yields an owner bound to allocator variable `alloc_root`.
+  bool bind_alloc_result(const expr *e, const std::string &alloc_root);
+  // Replacing or moving allocator variable `name` while owners allocated from it are alive
+  // would leave their deleters pointing at a destroyed / moved allocator.
+  bool check_alloc_not_in_use(const std::string &name, source_loc loc, const char *what);
 
   std::vector<std::unordered_map<std::string, var_binding>> scopes_;
 
@@ -422,7 +478,6 @@ private:
     std::vector<overload_arg_rank> arg_ranks;
   };
 
-  using moved_snapshot = std::vector<std::unordered_map<std::string, bool>>;
 
   struct call_borrow_access {
     std::string root_var;
@@ -557,7 +612,17 @@ private:
                             ct_eval_val &out);
   static uint32_t ct_int_bit_width(sem_type_kind k);
   static int64_t wrap_ct_int(uint64_t u, sem_type_kind k);
+  // Width and signedness of an integer-like type (enum/flags via the underlying type,
+  // c8/c16/c32 as unsigned); false if `tid` is not integer-like.
+  bool ct_int_kind_of(uint32_t tid, ct_int::kind &out) const;
+  // Pending unary `-` applied directly to this literal (lets `-128` fit i8).
+  const expr *negated_literal_ = nullptr;
   bool eval_ct_expr(const expr *e, ct_env &env, ct_eval_val &out);
+  // Integer operation of the const fn interpreter with runtime semantics (wrap / trap -> error).
+  bool ct_eval_int_op(token_kind op, const ct_eval_val &l, ct_eval_val r, source_loc loc, ct_eval_val &out);
+  // Value-preserving retype of an integer const fn value (implicit conversion); fails if the
+  // value does not fit `dst`.
+  bool ct_eval_int_retype(ct_eval_val &v, uint32_t dst, source_loc loc);
   bool eval_ct_block(const std::vector<stmt_ptr> &stmts, ct_env &env);
   bool eval_ct_stmt(const stmt *s, ct_env &env);
   bool eval_const_fn(const fn_decl &fn, const std::vector<ct_eval_val> &args,
@@ -587,6 +652,10 @@ private:
   void restore_moved(const moved_snapshot &snap);
   void merge_moved_or(const moved_snapshot &a, const moved_snapshot &b);
   static bool block_always_exits(const std::vector<stmt_ptr> &stmts);
+  // True if control can never reach the end of `stmts`: every path returns or loops forever.
+  // Uses the branch chosen by `if const` and match exhaustiveness recorded while checking.
+  bool block_always_returns(const std::vector<stmt_ptr> &stmts) const;
+  bool stmt_always_returns(const stmt *s) const;
   var_binding *lookup_var(const std::string &name);
   bool check_class_field_defaults(uint32_t tid);
   int match_custom_ctor(const sem_type &ct, const std::vector<expr_ptr> &elems,
@@ -626,6 +695,26 @@ private:
                              const std::string &ignore_var = "",
                              const std::string &ignore_var2 = "");
   bool check_call_aliasing(source_loc loc, const std::vector<call_borrow_access> &acc);
+  // Storing a value that carries `rhs` borrows into the lvalue `dst` (whose declared type is
+  // `dst_decl_tid`): every origin must outlive the destination and must not conflict with live
+  // borrows; the destination's root variable then holds the origins (`replace` for a plain
+  // assignment, appended for a possible store by a callee).
+  bool check_borrow_store(source_loc loc, const expr *dst, uint32_t dst_decl_tid,
+                          std::vector<borrow_origin> rhs, bool replace);
+  struct call_effect_arg {
+    const expr *arg = nullptr;  // nullptr: default argument / spread (not tracked)
+    uint32_t param_tid = 0;
+    bool by_ptr = false;        // the argument's address is passed
+    bool writable = false;      // the callee may write through it
+  };
+  // Side effects of a call on borrows: arguments that carry borrows join the same-call aliasing
+  // check, and anything the callee can reach from one argument may be stored into another
+  // writable argument whose target holds references.
+  bool check_call_borrow_effects(source_loc loc, const std::vector<call_effect_arg> &args,
+                                 std::vector<call_borrow_access> &acc);
+  // Allocator variable a call result is bound to: the root of a `mut` argument of an allocator
+  // class (one with allocate/free), when the result owns memory ("" otherwise).
+  std::string call_result_alloc(const std::vector<call_effect_arg> &args, uint32_t result_tid);
   bool check_lvalue_mutable(const expr *e);
   expr_info record_expr(const expr *e, const expr_info &ei);
   expr_info check_expr(const expr *e, uint32_t expected_tid);

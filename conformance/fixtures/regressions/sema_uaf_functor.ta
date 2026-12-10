@@ -1,0 +1,21 @@
+// SPDX-FileCopyrightText: 2026 Tantalum Project Contributors
+// SPDX-License-Identifier: Apache-2.0
+//
+// Regression: heap-use-after-free in sema when a
+// `const sem_type &` outlived intern_*_type(). Padding classes force the type table to grow.
+// Meaningful under AddressSanitizer; must compile cleanly.
+module sw
+class pad0 { x : i32 = 0 }
+class pad1 { x : i32 = 0 }
+class pad2 { x : i32 = 0 }
+class pad3 { x : i32 = 0 }
+class pad4 { x : i32 = 0 }
+class pad5 { x : i32 = 0 }
+class pad6 { x : i32 = 0 }
+class pad7 { x : i32 = 0 }
+class fx { k : i32 = 0
+  fn operator()(this : self, n : usize) : usize { return n } }
+fn f() : usize {
+  c : fx = {}
+  return c(ta::sizeof({u8, u16, u64, i8}))
+}

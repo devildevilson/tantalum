@@ -8,6 +8,7 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <ctype.h>
 #include <string.h>
 #include <zstd.h>
 
@@ -79,13 +80,65 @@ static bool has_suffix(const char *s, const char *suf) {
     return sl >= sufl && strcmp(s + sl - sufl, suf) == 0;
 }
 
+/* Case-insensitive substring search (ASCII). */
+static bool contains_ci(const char *s, const char *needle) {
+    size_t nl = strlen(needle);
+    for (; *s; ++s) {
+        size_t k = 0;
+        while (k < nl && s[k] &&
+               tolower((unsigned char)s[k]) == tolower((unsigned char)needle[k])) ++k;
+        if (k == nl) return true;
+    }
+    return false;
+}
+
+/* spec/00 §5: <logical_family> and <name> are [a-z0-9][a-z0-9._-]* without "--". */
+static bool pkg_ident_ok(const char *s, size_t n) {
+    if (n == 0) return false;
+    if (!((s[0] >= 'a' && s[0] <= 'z') || (s[0] >= '0' && s[0] <= '9'))) return false;
+    for (size_t i = 0; i < n; ++i) {
+        char c = s[i];
+        bool ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-';
+        if (!ok) return false;
+        if (c == '-' && i + 1 < n && s[i + 1] == '-') return false;
+    }
+    return true;
+}
+
+static bool is_hex64_lower(const char *s, size_t n) {
+    if (n != 64u) return false;
+    for (size_t i = 0; i < n; ++i) {
+        char c = s[i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+    }
+    return true;
+}
+
+/* spec/00 §5: <version_tag> is [A-Za-z0-9._+-]+ and is never exactly 64 lowercase hex chars. */
+static bool pkg_version_tag_ok(const char *s, size_t n) {
+    if (n == 0 || is_hex64_lower(s, n)) return false;
+    for (size_t i = 0; i < n; ++i) {
+        char c = s[i];
+        bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+                  c == '.' || c == '_' || c == '+' || c == '-';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+/* A dependency <ref> is either a 64-hex revision hash or a version tag. */
+static bool pkg_ref_ok(const char *s, size_t n) {
+    return is_hex64_lower(s, n) || pkg_version_tag_ok(s, n);
+}
+
 uint8_t ta_pkg_classify_path(const char *path) {
     if (!path || path[0] == '\0' || path[0] == '/') return 0;
     size_t len = strlen(path);
     if (len > 255u || path[len - 1] == '/') return 0;
 
-    /* Forbid secret keys anywhere in a .tapkg */
-    if (has_suffix(path, ".tasec")) return 0;
+    /* Forbid secret keys anywhere in a .tapkg, including case variants and backups
+     * (`x.TASEC`, `x.tasec~`, `x.tasec.bak`). */
+    if (contains_ci(path, ".tasec")) return 0;
 
     /* Validate path segments: no \, no empty //, no . or .., no control chars */
     size_t seg_start = 0;
@@ -110,7 +163,11 @@ uint8_t ta_pkg_classify_path(const char *path) {
     if (strncmp(path, "lib/", 4) == 0) return TA_PKG_ROLE_LIB;
     if (strncmp(path, "bin/", 4) == 0) return TA_PKG_ROLE_BIN;
     if (strncmp(path, "dbg/", 4) == 0) return TA_PKG_ROLE_DBG;
-    if (strncmp(path, "key/", 4) == 0) return TA_PKG_ROLE_KEY;
+    if (strncmp(path, "key/", 4) == 0) {
+        /* spec/03 §2: key/ holds only public keys and trust documents. */
+        if (!has_suffix(path, ".takey") && !has_suffix(path, ".tatrust")) return 0;
+        return TA_PKG_ROLE_KEY;
+    }
     return 0;
 }
 
@@ -211,6 +268,16 @@ ta_status_t ta_parse_pkg_manifest(const uint8_t *data, size_t len,
         h->version_tag_str == 0 || h->version_tag_str >= h->string_count) {
         st = TA_ERR_INVALID_INDEX; goto fail;
     }
+    {
+        ta_str_slice_t fam, nm, ver;
+        ta_strpool_get(&out_view->strings, h->family_str, &fam);
+        ta_strpool_get(&out_view->strings, h->name_str, &nm);
+        ta_strpool_get(&out_view->strings, h->version_tag_str, &ver);
+        if (!pkg_ident_ok(fam.ptr, fam.len) || !pkg_ident_ok(nm.ptr, nm.len) ||
+            !pkg_version_tag_ok(ver.ptr, ver.len)) {
+            st = TA_ERR_PKG_FORMAT; goto fail;
+        }
+    }
 
     for (uint32_t i = 0; i < h->file_count; ++i) {
         uint32_t ps = out_view->files[i].path_str;
@@ -234,6 +301,14 @@ ta_status_t ta_parse_pkg_manifest(const uint8_t *data, size_t len,
             out_view->deps[i].name_str == 0 || out_view->deps[i].name_str >= h->string_count ||
             out_view->deps[i].ref_str == 0 || out_view->deps[i].ref_str >= h->string_count) {
             st = TA_ERR_INVALID_INDEX; goto fail;
+        }
+        ta_str_slice_t fam, nm, rf;
+        ta_strpool_get(&out_view->strings, out_view->deps[i].family_str, &fam);
+        ta_strpool_get(&out_view->strings, out_view->deps[i].name_str, &nm);
+        ta_strpool_get(&out_view->strings, out_view->deps[i].ref_str, &rf);
+        if (!pkg_ident_ok(fam.ptr, fam.len) || !pkg_ident_ok(nm.ptr, nm.len) ||
+            !pkg_ref_ok(rf.ptr, rf.len)) {
+            st = TA_ERR_PKG_FORMAT; goto fail;
         }
     }
 
@@ -387,6 +462,11 @@ ta_status_t ta_pkg_build(const ta_pkg_build_input_t *in,
         !in->name || !in->name[0] || !in->version_tag || !in->version_tag[0]) {
         return TA_ERR_INVALID_ARG;
     }
+    if (!pkg_ident_ok(in->family, strlen(in->family)) ||
+        !pkg_ident_ok(in->name, strlen(in->name)) ||
+        !pkg_version_tag_ok(in->version_tag, strlen(in->version_tag))) {
+        return TA_ERR_PKG_FORMAT;
+    }
     if ((in->file_count > 0 && !in->files) || (in->dep_count > 0 && !in->deps)) {
         return TA_ERR_INVALID_ARG;
     }
@@ -429,6 +509,11 @@ ta_status_t ta_pkg_build(const ta_pkg_build_input_t *in,
     for (uint32_t i = 0; i < in->dep_count; ++i) {
         if (!in->deps[i].family || !in->deps[i].name || !in->deps[i].ref) {
             st = TA_ERR_INVALID_ARG; goto fail;
+        }
+        if (!pkg_ident_ok(in->deps[i].family, strlen(in->deps[i].family)) ||
+            !pkg_ident_ok(in->deps[i].name, strlen(in->deps[i].name)) ||
+            !pkg_ref_ok(in->deps[i].ref, strlen(in->deps[i].ref))) {
+            st = TA_ERR_PKG_FORMAT; goto fail;
         }
         strs[scnt++] = in->deps[i].family;
         strs[scnt++] = in->deps[i].name;

@@ -1,0 +1,69 @@
+// SPDX-FileCopyrightText: 2026 Tantalum Project Contributors
+// SPDX-License-Identifier: Apache-2.0
+//
+// Value-returning functions whose every path returns, in all the shapes the check accepts.
+
+module returns_all_paths
+
+enum color : u8 { red = 1, green, blue }
+
+fn by_if_else(c : i32) : i32 {
+  if c > 0 { return 1 } else { return 2 }
+}
+
+fn by_nested(c : i32) : i32 {
+  if c > 10 {
+    if c > 20 { return 3 } else { return 2 }
+  } else {
+    do { return 1 }
+  }
+}
+
+fn by_enum_match(c : color) : i32 {
+  match c {
+    color::red { return 1 }
+    color::green { return 2 }
+    color::blue { return 3 }
+  }
+}
+
+fn by_int_match_else(c : i32) : i32 {
+  match c {
+    1 { return 10 }
+    else { return 0 }
+  }
+}
+
+fn by_infinite_loop(c : i32) : i32 {
+  i : mut i32 = 0
+  while true {
+    i += 1
+    if i > c { return i }
+  }
+}
+
+fn by_const_if() : i32 {
+  if const ta::sizeof(i32) == 4 { return 4 }
+}
+
+fn first_positive(v : view(i32)) : i32 {
+  for x := v {
+    if x > 0 { return x }
+  }
+  return -1
+}
+
+test "every path returns" {
+  assert(by_if_else(1) == 1)
+  assert(by_if_else(0) == 2)
+  assert(by_nested(30) == 3)
+  assert(by_nested(15) == 2)
+  assert(by_nested(1) == 1)
+  assert(by_enum_match(color::green) == 2)
+  assert(by_int_match_else(1) == 10)
+  assert(by_int_match_else(7) == 0)
+  assert(by_infinite_loop(3) == 4)
+  assert(by_const_if() == 4)
+  a : array(i32, 3) = {-1, 0, 5}
+  assert(first_positive(a.view()) == 5)
+}

@@ -10,6 +10,7 @@
 
 #include <array>
 #include <cstdint>
+#include <deque>
 #include <set>
 #include <string>
 #include <unordered_map>
@@ -465,7 +466,10 @@ struct stmt_info {
 
 struct sema_result {
   std::string module_name;
-  std::vector<sem_type> types;
+  // std::deque: push_back never invalidates references to existing elements.
+  // The analyzer holds `const sem_type &` across intern_*_type() calls in many places;
+  // with std::vector a reallocation turned those into heap-use-after-free.
+  std::deque<sem_type> types;
   std::vector<sem_iface> ifaces;
   std::vector<sem_witness> witnesses;
   std::vector<sem_fn> functions;

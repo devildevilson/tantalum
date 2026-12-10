@@ -131,8 +131,15 @@ bool llvm_emitter::emit_function_body(const sem_fn &sf) {
       emit_ret_merging_drop_err(nullptr, sf.ret_type_id);
     } else if (sema_.types[sf.ret_type_id].kind == sem_type_kind::unit) {
       LLVMBuildRetVoid(builder_);
-    } else {
+    } else if (sema_.types[sf.ret_type_id].kind == sem_type_kind::error_t) {
+      // `: error` functions may fall off the end: that is success (null error)
       emit_ret_merging_drop_err(LLVMConstNull(llvm_types_[sf.ret_type_id]), sf.ret_type_id);
+    } else {
+      // Sema proves every path of a value-returning function returns; whatever is left here
+      // (e.g. the exit of `while true`) is unreachable, and must never yield a zero/null value.
+      LLVMTypeRef trap_ty = LLVMFunctionType(LLVMVoidTypeInContext(ctx_), nullptr, 0, 0);
+      LLVMBuildCall2(builder_, trap_ty, get_trap_fn(), nullptr, 0, "");
+      LLVMBuildUnreachable(builder_);
     }
   }
   return true;

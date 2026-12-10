@@ -1,0 +1,275 @@
+// SPDX-FileCopyrightText: 2026 Tantalum Project Contributors
+// SPDX-License-Identifier: Apache-2.0
+//
+// Compiler correctness regressions:
+//   - a value-returning function must return on every path (no implicit zero / null `ref`);
+//   - CT == RT integer arithmetic: folding and `const fn` wrap to the type's width exactly like
+//     run time, operations that trap at run time are compile errors in constant expressions,
+//     and literals must fit their type;
+//   - a `move` inside a loop must not leave an outer variable moved when control returns to the
+//     loop head (end of body, `continue`, loop condition, C-style step), and a variable used by
+//     a pending `defer` cannot be moved;
+//   - borrows cannot outlive their owner through call side effects, `swap`, destructuring,
+//     by-reference lambda captures, statics, types first built inside a body, or owners
+//     allocated by a local arena; one call cannot get a mutable and a shared view of the same
+//     object; a narrowed variant cannot be retyped through a `ref mut` alias or a `mut` call.
+//
+// Usage: test_compiler_regressions <path/to/ta> <fixtures/regressions>
+
+#include "ta_compiler/compiler.hpp"
+
+#include <cstdlib>
+#include <filesystem>
+#include <iostream>
+#include <string>
+
+namespace fs = std::filesystem;
+
+namespace {
+
+int g_failures = 0;
+
+void expect_compile_fail(const std::string &src, const std::string &substr, int line) {
+  ta_comp::compile_options opts;
+  auto r = ta_comp::compile_source(src, opts);
+  if (r.ok()) {
+    std::cerr << __FILE__ << ":" << line << " expected compile failure containing '" << substr
+              << "', but compilation succeeded\n";
+    ++g_failures;
+    return;
+  }
+  if (r.error.find(substr) == std::string::npos) {
+    std::cerr << __FILE__ << ":" << line << " expected error containing '" << substr << "', got: " << r.error
+              << "\n";
+    ++g_failures;
+  }
+}
+
+// Runs the fixture's `test` blocks with `ta test` at -O0 and -O2.
+void expect_fixture_tests_pass(const std::string &ta, const fs::path &fixture, int line) {
+  for (const char *opt : {"-O0", "-O2"}) {
+    const std::string cmd = "\"" + ta + "\" test \"" + fixture.string() + "\" " + opt + " >/dev/null 2>&1";
+    if (std::system(cmd.c_str()) != 0) {
+      std::cerr << __FILE__ << ":" << line << " tests of " << fixture.filename().string() << " failed at "
+                << opt << "\n";
+      ++g_failures;
+    }
+  }
+}
+
+void test_missing_return(const std::string &ta, const fs::path &fixtures) {
+  const std::string msg = "does not return a value on every path";
+  expect_compile_fail("module m\nfn f(c : i32) : i32 {\n  if c > 0 { return 1 }\n}\n", msg, __LINE__);
+  expect_compile_fail("module m\nfn f(c : i32, r : ref i32) : ref i32 {\n  if c > 0 { return r }\n}\n", msg,
+                      __LINE__);
+  expect_compile_fail("module m\nfn f(c : i32) : view(u8) {\n  if c > 0 { return {} }\n}\n", msg, __LINE__);
+  expect_compile_fail("module m\nfn f(c : i32) : i32 {\n  while c > 0 { return 1 }\n}\n", msg, __LINE__);
+  expect_compile_fail("module m\nfn f(c : i32) : i32 {\n  while true { if c > 0 { break }\n    return 1 }\n}\n",
+                      msg, __LINE__);
+  expect_compile_fail("module m\nfn f(c : bool) : i32 {\n  match c {\n    true { return 1 }\n  }\n}\n", msg,
+                      __LINE__);
+  expect_compile_fail("module m\nfn f(c : i32) : i32 {\n  match c {\n    1 { return 1 }\n    2 { return 2 }\n  }\n}\n",
+                      msg, __LINE__);
+  expect_compile_fail("module m\nfn f(n : i32) : i32 {\n  for i := 0..n { return i }\n}\n", msg, __LINE__);
+  expect_compile_fail("module m\nfn f() : i32 {\n  if const ta::sizeof(i32) == 8 { return 8 }\n}\n", msg, __LINE__);
+  expect_compile_fail("module m\nclass c { v : i32 = 3 }\nfn f(x : i32) : c {\n  if x > 0 { return {} }\n}\n", msg,
+                      __LINE__);
+  expect_fixture_tests_pass(ta, fixtures / "returns_all_paths.ta", __LINE__);
+}
+
+void test_const_arithmetic(const std::string &ta, const fs::path &fixtures) {
+  auto fn_body = [](const std::string &body) { return "module m\nfn f() : i64 {\n  " + body + "\n}\n"; };
+  expect_compile_fail(fn_body("return i64(-9223372036854775807 - 1) / i64(-1)"), "signed division overflow",
+                      __LINE__);
+  expect_compile_fail(fn_body("return i64(i32(-2147483647 - 1) % i32(-1))"), "signed division overflow", __LINE__);
+  expect_compile_fail(fn_body("return i64(7) / i64(0)"), "division by zero", __LINE__);
+  expect_compile_fail(fn_body("return i64(i32(1) << i32(40))"), "shift count out of range", __LINE__);
+  expect_compile_fail(fn_body("return i64(i32(1) >> i32(-1))"), "shift count out of range", __LINE__);
+  expect_compile_fail(fn_body("x : u8 = 256\n  return i64(x)"), "does not fit in u8", __LINE__);
+  expect_compile_fail(fn_body("x : i32 = 3000000000\n  return i64(x)"), "does not fit in i32", __LINE__);
+  expect_compile_fail(fn_body("x : i8 = 128\n  return i64(x)"), "does not fit in i8", __LINE__);
+  expect_compile_fail(fn_body("x : u32 = -1\n  return i64(x)"), "does not fit in u32", __LINE__);
+  expect_compile_fail(fn_body("return i64(u8(300))"), "does not fit in u8", __LINE__);
+  expect_compile_fail(fn_body("return 99999999999999999999999"), "exceeds 64 bits", __LINE__);
+  expect_compile_fail("module m\nconst fn g() : i32 { return i32(1) << i32(32) }\nk : const i32 = g()\n",
+                      "shift count out of range", __LINE__);
+  expect_compile_fail("module m\nconst fn g() : u8 { x : u8 = 300\n  return x }\nk : const u8 = g()\n",
+                      "does not fit in u8", __LINE__);
+  // A 128-bit value outside the int64 range cannot be a const fn result yet: an explicit error,
+  // never a silently truncated value.
+  expect_compile_fail("module m\nconst fn g() : i128 { return i128(u64(18446744073709551615)) }\nk : const i128 = g()\n",
+                      "out of the supported compile-time range", __LINE__);
+  expect_fixture_tests_pass(ta, fixtures / "ct_eq_rt.ta", __LINE__);
+}
+
+void test_loop_moves(const std::string &ta, const fs::path &fixtures) {
+  const std::string prelude =
+      "module m\n"
+      "static heap : mut array(u8, 256) = {}\n"
+      "error oom\n"
+      "fn allocate(size : usize, align : usize) : variant(pointer, error) {\n"
+      "  v := heap.view_mut()\n"
+      "  return pointer(usize(v.ptr))\n"
+      "}\n"
+      "fn free(ptr : pointer, size : usize, align : usize) : error { return error(0) }\n"
+      "class res { v : i32 = 0 }\n"
+      "fn take(u : move unique res) {}\n"
+      "fn takes(s : move shared res) {}\n"
+      "fn eat(u : move unique res) : bool { return false }\n"
+      "fn peek(u : unique res) : i32 { return u.v }\n";
+  auto fn_src = [&](const std::string &body) {
+    return prelude + "fn f() : error {\n  u : mut unique res = unique(res, {v := 1}) or return oom\n" + body +
+           "\n  return error(0)\n}\n";
+  };
+  const std::string loop_msg = "is moved inside a loop";
+  expect_compile_fail(fn_src("  for i := 0..3 { take(move u) }"), loop_msg, __LINE__);
+  expect_compile_fail(fn_src("  n : mut i32 = 0\n  while n < 3 { n += 1\n    take(move u) }"), loop_msg, __LINE__);
+  expect_compile_fail(fn_src("  for i := 0..3 {\n    if i == 1 { take(move u) }\n  }"), loop_msg, __LINE__);
+  expect_compile_fail(fn_src("  for i := 0..3 {\n    take(move u)\n    if i == 1 { continue }\n"
+                             "    u = unique(res, {v := 2}) or return oom\n  }"),
+                      loop_msg, __LINE__);
+  expect_compile_fail(fn_src("  for i := 0..2 { t := {move u, 1} }"), loop_msg, __LINE__);
+  expect_compile_fail(fn_src("  w : mut unique res = unique(res, {v := 6}) or return oom\n"
+                             "  for i := 0..2 { w = move u }"),
+                      loop_msg, __LINE__);
+  expect_compile_fail(fn_src("  for i := 0..2 {\n    l := fn [move u] () : i32 { return 1 }\n  }"), loop_msg,
+                      __LINE__);
+  expect_compile_fail(fn_src("  for i := 0..2 {\n    for j := 0..2 { take(move u)\n      break }\n  }"), loop_msg,
+                      __LINE__);
+  expect_compile_fail(prelude + "fn f() : error {\n  s := shared(res, {v := 5}) or return oom\n"
+                                "  for i := 0..3 { takes(move s) }\n  return error(0)\n}\n",
+                      loop_msg, __LINE__);
+  expect_compile_fail(fn_src("  while eat(move u) { }"), "moved in a loop condition", __LINE__);
+  expect_compile_fail(fn_src("  for i : mut i32 = 0; i < 3; take(move u) { }"), "moved in a loop condition or step",
+                      __LINE__);
+  expect_compile_fail(fn_src("  seen : mut i32 = 0\n  defer seen = peek(u)\n  take(move u)"), "pending defer",
+                      __LINE__);
+  expect_fixture_tests_pass(ta, fixtures / "loop_moves.ta", __LINE__);
+}
+
+void test_borrow_escapes(const std::string &ta, const fs::path &fixtures) {
+  const std::string prelude =
+      "module m\n"
+      "class vholder { v : view(i32) }\n"
+      "class vbox {\n  v : view(i32)\n  fn set(this : mut self, w : view(i32)) { this.v = w }\n}\n"
+      "class buf {\n  a : mut array(i32, 4) = {42, 42, 42, 42}\n  dtor { this.a[0] = 0 }\n}\n"
+      "fn setv(h : mut vholder, v : view(i32)) { h.v = v }\n"
+      "fn setr(r : ref mut view(i32), v : view(i32)) { r = v }\n"
+      "fn setvv(o : view(mut view(i32)), v : view(i32)) { o[0] = v }\n"
+      "fn reset(v : mut variant(i64, view(i32)), w : view(i32)) { v = w }\n"
+      "fn cp(d : view(mut i32), s : view(i32)) { d[0] = s[0] }\n"
+      "interface gi { fn get(this : self) : i32 }\n"
+      "class bi : gi {\n  a : mut array(i32, 4) = {42, 42, 42, 42}\n"
+      "  fn get(this : self) : i32 { return this.a[0] }\n}\n"
+      "static sv : mut view(i32) = {}\n";
+  const std::string escape = "does not live long enough";
+  auto fn_src = [&](const std::string &body) { return prelude + "fn f() : i32 {\n" + body + "\n  return 0\n}\n"; };
+  const std::string outer_c = "  c : array(i32, 4) = {1, 1, 1, 1}\n";
+  // (a) store through a call / method / `ref mut` / view of views
+  expect_compile_fail(fn_src("  h : mut vholder = {}\n  do {\n    b : buf = {}\n    setv(h, b.a.view())\n  }"), escape,
+                      __LINE__);
+  expect_compile_fail(fn_src(outer_c + "  h : mut vbox = {c.view()}\n  do {\n    b : buf = {}\n    h.set(b.a.view())\n  }"),
+                      escape, __LINE__);
+  expect_compile_fail(fn_src(outer_c + "  v : mut view(i32) = c.view()\n  do {\n    b : buf = {}\n    setr(v, b.a.view())\n  }"),
+                      escape, __LINE__);
+  expect_compile_fail(fn_src(outer_c + "  o : mut array(view(i32), 1) = {c.view()}\n  do {\n    b : buf = {}\n"
+                                       "    setvv(o.view_mut(), b.a.view())\n  }"),
+                      escape, __LINE__);
+  // (b) swap / destructuring
+  expect_compile_fail(fn_src(outer_c + "  v : mut view(i32) = c.view()\n  do {\n    b : buf = {}\n"
+                                       "    w : mut view(i32) = b.a.view()\n    swap(v, w)\n  }"),
+                      escape, __LINE__);
+  expect_compile_fail(fn_src(outer_c + "  v : mut view(i32) = c.view()\n  n : mut i32 = 0\n  do {\n    b : buf = {}\n"
+                                       "    {v, n} = {b.a.view(), 1}\n  }"),
+                      escape, __LINE__);
+  // (c) by-reference capture
+  expect_compile_fail(fn_src(outer_c + "  v : mut view(i32) = c.view()\n  do {\n    b : buf = {}\n"
+                                       "    st := fn [&v, &b] () { v = b.a.view() }\n    st()\n  }"),
+                      "into by-reference capture", __LINE__);
+  // (d) static
+  expect_compile_fail(fn_src("  b : buf = {}\n  sv = b.a.view()"), "for static 'sv'", __LINE__);
+  // (e) types first built inside a body
+  expect_compile_fail(fn_src("  o : bi = {}\n  r : mut runtime gi = o\n  do {\n    b : bi = {}\n    r = b\n  }"), escape,
+                      __LINE__);
+  expect_compile_fail(fn_src("  r : mut variant(ref i32, void) = {}\n  do {\n    b : buf = {}\n"
+                             "    r = b.a.get(usize(0))\n  }"),
+                      escape, __LINE__);
+  // (g) same-call aliasing
+  expect_compile_fail(fn_src("  a : mut array(i32, 2) = {1, 1}\n  cp(a.view_mut(), a.view())"),
+                      "conflicting mutable borrow", __LINE__);
+  // `ref` to a local returned
+  expect_compile_fail(prelude + "fn g(p : view(i32)) : ref view(i32) {\n  v : view(i32) = p\n  return v\n}\n",
+                      "cannot return reference/borrow to local variable 'v'", __LINE__);
+  // narrowing
+  expect_compile_fail(fn_src("  arr : array(i32, 2) = {1, 2}\n  v : mut variant(i64, view(i32)) = i64(5)\n"
+                             "  if v is i64 {\n    reset(v, arr.view())\n  }"),
+                      "narrowed to i64", __LINE__);
+  expect_compile_fail(fn_src("  arr : array(i32, 2) = {1, 2}\n  v : mut variant(i64, view(i32)) = i64(5)\n"
+                             "  r : ref mut variant(i64, view(i32)) = v\n"
+                             "  if v is i64 {\n    r = arr.view()\n    return i32(v)\n  }"),
+                      "while mutably borrowed by 'r'", __LINE__);
+  expect_compile_fail(fn_src("  v : mut variant(i64, f64) = i64(5)\n  r : ref mut variant(i64, f64) = v\n"
+                             "  match v {\n    i64 { r = f64(1.0) }\n    else { }\n  }"),
+                      "while mutably borrowed by 'r'", __LINE__);
+
+  // (f) owners allocated by a local arena
+  const std::string arena =
+      "module m\n"
+      "class res { v : i32 = 0 }\n"
+      "class arena {\n"
+      "  buf : array(u8, 64) = {}\n"
+      "  fn allocate(this : mut self, size : usize, align : usize) : variant(pointer, error) {\n"
+      "    v := this.buf.view_mut()\n    return pointer(usize(v.ptr))\n  }\n"
+      "  fn free(this : mut self, ptr : pointer, size : usize, align : usize) : error { return error(0) }\n"
+      "}\n"
+      "error oom\n"
+      "fn make_in(a : mut arena) : variant(unique res, error) {\n"
+      "  with allocator = a {\n    return unique(res, {v := 1})\n  }\n}\n"
+      "fn take(u : move variant(unique res, error)) {}\n";
+  auto arena_fn = [&](const std::string &ret, const std::string &body) {
+    return arena + "fn g() : " + ret + " {\n" + body + "\n}\n";
+  };
+  const std::string outlive = "cannot outlive the allocator";
+  expect_compile_fail(arena_fn("variant(unique res, error)", "  ar : mut arena = {}\n  return make_in(ar)"),
+                      "would outlive the allocator", __LINE__);
+  expect_compile_fail(arena_fn("variant(unique res, error)",
+                               "  ar : mut arena = {}\n  with allocator = ar {\n    u := unique(res, {v := 2})\n"
+                               "    return move u\n  }"),
+                      "would outlive the allocator", __LINE__);
+  expect_compile_fail(arena_fn("error", "  outer : mut variant(unique res, error) = oom\n  do {\n"
+                                        "    ar : mut arena = {}\n    outer = make_in(ar)\n  }\n  return error(0)"),
+                      outlive, __LINE__);
+  expect_compile_fail(arena_fn("error", "  ar : mut arena = {}\n  u := make_in(ar)\n  take(move u)\n  return error(0)"),
+                      outlive, __LINE__);
+  expect_compile_fail(arena_fn("error", "  ar : mut arena = {}\n  u := make_in(ar)\n"
+                                        "  l := fn [move u] () : i32 { return 1 }\n  return error(0)"),
+                      "must not outlive it", __LINE__);
+  expect_compile_fail(arena_fn("error", "  ar : mut arena = {}\n  u := make_in(ar)\n  ar = {}\n  return error(0)"),
+                      "cannot reassign allocator 'ar' while 'u'", __LINE__);
+  expect_compile_fail(arena_fn("error", "  ar : mut arena = {}\n  u := make_in(ar)\n  a2 := move ar\n  return error(0)"),
+                      "cannot move allocator 'ar' while 'u'", __LINE__);
+  expect_fixture_tests_pass(ta, fixtures / "borrow_effects.ta", __LINE__);
+}
+
+} // namespace
+
+int main(int argc, char **argv) {
+  if (argc < 3) {
+    std::cerr << "usage: test_compiler_regressions <path/to/ta> <fixtures/regressions>\n";
+    return 2;
+  }
+  const std::string ta = argv[1];
+  const fs::path fixtures = argv[2];
+
+  test_missing_return(ta, fixtures);
+  test_const_arithmetic(ta, fixtures);
+  test_loop_moves(ta, fixtures);
+  test_borrow_escapes(ta, fixtures);
+
+  if (g_failures == 0) {
+    std::cout << "COMPILER REGRESSION TESTS PASSED\n";
+    return 0;
+  }
+  std::cerr << g_failures << " compiler regression check(s) FAILED\n";
+  return 1;
+}

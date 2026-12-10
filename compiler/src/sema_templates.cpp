@@ -572,6 +572,20 @@ uint32_t analyzer::ct_int_bit_width(sem_type_kind k) {
 }
 
 
+bool analyzer::ct_int_kind_of(uint32_t tid, ct_int::kind &out) const {
+  if (tid >= res_.types.size()) return false;
+  sem_type_kind k = res_.types[tid].kind;
+  if (k == sem_type_kind::ref_t) return ct_int_kind_of(res_.types[tid].elem_type_id, out);
+  if (k == sem_type_kind::enum_t || k == sem_type_kind::flags_t) {
+    k = res_.types[res_.types[tid].underlying_tid].kind;
+  }
+  if (!is_int_type(k) && !is_char_type(k)) return false;
+  out.bits = ct_int_bit_width(k);
+  out.is_unsigned = is_unsigned_int(k) || is_char_type(k);
+  return true;
+}
+
+
 int64_t analyzer::wrap_ct_int(uint64_t u, sem_type_kind k) {
   switch (k) {
     case sem_type_kind::i8:  return static_cast<int64_t>(static_cast<int8_t>(u));
@@ -585,6 +599,85 @@ int64_t analyzer::wrap_ct_int(uint64_t u, sem_type_kind k) {
 }
 
 
+bool analyzer::ct_eval_int_retype(ct_eval_val &v, uint32_t dst, source_loc loc) {
+  ct_int::kind sk{}, dk{};
+  if (v.type_id == dst || !ct_int_kind_of(v.type_id, sk) || !ct_int_kind_of(dst, dk)) {
+    v.type_id = dst;
+    return true;
+  }
+  int64_t nv = 0;
+  if (ct_int::convert(v.ival, sk, dk, nv) != ct_int::status::ok ||
+      ct_int::to_wide(nv, dk) != ct_int::to_wide(v.ival, sk)) {
+    fail(loc, "value does not fit in " + res_.types[dst].name + " in const fn");
+    return false;
+  }
+  v.ival = nv;
+  v.type_id = dst;
+  return true;
+}
+
+
+bool analyzer::ct_eval_int_op(token_kind op, const ct_eval_val &lhs, ct_eval_val r, source_loc loc,
+                              ct_eval_val &out) {
+  ct_eval_val l = lhs;
+  // Operands of one operation share a type: a value of a literal's default type (i32 / i64 /
+  // u64) adopts the other operand's type, otherwise the right operand adopts the left one's.
+  if (r.type_id != l.type_id) {
+    const bool l_default = l.type_id == tid_i32_ || l.type_id == tid_i64_ || l.type_id == tid_u64_;
+    if (l_default) {
+      if (!ct_eval_int_retype(l, r.type_id, loc)) return false;
+    } else if (!ct_eval_int_retype(r, l.type_id, loc)) {
+      return false;
+    }
+  }
+  ct_int::kind k{};
+  if (!ct_int_kind_of(l.type_id, k)) {
+    fail(loc, "unsupported integer operand type in const fn");
+    return false;
+  }
+
+  ct_int::cmp c = ct_int::cmp::eq;
+  bool is_cmp = true;
+  switch (op) {
+    case token_kind::eq_eq:   c = ct_int::cmp::eq; break;
+    case token_kind::bang_eq: c = ct_int::cmp::ne; break;
+    case token_kind::lt:      c = ct_int::cmp::lt; break;
+    case token_kind::lt_eq:   c = ct_int::cmp::le; break;
+    case token_kind::gt:      c = ct_int::cmp::gt; break;
+    case token_kind::gt_eq:   c = ct_int::cmp::ge; break;
+    default: is_cmp = false; break;
+  }
+  if (is_cmp) {
+    out = {ct_eval_val::kind_t::bool_v, tid_bool_, ct_int::compare(c, l.ival, r.ival, k), 0, 0.0, ""};
+    return true;
+  }
+  ct_int::op o = ct_int::op::add;
+  switch (op) {
+    case token_kind::plus:    o = ct_int::op::add; break;
+    case token_kind::minus:   o = ct_int::op::sub; break;
+    case token_kind::star:    o = ct_int::op::mul; break;
+    case token_kind::slash:   o = ct_int::op::div; break;
+    case token_kind::percent: o = ct_int::op::rem; break;
+    case token_kind::amp:     o = ct_int::op::band; break;
+    case token_kind::pipe:    o = ct_int::op::bor; break;
+    case token_kind::caret:   o = ct_int::op::bxor; break;
+    case token_kind::shl:     o = ct_int::op::shl; break;
+    case token_kind::shr:     o = ct_int::op::shr; break;
+    default:
+      fail(loc, "unsupported integer operator in const fn");
+      return false;
+  }
+  int64_t v = 0;
+  ct_int::status st = ct_int::binop(o, l.ival, r.ival, k, v);
+  if (st != ct_int::status::ok) {
+    fail(loc, std::string(ct_int::message(st)) + " in const fn (" + res_.types[l.type_id].name + ")");
+    return false;
+  }
+  out = {ct_eval_val::kind_t::int_v, l.type_id, false, v, 0.0, ""};
+  return true;
+}
+
+
 bool analyzer::eval_ct_expr(const expr *e, ct_env &env, ct_eval_val &out) {
   if (!e) return false;
   if (++env.steps > 100000) {
@@ -592,9 +685,13 @@ bool analyzer::eval_ct_expr(const expr *e, ct_env &env, ct_eval_val &out) {
     return false;
   }
   switch (e->kind) {
-    case expr_kind::int_lit:
-      out = {ct_eval_val::kind_t::int_v, tid_i32_, false, static_cast<int64_t>(e->int_val), 0.0, ""};
+    case expr_kind::int_lit: {
+      // Same default typing as outside const fn: i32, else i64, else u64 (canonical storage).
+      uint32_t lt = ct_int::literal_fits(e->int_val, false, {32, false}) ? tid_i32_
+                  : ct_int::literal_fits(e->int_val, false, {64, false}) ? tid_i64_ : tid_u64_;
+      out = {ct_eval_val::kind_t::int_v, lt, false, static_cast<int64_t>(e->int_val), 0.0, ""};
       return true;
+    }
     case expr_kind::float_lit:
       out = {ct_eval_val::kind_t::float_v, tid_f64_, false, 0, e->float_val, ""};
       return true;
@@ -717,12 +814,18 @@ bool analyzer::eval_ct_expr(const expr *e, ct_env &env, ct_eval_val &out) {
       ct_eval_val lv;
       if (!eval_ct_expr(e->lhs.get(), env, lv)) return false;
       if (e->op == token_kind::minus) {
-        if (lv.kind == ct_eval_val::kind_t::int_v) { lv.ival = -lv.ival; out = lv; return true; }
+        if (lv.kind == ct_eval_val::kind_t::int_v) {
+          ct_eval_val zero = lv;
+          zero.ival = 0;
+          return ct_eval_int_op(token_kind::minus, zero, lv, e->loc, out);
+        }
         if (lv.kind == ct_eval_val::kind_t::float_v) { lv.fval = -lv.fval; out = lv; return true; }
       } else if (e->op == token_kind::bang && lv.kind == ct_eval_val::kind_t::bool_v) {
         lv.bval = !lv.bval; out = lv; return true;
       } else if (e->op == token_kind::tilde && lv.kind == ct_eval_val::kind_t::int_v) {
-        lv.ival = ~lv.ival; out = lv; return true;
+        ct_eval_val ones = lv;
+        ones.ival = -1; // all bits set in every canonical width
+        return ct_eval_int_op(token_kind::caret, lv, ones, e->loc, out);
       }
       fail(e->loc, "unsupported unary operator in const fn");
       return false;
@@ -761,93 +864,7 @@ bool analyzer::eval_ct_expr(const expr *e, ct_env &env, ct_eval_val &out) {
         }
       }
       if (lv.kind == ct_eval_val::kind_t::int_v && rv.kind == ct_eval_val::kind_t::int_v) {
-        sem_type_kind lk = res_.types[lv.type_id].kind;
-        if (lk == sem_type_kind::enum_t || lk == sem_type_kind::flags_t) {
-          lk = res_.types[res_.types[lv.type_id].underlying_tid].kind;
-        }
-        uint32_t bw = ct_int_bit_width(lk);
-        bool is_u = is_unsigned_int(lk) || is_char_type(lk);
-        int64_t a = lv.ival, b = rv.ival;
-        uint64_t ua = static_cast<uint64_t>(a);
-        uint64_t ub = static_cast<uint64_t>(b);
-        if (bw < 64u) {
-          uint64_t mask = (1ULL << bw) - 1ULL;
-          if (is_u) { ua &= mask; ub &= mask; }
-        }
-        switch (e->op) {
-          case token_kind::plus:
-            out = {ct_eval_val::kind_t::int_v, lv.type_id, false, wrap_ct_int(ua + ub, lk), 0.0, ""};
-            return true;
-          case token_kind::minus:
-            out = {ct_eval_val::kind_t::int_v, lv.type_id, false, wrap_ct_int(ua - ub, lk), 0.0, ""};
-            return true;
-          case token_kind::star:
-            out = {ct_eval_val::kind_t::int_v, lv.type_id, false, wrap_ct_int(ua * ub, lk), 0.0, ""};
-            return true;
-          case token_kind::slash:
-            if (b == 0) { fail(e->loc, "division by zero in const fn"); return false; }
-            if (!is_u) {
-              int64_t min_v = (bw >= 64u) ? INT64_MIN : -(1LL << (bw - 1u));
-              if (a == min_v && b == -1) {
-                fail(e->loc, "signed division overflow in const fn");
-                return false;
-              }
-              out = {ct_eval_val::kind_t::int_v, lv.type_id, false, wrap_ct_int(static_cast<uint64_t>(a / b), lk), 0.0, ""};
-            } else {
-              out = {ct_eval_val::kind_t::int_v, lv.type_id, false, wrap_ct_int(ua / ub, lk), 0.0, ""};
-            }
-            return true;
-          case token_kind::percent:
-            if (b == 0) { fail(e->loc, "modulo by zero in const fn"); return false; }
-            if (!is_u) {
-              int64_t min_v = (bw >= 64u) ? INT64_MIN : -(1LL << (bw - 1u));
-              if (a == min_v && b == -1) {
-                fail(e->loc, "signed remainder overflow in const fn");
-                return false;
-              }
-              out = {ct_eval_val::kind_t::int_v, lv.type_id, false, wrap_ct_int(static_cast<uint64_t>(a % b), lk), 0.0, ""};
-            } else {
-              out = {ct_eval_val::kind_t::int_v, lv.type_id, false, wrap_ct_int(ua % ub, lk), 0.0, ""};
-            }
-            return true;
-          case token_kind::amp:
-            out = {ct_eval_val::kind_t::int_v, lv.type_id, false, wrap_ct_int(ua & ub, lk), 0.0, ""};
-            return true;
-          case token_kind::pipe:
-            out = {ct_eval_val::kind_t::int_v, lv.type_id, false, wrap_ct_int(ua | ub, lk), 0.0, ""};
-            return true;
-          case token_kind::caret:
-            out = {ct_eval_val::kind_t::int_v, lv.type_id, false, wrap_ct_int(ua ^ ub, lk), 0.0, ""};
-            return true;
-          case token_kind::shl:
-            if (b < 0 || static_cast<uint64_t>(b) >= bw) {
-              fail(e->loc, "shift count out of range in const fn");
-              return false;
-            }
-            out = {ct_eval_val::kind_t::int_v, lv.type_id, false,
-                   wrap_ct_int(static_cast<uint64_t>(b) >= 64u ? 0ULL : (ua << static_cast<uint32_t>(b)), lk), 0.0, ""};
-            return true;
-          case token_kind::shr:
-            if (b < 0 || static_cast<uint64_t>(b) >= bw) {
-              fail(e->loc, "shift count out of range in const fn");
-              return false;
-            }
-            if (is_u) {
-              out = {ct_eval_val::kind_t::int_v, lv.type_id, false,
-                     wrap_ct_int(static_cast<uint64_t>(b) >= 64u ? 0ULL : (ua >> static_cast<uint32_t>(b)), lk), 0.0, ""};
-            } else {
-              out = {ct_eval_val::kind_t::int_v, lv.type_id, false,
-                     wrap_ct_int(static_cast<uint64_t>(a >> static_cast<uint32_t>(b)), lk), 0.0, ""};
-            }
-            return true;
-          case token_kind::eq_eq:   out = {ct_eval_val::kind_t::bool_v, tid_bool_, is_u ? (ua == ub) : (a == b), 0, 0.0, ""}; return true;
-          case token_kind::bang_eq: out = {ct_eval_val::kind_t::bool_v, tid_bool_, is_u ? (ua != ub) : (a != b), 0, 0.0, ""}; return true;
-          case token_kind::lt:      out = {ct_eval_val::kind_t::bool_v, tid_bool_, is_u ? (ua < ub) : (a < b), 0, 0.0, ""}; return true;
-          case token_kind::lt_eq:   out = {ct_eval_val::kind_t::bool_v, tid_bool_, is_u ? (ua <= ub) : (a <= b), 0, 0.0, ""}; return true;
-          case token_kind::gt:      out = {ct_eval_val::kind_t::bool_v, tid_bool_, is_u ? (ua > ub) : (a > b), 0, 0.0, ""}; return true;
-          case token_kind::gt_eq:   out = {ct_eval_val::kind_t::bool_v, tid_bool_, is_u ? (ua >= ub) : (a >= b), 0, 0.0, ""}; return true;
-          default: break;
-        }
+        return ct_eval_int_op(e->op, lv, rv, e->loc, out);
       }
       if (lv.kind == ct_eval_val::kind_t::float_v && rv.kind == ct_eval_val::kind_t::float_v) {
         double a = lv.fval, b = rv.fval;
@@ -947,6 +964,15 @@ bool analyzer::eval_ct_expr(const expr *e, ct_env &env, ct_eval_val &out) {
           if (is_int_type(res_.types[dst].kind)) {
             int64_t iv = (av.kind == ct_eval_val::kind_t::float_v) ? static_cast<int64_t>(av.fval)
                        : (av.kind == ct_eval_val::kind_t::bool_v)  ? (av.bval ? 1 : 0) : av.ival;
+            ct_int::kind sk{}, dk{};
+            if (av.kind == ct_eval_val::kind_t::int_v && ct_int_kind_of(av.type_id, sk) &&
+                ct_int_kind_of(dst, dk)) {
+              // Explicit casts truncate / extend like the runtime
+              if (ct_int::convert(av.ival, sk, dk, iv) != ct_int::status::ok) {
+                fail(e->loc, std::string(ct_int::message(ct_int::status::not_representable)) + " in const fn");
+                return false;
+              }
+            }
             out = {ct_eval_val::kind_t::int_v, dst, false, iv, 0.0, ""};
             return true;
           }
@@ -1013,7 +1039,9 @@ bool analyzer::eval_ct_stmt(const stmt *s, ct_env &env) {
           return true;
         }
         if (!eval_ct_expr(s->expr1.get(), env, v)) return false;
-        if (v.kind == ct_eval_val::kind_t::int_v && (is_int_type(res_.types[dt].kind) || is_char_type(res_.types[dt].kind))) v.type_id = dt;
+        if (v.kind == ct_eval_val::kind_t::int_v && (is_int_type(res_.types[dt].kind) || is_char_type(res_.types[dt].kind))) {
+          if (!ct_eval_int_retype(v, dt, s->loc)) return false;
+        }
         else if (v.kind == ct_eval_val::kind_t::float_v && is_float_type(res_.types[dt].kind)) v.type_id = dt;
         else if (v.kind == ct_eval_val::kind_t::array_v && res_.types[dt].kind == sem_type_kind::array_t) v.type_id = dt;
       } else {
@@ -1046,15 +1074,35 @@ bool analyzer::eval_ct_stmt(const stmt *s, ct_env &env) {
       }
       ct_eval_val rv;
       if (!eval_ct_expr(s->expr2.get(), env, rv)) return false;
-      if (s->assign_op == token_kind::eq) { *dst = rv; return true; }
-      if (dst->kind == ct_eval_val::kind_t::int_v && rv.kind == ct_eval_val::kind_t::int_v) {
-        if (s->assign_op == token_kind::plus_eq) dst->ival += rv.ival;
-        else if (s->assign_op == token_kind::minus_eq) dst->ival -= rv.ival;
-        else if (s->assign_op == token_kind::star_eq) dst->ival *= rv.ival;
-        else if (s->assign_op == token_kind::pipe_eq) dst->ival |= rv.ival;
-        else if (s->assign_op == token_kind::amp_eq) dst->ival &= rv.ival;
-        else if (s->assign_op == token_kind::caret_eq) dst->ival ^= rv.ival;
+      if (s->assign_op == token_kind::eq) {
+        if (dst->kind == ct_eval_val::kind_t::int_v && rv.kind == ct_eval_val::kind_t::int_v &&
+            !ct_eval_int_retype(rv, dst->type_id, s->loc)) {
+          return false;
+        }
+        *dst = rv;
         return true;
+      }
+      if (dst->kind == ct_eval_val::kind_t::int_v && rv.kind == ct_eval_val::kind_t::int_v) {
+        token_kind bop = token_kind::eof;
+        switch (s->assign_op) {
+          case token_kind::plus_eq:    bop = token_kind::plus; break;
+          case token_kind::minus_eq:   bop = token_kind::minus; break;
+          case token_kind::star_eq:    bop = token_kind::star; break;
+          case token_kind::slash_eq:   bop = token_kind::slash; break;
+          case token_kind::percent_eq: bop = token_kind::percent; break;
+          case token_kind::pipe_eq:    bop = token_kind::pipe; break;
+          case token_kind::amp_eq:     bop = token_kind::amp; break;
+          case token_kind::caret_eq:   bop = token_kind::caret; break;
+          case token_kind::shl_eq:     bop = token_kind::shl; break;
+          case token_kind::shr_eq:     bop = token_kind::shr; break;
+          default: break;
+        }
+        if (bop != token_kind::eof) {
+          ct_eval_val res;
+          if (!ct_eval_int_op(bop, *dst, rv, s->loc, res)) return false;
+          *dst = res;
+          return true;
+        }
       }
       fail(s->loc, "unsupported compound assignment in const fn");
       return false;
@@ -1158,7 +1206,7 @@ bool analyzer::eval_const_fn(const fn_decl &fn, const std::vector<ct_eval_val> &
       uint32_t pt = resolve_type(p.type.get(), "");
       if (!ok()) return false;
       if (av.kind == ct_eval_val::kind_t::int_v && is_int_type(res_.types[pt].kind)) {
-        av.type_id = pt;
+        if (!ct_eval_int_retype(av, pt, call_loc)) return false;
       } else if (av.kind == ct_eval_val::kind_t::float_v && is_float_type(res_.types[pt].kind)) {
         av.type_id = pt;
       } else if (av.type_id != pt) {
@@ -1189,7 +1237,7 @@ bool analyzer::eval_const_fn(const fn_decl &fn, const std::vector<ct_eval_val> &
     return true;
   }
   if (env.ret_val.kind == ct_eval_val::kind_t::int_v && is_int_type(res_.types[ret_tid].kind)) {
-    env.ret_val.type_id = ret_tid;
+    if (!ct_eval_int_retype(env.ret_val, ret_tid, call_loc)) return false;
   } else if (env.ret_val.kind == ct_eval_val::kind_t::float_v && is_float_type(res_.types[ret_tid].kind)) {
     env.ret_val.type_id = ret_tid;
   } else if (env.ret_val.type_id != ret_tid) {
@@ -2156,6 +2204,7 @@ expr_info analyzer::check_concrete_fn_call(size_t fn_idx, const std::string &cna
   bool used_default = (eargs.size() < sf.params.size());
   std::vector<call_arg_source> call_srcs;
   std::vector<call_borrow_access> acc;
+  std::vector<call_effect_arg> effects;
   for (size_t i = 0; i < sf.params.size(); ++i) {
     uint32_t pt = sf.params[i].type_id;
     bool pmut = sf.params[i].is_mut && !sf.params[i].is_copy;
@@ -2192,6 +2241,7 @@ expr_info analyzer::check_concrete_fn_call(size_t fn_idx, const std::string &cna
           return ei;
         }
         if (pmut && !check_lvalue_mutable(ea.ast_expr)) return ei;
+        if ((pmut || want_ref_mut) && !check_narrowed_mut_arg(ea.ast_expr, pt)) return ei;
         if (!by_ptr) {
           if (!prepare_assignment_coercion(ea.ast_expr, ai.type_id, pt)) return ei;
         }
@@ -2210,6 +2260,9 @@ expr_info analyzer::check_concrete_fn_call(size_t fn_idx, const std::string &cna
             acc.push_back({rvar, rfld, is_m});
           }
         }
+        effects.push_back({ea.ast_expr, pt, by_ptr,
+                           pmut || want_ref_mut ||
+                               (res_.types[pt].kind == sem_type_kind::view_t && res_.types[pt].is_mut_view)});
         call_srcs.push_back({call_arg_source::kind_t::expr_arg, ea.elem_idx, 0,
                              ai.type_id, nullptr, by_ptr});
         ei.runtime_arg_indices.push_back(ea.elem_idx);
@@ -2233,6 +2286,11 @@ expr_info analyzer::check_concrete_fn_call(size_t fn_idx, const std::string &cna
     }
   }
   if (!check_call_aliasing(e->loc, acc)) return ei;
+  if (!check_call_borrow_effects(e->loc, effects, acc)) return ei;
+  {
+    std::string ra = call_result_alloc(effects, sf.ret_type_id);
+    if (!ra.empty() && !bind_alloc_result(e, ra)) return ei;
+  }
   if (used_spread || used_default) {
     ei.call_args = std::move(call_srcs);
   }

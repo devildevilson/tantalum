@@ -440,11 +440,8 @@ void ta_obj_verify_result_free(ta_obj_verify_result_t *res) {
 typedef struct rel_hash_sec_s {
     const char *name;
     Elf64_Shdr  shdr;
+    uint32_t    index;   /* position in the section header table (bound into payload_hash) */
 } rel_hash_sec_t;
-
-static int cmp_rel_hash_sec(const void *a, const void *b) {
-    return strcmp(((const rel_hash_sec_t *)a)->name, ((const rel_hash_sec_t *)b)->name);
-}
 
 static bool range_ok(uint64_t off, uint64_t sz, size_t total) {
     return off <= total && sz <= total - off;
@@ -498,6 +495,8 @@ ta_status_t ta_verify_obj_bytes(const uint8_t *bytes, size_t len,
     if (!hsecs) return TA_ERR_OUT_OF_MEMORY;
     const char **seen_ta_names = calloc(ehdr.e_shnum, sizeof(const char *));
     if (!seen_ta_names) { free(hsecs); return TA_ERR_OUT_OF_MEMORY; }
+    bool *hashed = calloc(ehdr.e_shnum, sizeof(bool));
+    if (!hashed) { free(seen_ta_names); free(hsecs); return TA_ERR_OUT_OF_MEMORY; }
     uint32_t hsec_cnt = 0;
     uint32_t seen_ta_cnt = 0;
 
@@ -582,10 +581,62 @@ ta_status_t ta_verify_obj_bytes(const uint8_t *bytes, size_t len,
             sig_shdr = sh;
         }
 
+        if (strcmp(sname, ".shstrtab") == 0) {
+            /* Exactly one .shstrtab, and it is the table the header points to: a second,
+             * unhashed STRTAB under this name could otherwise stand in for a hashed one. */
+            if (i != ehdr.e_shstrndx) { st = TA_ERR_ELF_FORMAT; goto fail; }
+        }
+        if (sh.sh_type == SHT_SYMTAB_SHNDX) { st = TA_ERR_ELF_FORMAT; goto fail; }
+
         if (!is_excluded_rel_sec(sname)) {
             hsecs[hsec_cnt].name = sname;
             hsecs[hsec_cnt].shdr = sh;
+            hsecs[hsec_cnt].index = i;
+            hashed[i] = true;
             hsec_cnt++;
+        } else if (sh.sh_link != 0 || sh.sh_info != 0) {
+            /* Unhashed metadata sections never link to anything. */
+            st = TA_ERR_ELF_FORMAT; goto fail;
+        }
+    }
+    /* e_shstrndx is either the unique unhashed .shstrtab or a hashed table (LLVM merges section
+     * names into .strtab); in both cases the names of hashed sections are hashed explicitly. */
+    if (ehdr.e_shstrndx == 0) { st = TA_ERR_ELF_FORMAT; goto fail; }
+
+    /* Every section reference inside hashed data must resolve to a hashed section. Section
+     * indices (sh_link, sh_info, st_shndx, group members) are raw numbers, so payload_hash binds
+     * each section to its index and no reference may point at an unhashed one. */
+    for (uint32_t k = 0; k < hsec_cnt; ++k) {
+        const Elf64_Shdr *sh = &hsecs[k].shdr;
+        if (sh->sh_link != 0 && (sh->sh_link >= ehdr.e_shnum || !hashed[sh->sh_link])) {
+            st = TA_ERR_ELF_FORMAT; goto fail;
+        }
+        bool info_is_index = sh->sh_type == SHT_REL || sh->sh_type == SHT_RELA ||
+                             (sh->sh_flags & SHF_INFO_LINK) != 0;
+        if (info_is_index && sh->sh_info != 0 &&
+            (sh->sh_info >= ehdr.e_shnum || !hashed[sh->sh_info])) {
+            st = TA_ERR_ELF_FORMAT; goto fail;
+        }
+        if (sh->sh_type == SHT_SYMTAB) {
+            size_t cnt = (size_t)(sh->sh_size / sizeof(Elf64_Sym));
+            for (size_t si = 0; si < cnt; ++si) {
+                Elf64_Sym sym;
+                memcpy(&sym, bytes + sh->sh_offset + si * sizeof(Elf64_Sym), sizeof(sym));
+                if (sym.st_shndx == SHN_XINDEX) { st = TA_ERR_ELF_FORMAT; goto fail; }
+                if (sym.st_shndx != SHN_UNDEF && sym.st_shndx < SHN_LORESERVE &&
+                    (sym.st_shndx >= ehdr.e_shnum || !hashed[sym.st_shndx])) {
+                    st = TA_ERR_ELF_FORMAT; goto fail;
+                }
+            }
+        } else if (sh->sh_type == SHT_GROUP) {
+            size_t cnt = (size_t)(sh->sh_size / sizeof(uint32_t));
+            for (size_t gi = 1; gi < cnt; ++gi) {
+                uint32_t member;
+                memcpy(&member, bytes + sh->sh_offset + gi * sizeof(uint32_t), sizeof(member));
+                if (member == 0 || member >= ehdr.e_shnum || !hashed[member]) {
+                    st = TA_ERR_ELF_FORMAT; goto fail;
+                }
+            }
         }
     }
 
@@ -607,15 +658,19 @@ ta_status_t ta_verify_obj_bytes(const uint8_t *bytes, size_t len,
     ta_sha256_update_u16le(&hctx, ehdr.e_machine);
     ta_sha256_update_u32le(&hctx, ehdr.e_flags);
 
-    if (hsec_cnt > 1) qsort(hsecs, hsec_cnt, sizeof(rel_hash_sec_t), cmp_rel_hash_sec);
+    /* Sections in header-table order (hsecs is filled by ascending index), each bound to its
+     * index: references between sections are raw indices, so the index is part of the content. */
     for (uint32_t i = 0; i < hsec_cnt; ++i) {
         uint32_t nlen = (uint32_t)strlen(hsecs[i].name);
+        ta_sha256_update_u32le(&hctx, hsecs[i].index);
         ta_sha256_update_u32le(&hctx, nlen);
         ta_sha256_update(&hctx, (const uint8_t *)hsecs[i].name, nlen);
         ta_sha256_update_u32le(&hctx, hsecs[i].shdr.sh_type);
         ta_sha256_update_u64le(&hctx, hsecs[i].shdr.sh_flags);
         ta_sha256_update_u32le(&hctx, hsecs[i].shdr.sh_link);
         ta_sha256_update_u32le(&hctx, hsecs[i].shdr.sh_info);
+        ta_sha256_update_u64le(&hctx, hsecs[i].shdr.sh_addralign);
+        ta_sha256_update_u64le(&hctx, hsecs[i].shdr.sh_entsize);
         ta_sha256_update_u64le(&hctx, hsecs[i].shdr.sh_size);
         if (hsecs[i].shdr.sh_type != SHT_NOBITS) {
             ta_sha256_update(&hctx, bytes + hsecs[i].shdr.sh_offset, (size_t)hsecs[i].shdr.sh_size);
@@ -665,11 +720,13 @@ ta_status_t ta_verify_obj_bytes(const uint8_t *bytes, size_t len,
 
     free(hsecs);
     free((void *)seen_ta_names);
+    free(hashed);
     return TA_OK;
 
 fail:
     free(hsecs);
     free((void *)seen_ta_names);
+    free(hashed);
     ta_obj_verify_result_free(out_res);
     return st;
 }

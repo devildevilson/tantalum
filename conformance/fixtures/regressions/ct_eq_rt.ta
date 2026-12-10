@@ -1,0 +1,97 @@
+// SPDX-FileCopyrightText: 2026 Tantalum Project Contributors
+// SPDX-License-Identifier: Apache-2.0
+//
+// CT == RT: every integer expression gives the same value when folded by the compiler, when
+// evaluated by a `const fn`, and when computed at run time from non-constant parameters.
+
+module ct_eq_rt
+
+fn add_u8(a : u8, b : u8) : u8 { return a + b }
+fn sub_u8(a : u8, b : u8) : u8 { return a - b }
+fn mul_u8(a : u8, b : u8) : u8 { return a * b }
+fn div_u8(a : u8, b : u8) : u8 { return a / b }
+fn add_i8(a : i8, b : i8) : i8 { return a + b }
+fn neg_i8(a : i8) : i8 { return -a }
+fn not_u8(a : u8) : u8 { return ~a }
+fn shr_i32(a : i32, b : i32) : i32 { return a >> b }
+fn shl_u32(a : u32, b : u32) : u32 { return a << b }
+fn rem_i32(a : i32, b : i32) : i32 { return a % b }
+fn div_i32(a : i32, b : i32) : i32 { return a / b }
+fn div_u64(a : u64, b : u64) : u64 { return a / b }
+fn shr_u64(a : u64, b : u64) : u64 { return a >> b }
+fn gt_u64(a : u64, b : u64) : bool { return a > b }
+fn lt_u32(a : u32, b : u32) : bool { return a < b }
+fn mul_i64(a : i64, b : i64) : i64 { return a * b }
+fn to_i128(a : u64) : i128 { return i128(a) }
+fn to_u64(a : i64) : u64 { return u64(a) }
+fn to_i8(a : i32) : i8 { return i8(a) }
+fn to_u16(a : i8) : u16 { return u16(a) }
+fn add_i128(a : i128, b : i128) : i128 { return a + b }
+
+// Folded module constants
+k_add_u8 : const u8 = 200 + 100
+k_sub_u8 : const u8 = u8(3) - u8(5)
+k_neg_i8 : const i8 = -128
+k_div_u64 : const u64 = u64(18446744073709551615) / u64(2)
+k_gt_u64 : const bool = u64(18446744073709551615) > u64(1)
+
+// const fn evaluation
+const fn c_add_u8() : u8 { return u8(200) + u8(100) }
+const fn c_wrap_div() : i8 { x : i8 = i8(127) + i8(1)
+  return x / i8(2) }
+const fn c_shr_u64() : u64 { return u64(18446744073709551615) >> u64(60) }
+const fn c_compound() : u8 { x : mut u8 = 250
+  x += 10
+  x *= 3
+  return x }
+const fn c_i128() : i128 { return i128(i64(-4611686018427387904)) * i128(2) }
+kc_add_u8 : const u8 = c_add_u8()
+kc_wrap_div : const i8 = c_wrap_div()
+kc_shr_u64 : const u64 = c_shr_u64()
+kc_compound : const u8 = c_compound()
+kc_i128 : const i128 = c_i128()
+
+test "u8 wrap" {
+  assert(u8(200) + u8(100) == add_u8(u8(200), u8(100)))
+  assert(k_add_u8 == add_u8(u8(200), u8(100)))
+  assert(kc_add_u8 == add_u8(u8(200), u8(100)))
+  assert(u8(3) - u8(5) == sub_u8(u8(3), u8(5)))
+  assert(k_sub_u8 == u8(254))
+  assert(u8(16) * u8(17) == mul_u8(u8(16), u8(17)))
+  assert((u8(200) + u8(100)) / u8(2) == div_u8(add_u8(u8(200), u8(100)), u8(2)))
+  assert(u8(200) + u8(100) < u8(100))
+  assert(~u8(0) == not_u8(u8(0)))
+  assert(kc_compound == u8(12))
+}
+
+test "i8 wrap and minimum" {
+  assert(i8(127) + i8(1) == add_i8(i8(127), i8(1)))
+  assert(k_neg_i8 == neg_i8(i8(-128)))
+  assert(-i8(-128) == neg_i8(i8(-128)))
+  assert(kc_wrap_div == i8(-64))
+}
+
+test "signed shifts, division and remainder" {
+  assert(i32(-16) >> i32(2) == shr_i32(i32(-16), i32(2)))
+  assert(u32(1) << u32(31) == shl_u32(u32(1), u32(31)))
+  assert(i32(-7) % i32(3) == rem_i32(i32(-7), i32(3)))
+  assert(i32(-7) / i32(2) == div_i32(i32(-7), i32(2)))
+}
+
+test "64-bit unsigned" {
+  assert(k_div_u64 == div_u64(u64(18446744073709551615), u64(2)))
+  assert(kc_shr_u64 == shr_u64(u64(18446744073709551615), u64(60)))
+  assert(k_gt_u64 == gt_u64(u64(18446744073709551615), u64(1)))
+  assert(k_gt_u64)
+  assert((u32(4294967295) < u32(1)) == lt_u32(u32(4294967295), u32(1)))
+  assert(i64(4611686018427387904) * i64(4) == mul_i64(i64(4611686018427387904), i64(4)))
+}
+
+test "conversions" {
+  assert(i128(u64(18446744073709551615)) == to_i128(u64(18446744073709551615)))
+  assert(i128(u64(18446744073709551615)) > i128(0))
+  assert(u64(i64(-1)) == to_u64(i64(-1)))
+  assert(i8(i32(300)) == to_i8(i32(300)))
+  assert(u16(i8(-1)) == to_u16(i8(-1)))
+  assert(kc_i128 == add_i128(i128(i64(-4611686018427387904)), i128(i64(-4611686018427387904))))
+}

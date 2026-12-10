@@ -196,6 +196,14 @@ struct OwnedLinkIdReq {
     uint8_t     is_domain_count = 0;
 };
 
+/* Canonical TAEX contract embedded as .ta.contract.<module>:<block> (covered by payload_hash). */
+struct OwnedContract {
+    std::string              module;
+    std::string              block;
+    uint8_t                  api_hash[TA_HASH_SIZE]{};
+    std::vector<std::string> fn_names;
+};
+
 struct LoadedObj {
     std::string                 path;
     std::vector<uint8_t>        raw;
@@ -207,7 +215,68 @@ struct LoadedObj {
     std::vector<OwnedImportReq>  imports;
     std::vector<OwnedLinkIdReq>  link_ids;
     std::vector<std::string>     dep_libs;
+    std::vector<OwnedContract>   contracts;
 };
+
+/* Parses every .ta.contract.* section of an already verified ET_REL image. Each must be a valid
+ * TAEX whose functions are all export fragments of its block in this object. */
+bool load_contracts(LoadedObj &out) {
+    const std::vector<uint8_t> &b = out.raw;
+    Elf64_Ehdr ehdr{};
+    std::memcpy(&ehdr, b.data(), sizeof(ehdr));
+    Elf64_Shdr shstr{};
+    std::memcpy(&shstr, b.data() + ehdr.e_shoff + static_cast<size_t>(ehdr.e_shstrndx) * sizeof(Elf64_Shdr),
+                sizeof(shstr));
+    const char *names = reinterpret_cast<const char *>(b.data() + shstr.sh_offset);
+    const size_t pfx_len = std::strlen(TA_SEC_CONTRACT_PFX);
+    for (uint16_t i = 1; i < ehdr.e_shnum; ++i) {
+        Elf64_Shdr sh{};
+        std::memcpy(&sh, b.data() + ehdr.e_shoff + static_cast<size_t>(i) * sizeof(Elf64_Shdr), sizeof(sh));
+        const std::string sname = names + sh.sh_name;
+        if (sname.compare(0, pfx_len, TA_SEC_CONTRACT_PFX) != 0) continue;
+        const std::string tail = sname.substr(pfx_len);
+        const auto colon = tail.rfind(':');
+        if (colon == std::string::npos || colon == 0 || colon + 1 == tail.size() ||
+            sh.sh_type != SHT_PROGBITS || (sh.sh_flags & SHF_ALLOC) != 0) {
+            std::cerr << "error: malformed contract section '" << sname << "' in " << out.path << "\n";
+            return false;
+        }
+        OwnedContract c;
+        c.module = tail.substr(0, colon);
+        c.block = tail.substr(colon + 1);
+        ta_export_view_t ev{};
+        if (ta_parse_export_block(b.data() + sh.sh_offset, static_cast<size_t>(sh.sh_size), &ev) != TA_OK) {
+            std::cerr << "error: invalid TAEX in contract section '" << sname << "' of " << out.path << "\n";
+            return false;
+        }
+        std::memcpy(c.api_hash, ev.exec_api_hash, TA_HASH_SIZE);
+        for (uint32_t fi = 0; fi < ev.header.fn_count; ++fi) {
+            c.fn_names.push_back(pool_str(ev.strings, ev.fns[fi].name_str));
+        }
+        ta_export_view_free(&ev);
+        for (const auto &fn : c.fn_names) {
+            bool found = false;
+            for (const auto &e : out.exports) {
+                if (e.block_name == c.block && e.export_fn_name == fn) { found = true; break; }
+            }
+            if (!found) {
+                std::cerr << "error: contract '" << sname << "' of " << out.path << " declares '" << fn
+                          << "' which the object does not export in block '" << c.block << "'\n";
+                return false;
+            }
+        }
+        out.contracts.push_back(std::move(c));
+    }
+    return true;
+}
+
+const OwnedContract *find_contract(const LoadedObj &o, const std::string &block,
+                                   const uint8_t api_hash[TA_HASH_SIZE]) {
+    for (const auto &c : o.contracts) {
+        if (c.block == block && std::memcmp(c.api_hash, api_hash, TA_HASH_SIZE) == 0) return &c;
+    }
+    return nullptr;
+}
 
 bool load_and_verify_obj(const std::string &path,
                          const ta_elf_verify_opts_t *vopts,
@@ -264,7 +333,7 @@ bool load_and_verify_obj(const std::string &path,
     }
 
     ta_obj_verify_result_free(&vres);
-    return true;
+    return load_contracts(out);
 }
 
 } // namespace
@@ -281,10 +350,20 @@ int cmd_obj_pack(int argc, char **argv) {
     std::vector<OwnedImportReq> imports;
     std::vector<OwnedLinkIdReq> link_ids;
     std::vector<std::string> deps;
+    std::vector<std::pair<std::string, std::string>> contract_specs; /* (block, path.taexp) */
 
     for (int i = 2; i < argc; ++i) {
         std::string_view arg = argv[i];
         if (arg == "--in" && i + 1 < argc) in_path = argv[++i];
+        else if (arg == "--contract" && i + 1 < argc) {
+            std::string spec = argv[++i];
+            auto eq = spec.find('=');
+            if (eq == std::string::npos || eq == 0 || eq + 1 == spec.size()) {
+                std::cerr << "error: --contract format is block=path.taexp\n";
+                return 1;
+            }
+            contract_specs.push_back({spec.substr(0, eq), spec.substr(eq + 1)});
+        }
         else if (arg == "--out" && i + 1 < argc) out_path = argv[++i];
         else if (arg == "--module" && i + 1 < argc) mod_name = argv[++i];
         else if (arg == "--target" && i + 1 < argc) target_triplet = argv[++i];
@@ -419,9 +498,26 @@ int cmd_obj_pack(int argc, char **argv) {
 
     std::vector<uint8_t> packed;
     std::string err;
-    ElfAddedSection sec{TA_SEC_OBJ, 1, 0, {meta_buf.data, meta_buf.data + meta_buf.len}};
+    std::vector<ElfAddedSection> added;
+    added.push_back({TA_SEC_OBJ, 1, 0, {meta_buf.data, meta_buf.data + meta_buf.len}});
     ta_buf_free(&meta_buf);
-    if (!elf_upsert_sections(in_o, {sec}, packed, err)) {
+    /* A foreign (e.g. C) object has no compiler-made contract: the packer asserts one explicitly,
+     * and from here on it is part of the signed payload. */
+    for (const auto &[blk, cpath] : contract_specs) {
+        std::vector<uint8_t> cbytes;
+        if (!read_bytes(cpath, cbytes)) {
+            std::cerr << "error: cannot read --contract file: " << cpath << "\n";
+            return 1;
+        }
+        ta_export_view_t ev{};
+        if (ta_parse_export_block(cbytes.data(), cbytes.size(), &ev) != TA_OK) {
+            std::cerr << "error: invalid .taexp in --contract: " << cpath << "\n";
+            return 1;
+        }
+        ta_export_view_free(&ev);
+        added.push_back({std::string(TA_SEC_CONTRACT_PFX) + mod_name + ":" + blk, 1, 0, std::move(cbytes)});
+    }
+    if (!elf_upsert_sections(in_o, added, packed, err)) {
         std::cerr << "error: obj-pack failed: " << err << "\n";
         return 1;
     }
@@ -434,6 +530,13 @@ int cmd_obj_pack(int argc, char **argv) {
     }
     std::string phash = hex_str(vres.payload_hash, TA_HASH_SIZE);
     ta_obj_verify_result_free(&vres);
+    {
+        LoadedObj probe;
+        probe.path = out_path;
+        probe.raw = packed;
+        probe.exports = exports;
+        if (!load_contracts(probe)) return 1;
+    }
 
     if (!write_bytes(out_path, packed.data(), packed.size())) {
         std::cerr << "error: cannot write .taobj: " << out_path << "\n";
@@ -833,6 +936,10 @@ int cmd_link(int argc, char **argv) {
         std::cerr << "error: --trust requires at least one --root .takey\n";
         return 1;
     }
+    if (require_signed && root_paths.empty()) {
+        std::cerr << "error: --require-signed requires at least one --root .takey\n";
+        return 1;
+    }
 
     /* Build offline trust store if --root given (enforced on all .talib inputs!) */
     ta_trust_store_t *store = nullptr;
@@ -849,13 +956,33 @@ int cmd_link(int argc, char **argv) {
             }
             ta_trust_store_add_root(store, rpk);
         }
-        for (const auto &tp : trust_paths) {
-            std::vector<uint8_t> tb;
-            if (!read_bytes(tp, tb) || ta_trust_store_add_doc(store, tb.data(), tb.size(), eff_now) != TA_OK) {
-                std::cerr << "error: invalid --trust doc: " << tp << "\n";
+        std::vector<std::vector<uint8_t>> tdocs(trust_paths.size());
+        std::vector<const uint8_t *> tptrs;
+        std::vector<size_t> tlens;
+        for (size_t ti = 0; ti < trust_paths.size(); ++ti) {
+            if (!read_bytes(trust_paths[ti], tdocs[ti])) {
+                std::cerr << "error: cannot read --trust doc: " << trust_paths[ti] << "\n";
                 ta_trust_store_destroy(store);
                 return 1;
             }
+            tptrs.push_back(tdocs[ti].data());
+            tlens.push_back(tdocs[ti].size());
+        }
+        std::vector<ta_status_t> tsts(trust_paths.size(), TA_OK);
+        ta_status_t tst = ta_trust_store_add_docs(store, tptrs.data(), tlens.data(), tptrs.size(),
+                                                  eff_now, tsts.data());
+        for (size_t ti = 0; ti < trust_paths.size(); ++ti) {
+            if (tsts[ti] == TA_ERR_TRUST_REVOKED || tsts[ti] == TA_ERR_TRUST_EXPIRED) {
+                std::cerr << "warning: --trust " << trust_paths[ti] << " grants nothing: "
+                          << ta_status_str(tsts[ti]) << "\n";
+            } else if (tsts[ti] != TA_OK) {
+                std::cerr << "error: invalid --trust doc: " << trust_paths[ti] << ": "
+                          << ta_status_str(tsts[ti]) << "\n";
+            }
+        }
+        if (tst != TA_OK) {
+            ta_trust_store_destroy(store);
+            return 1;
         }
     }
 
@@ -918,6 +1045,14 @@ int cmd_link(int argc, char **argv) {
         if (!pobj) {
             ta_export_view_free(&eview);
             std::cerr << "error: --provider-exp references unknown input object id '" << ps.obj_id << "'\n";
+            return 1;
+        }
+        /* The .taexp only names the contract; the provider object must itself declare it. */
+        if (!find_contract(*pobj, ps.block, eview.exec_api_hash)) {
+            std::cerr << "error: provider object '" << ps.obj_id << "' does not implement the contract "
+                      << ps.taexp_path << " (api_hash " << hex_str(eview.exec_api_hash, TA_HASH_SIZE)
+                      << ") in block '" << ps.block << "'\n";
+            ta_export_view_free(&eview);
             return 1;
         }
         ProviderDef &pd = providers[ps.prov_name];
@@ -1002,7 +1137,8 @@ int cmd_link(int argc, char **argv) {
         }
 
         std::vector<std::string> oc_args = {
-            "objcopy", "--remove-section=.ta.obj", "--remove-section=.ta.sig"
+            "objcopy", "--remove-section=.ta.obj", "--remove-section=.ta.sig",
+            "--remove-section=" TA_SEC_CONTRACT_PFX "*"
         };
 
         /* Validate & rebind every service import of this object */
@@ -1104,6 +1240,36 @@ int cmd_link(int argc, char **argv) {
         ld_args.push_back(rew_o);
     }
 
+    /* RELRO layout: every slot section the loader patches and then seals read-only gets pages of
+     * its own (page-aligned start, size rounded up to whole pages), so sealing it can never
+     * leave it writable next to ordinary data or make ordinary data read-only. */
+    {
+        std::string script;
+        for (const char *sec : {TA_SEC_IMPORT_SLOTS, TA_SEC_ERROR_SLOTS, TA_SEC_RT_HOOKS}) {
+            bool present = false;
+            for (const auto &o : objs) {
+                uint64_t a = 0, sz = 0;
+                if (find_elf_section_addr_size(o.raw, sec, a, sz) && sz != 0) { present = true; break; }
+            }
+            if (!present) continue;
+            script += std::string("  ") + sec + " ALIGN(" + std::to_string(TA_RELRO_PAGE_SIZE) + ") : { KEEP(*(" +
+                      sec + ")) . = ALIGN(" + std::to_string(TA_RELRO_PAGE_SIZE) + "); }\n";
+        }
+        if (!script.empty()) {
+            const std::string script_path = (scratch / "relro.ld").string();
+            std::ofstream sfs(script_path);
+            sfs << "SECTIONS\n{\n" << script << "}\nINSERT AFTER .data;\n";
+            if (!sfs) {
+                fs::remove_all(scratch);
+                std::cerr << "error: cannot write linker script\n";
+                return 1;
+            }
+            sfs.close();
+            ld_args.push_back("-T");
+            ld_args.push_back(script_path);
+        }
+    }
+
     /* Link rewritten objects into a clean PIC ELF64 ET_DYN */
     if (run_exec(ld_args) != 0) {
         fs::remove_all(scratch);
@@ -1162,6 +1328,40 @@ int cmd_link(int argc, char **argv) {
             std::cerr << "error: invalid --export-exp: " << ta_status_str(st) << "\n";
             return 1;
         }
+        /* The typed contract must be declared by one of the exporting objects, and every function
+         * it lists must be bound to that object's own export symbol. */
+        const LoadedObj *cobj = nullptr;
+        const OwnedContract *contract = nullptr;
+        for (const auto &o : objs) {
+            bool contributes = !export_from_ids.empty() ? export_from_ids.count(o.id) > 0
+                                                        : provider_obj_ids.count(o.id) == 0;
+            if (!contributes) continue;
+            if ((contract = find_contract(o, export_name, eview.exec_api_hash)) != nullptr) {
+                cobj = &o;
+                break;
+            }
+        }
+        if (!contract) {
+            std::cerr << "error: --export-exp " << export_exp_path << " (api_hash "
+                      << hex_str(eview.exec_api_hash, TA_HASH_SIZE) << ") is not the contract of block '"
+                      << export_name << "' declared by any exporting object\n";
+            ta_export_view_free(&eview);
+            return 1;
+        }
+        for (uint32_t fi = 0; fi < eview.header.fn_count; ++fi) {
+            std::string fname = pool_str(eview.strings, eview.fns[fi].name_str);
+            const OwnedExportFrag *own = nullptr;
+            for (const auto &e : cobj->exports) {
+                if (e.block_name == export_name && e.export_fn_name == fname) { own = &e; break; }
+            }
+            auto eit = export_fn_to_sym.find(fname);
+            if (!own || eit == export_fn_to_sym.end() || eit->second != own->elf_sym) {
+                std::cerr << "error: --export-exp function '" << fname << "' is not bound to the code of '"
+                          << cobj->id << "'\n";
+                ta_export_view_free(&eview);
+                return 1;
+            }
+        }
         abi_profile = eview.header.abi_profile;
         std::memcpy(api_hash, eview.exec_api_hash, TA_HASH_SIZE);
         for (uint32_t fi = 0; fi < eview.header.fn_count; ++fi) {
@@ -1173,9 +1373,10 @@ int cmd_link(int argc, char **argv) {
                 return 1;
             }
             uint64_t rva = 0;
-            if (!elf_find_symbol_rva(elf_bytes, eit->second, rva)) {
+            if (!elf_find_symbol_rva(elf_bytes, eit->second, rva, /*globals_only=*/true)) {
                 ta_export_view_free(&eview);
-                std::cerr << "error: exported ELF symbol not found in linked output: " << eit->second << "\n";
+                std::cerr << "error: exported ELF symbol is not a unique global symbol of default visibility "
+                             "in linked output: " << eit->second << "\n";
                 return 1;
             }
             ta_fn_binding_t fb{};
@@ -1195,8 +1396,9 @@ int cmd_link(int argc, char **argv) {
         uint32_t fidx = 0;
         for (const auto &[exp_fn, elf_sym] : export_fn_to_sym) {
             uint64_t rva = 0;
-            if (!elf_find_symbol_rva(elf_bytes, elf_sym, rva)) {
-                std::cerr << "error: exported ELF symbol not found in linked output: " << elf_sym << "\n";
+            if (!elf_find_symbol_rva(elf_bytes, elf_sym, rva, /*globals_only=*/true)) {
+                std::cerr << "error: exported ELF symbol is not a unique global symbol of default visibility "
+                             "in linked output: " << elf_sym << "\n";
                 return 1;
             }
             ta_fn_spec_t fs{};

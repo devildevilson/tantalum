@@ -316,13 +316,20 @@ fail:
  * Offline Trust Store
  * ============================================================================ */
 
+#define TA_GRANT_NO_PARENT SIZE_MAX
+
+/* A grant is only as good as the chain that issued it: `parent` is the index of the issuer's
+ * DELEGATOR grant this one was derived from (TA_GRANT_NO_PARENT for roots). Parents always
+ * precede children, so the chain is finite, and every check walks it to the root: a revocation
+ * or expiry of any ancestor disables the grant, whatever order documents were added in. */
 typedef struct stored_grant_s {
     uint8_t  pubkey[TA_PUBKEY_SIZE];
     uint8_t  key_id[TA_HASH_SIZE];
     uint8_t  allowed_roles;
     uint8_t  scope_kind;
     char    *scope;
-    uint64_t not_after_unix; /* 0 = no expiry */
+    uint64_t not_after_unix; /* 0 = no expiry; already narrowed by the parent and the document */
+    size_t   parent;
 } stored_grant_t;
 
 typedef struct stored_revoke_s {
@@ -438,7 +445,8 @@ static bool revoke_exact_exists(const ta_trust_store_t *store,
 static ta_status_t store_append_grant(ta_trust_store_t *store,
                                       const uint8_t pk[TA_PUBKEY_SIZE],
                                       uint8_t roles, uint8_t scope_kind,
-                                      const char *scope, uint64_t not_after) {
+                                      const char *scope, uint64_t not_after,
+                                      size_t parent) {
     if (store->grant_count == store->grant_cap) {
         size_t ncap = store->grant_cap ? store->grant_cap * 2u : 16u;
         stored_grant_t *p = realloc(store->grants, ncap * sizeof(stored_grant_t));
@@ -458,6 +466,22 @@ static ta_status_t store_append_grant(ta_trust_store_t *store,
     g->scope_kind = scope_kind;
     g->scope = scopy;
     g->not_after_unix = not_after;
+    g->parent = parent;
+    return TA_OK;
+}
+
+/* TA_OK if the grant and every ancestor up to its root are neither revoked nor expired. */
+static ta_status_t grant_chain_status(const ta_trust_store_t *store, size_t idx, uint64_t now_unix) {
+    while (idx != TA_GRANT_NO_PARENT) {
+        const stored_grant_t *g = &store->grants[idx];
+        if (is_revoked_for_grant(store, TA_TRUST_REVOKE_KEY_ID, g->key_id, g->scope_kind, g->scope)) {
+            return TA_ERR_TRUST_REVOKED;
+        }
+        if (now_unix != 0 && g->not_after_unix != 0 && now_unix > g->not_after_unix) {
+            return TA_ERR_TRUST_EXPIRED;
+        }
+        idx = g->parent;
+    }
     return TA_OK;
 }
 
@@ -486,22 +510,18 @@ static ta_status_t store_append_revoke(ta_trust_store_t *store,
 }
 
 typedef struct issuer_grant_snap_s {
+    size_t   idx;
     uint8_t  allowed_roles;
     uint8_t  scope_kind;
     char    *scope;
     uint64_t eff_exp;
 } issuer_grant_snap_t;
 
-static uint64_t max_expiry(uint64_t a, uint64_t b) {
-    if (a == 0 || b == 0) return 0; /* 0 = unbounded */
-    return a > b ? a : b;
-}
-
 ta_status_t ta_trust_store_add_root(ta_trust_store_t *store,
                                     const uint8_t root_pk[TA_PUBKEY_SIZE]) {
     if (!store || !root_pk) return TA_ERR_INVALID_ARG;
     return store_append_grant(store, root_pk, TA_TRUST_ROLES_KNOWN_MASK,
-                              TA_TRUST_SCOPE_PREFIX, "*", 0);
+                              TA_TRUST_SCOPE_PREFIX, "*", 0, TA_GRANT_NO_PARENT);
 }
 
 ta_status_t ta_trust_store_add_doc(ta_trust_store_t *store,
@@ -533,15 +553,9 @@ ta_status_t ta_trust_store_add_doc(ta_trust_store_t *store,
         const stored_grant_t *g = &store->grants[i];
         if (memcmp(g->key_id, doc.header.issuer_key_id, TA_HASH_SIZE) != 0) continue;
         if ((g->allowed_roles & TA_TRUST_ROLE_DELEGATOR) == 0) continue;
-        if (is_revoked_for_grant(store, TA_TRUST_REVOKE_KEY_ID, g->key_id,
-                                 g->scope_kind, g->scope)) {
-            saw_revoked = true;
-            continue;
-        }
-        if (now_unix != 0 && g->not_after_unix != 0 && now_unix > g->not_after_unix) {
-            saw_expired = true;
-            continue;
-        }
+        ta_status_t cs = grant_chain_status(store, i, now_unix);
+        if (cs == TA_ERR_TRUST_REVOKED) { saw_revoked = true; continue; }
+        if (cs != TA_OK) { saw_expired = true; continue; }
         if (!have_pk) {
             memcpy(issuer_pk, g->pubkey, TA_PUBKEY_SIZE);
             have_pk = true;
@@ -563,10 +577,7 @@ ta_status_t ta_trust_store_add_doc(ta_trust_store_t *store,
 
     /* Snapshot active issuer grants before mutating store->grants */
     issuer_grant_snap_t *ig_snaps = calloc(active_cnt, sizeof(issuer_grant_snap_t));
-    uint64_t *grant_eff_exps = doc.header.grant_count ? calloc(doc.header.grant_count, sizeof(uint64_t)) : NULL;
-    if (!ig_snaps || (doc.header.grant_count && !grant_eff_exps)) {
-        free(ig_snaps);
-        free(grant_eff_exps);
+    if (!ig_snaps) {
         ta_trust_doc_view_free(&doc);
         return TA_ERR_OUT_OF_MEMORY;
     }
@@ -576,9 +587,8 @@ ta_status_t ta_trust_store_add_doc(ta_trust_store_t *store,
         const stored_grant_t *g = &store->grants[i];
         if (memcmp(g->key_id, doc.header.issuer_key_id, TA_HASH_SIZE) != 0) continue;
         if ((g->allowed_roles & TA_TRUST_ROLE_DELEGATOR) == 0) continue;
-        if (is_revoked_for_grant(store, TA_TRUST_REVOKE_KEY_ID, g->key_id,
-                                 g->scope_kind, g->scope)) continue;
-        if (now_unix != 0 && g->not_after_unix != 0 && now_unix > g->not_after_unix) continue;
+        if (grant_chain_status(store, i, now_unix) != TA_OK) continue;
+        ig_snaps[wi].idx = i;
         size_t slen = strlen(g->scope);
         ig_snaps[wi].scope = malloc(slen + 1u);
         if (!ig_snaps[wi].scope) { st = TA_ERR_OUT_OF_MEMORY; goto done; }
@@ -601,25 +611,16 @@ ta_status_t ta_trust_store_add_doc(ta_trust_store_t *store,
         scope_buf[s.len] = '\0';
 
         bool covered = false;
-        uint64_t best_exp = 0;
-        for (size_t k = 0; k < wi; ++k) {
+        for (size_t k = 0; k < wi && !covered; ++k) {
             /* Monotone role & scope attenuation */
-            if ((doc.grants[i].allowed_roles & ~ig_snaps[k].allowed_roles) != 0) continue;
-            if (!scope_is_narrowed(ig_snaps[k].scope_kind, ig_snaps[k].scope,
-                                   doc.grants[i].scope_kind, scope_buf)) continue;
-            uint64_t cand_exp = min_expiry(ig_snaps[k].eff_exp, doc.grants[i].not_after_unix);
-            if (!covered) {
-                best_exp = cand_exp;
-                covered = true;
-            } else {
-                best_exp = max_expiry(best_exp, cand_exp);
-            }
+            covered = (doc.grants[i].allowed_roles & ~ig_snaps[k].allowed_roles) == 0 &&
+                      scope_is_narrowed(ig_snaps[k].scope_kind, ig_snaps[k].scope,
+                                        doc.grants[i].scope_kind, scope_buf);
         }
         if (!covered) {
             st = TA_ERR_TRUST_UNAUTHORIZED;
             goto done;
         }
-        grant_eff_exps[i] = best_exp;
     }
 
     /* Apply revocations scoped to the issuer's authorized scopes (never outside issuer's scope) */
@@ -639,11 +640,18 @@ ta_status_t ta_trust_store_add_doc(ta_trust_store_t *store,
         memcpy(scope_buf, s.ptr, s.len);
         scope_buf[s.len] = '\0';
 
-        st = store_append_grant(store, doc.grants[i].subject_pubkey,
-                                doc.grants[i].allowed_roles,
-                                doc.grants[i].scope_kind, scope_buf,
-                                grant_eff_exps[i]);
-        if (st != TA_OK) goto done;
+        /* One stored grant per covering issuer grant, each chained to that parent. */
+        for (size_t k = 0; k < wi; ++k) {
+            if ((doc.grants[i].allowed_roles & ~ig_snaps[k].allowed_roles) != 0) continue;
+            if (!scope_is_narrowed(ig_snaps[k].scope_kind, ig_snaps[k].scope,
+                                   doc.grants[i].scope_kind, scope_buf)) continue;
+            st = store_append_grant(store, doc.grants[i].subject_pubkey,
+                                    doc.grants[i].allowed_roles,
+                                    doc.grants[i].scope_kind, scope_buf,
+                                    min_expiry(ig_snaps[k].eff_exp, doc.grants[i].not_after_unix),
+                                    ig_snaps[k].idx);
+            if (st != TA_OK) goto done;
+        }
     }
 
     st = TA_OK;
@@ -651,9 +659,66 @@ ta_status_t ta_trust_store_add_doc(ta_trust_store_t *store,
 done:
     for (size_t k = 0; k < wi; ++k) free(ig_snaps[k].scope);
     free(ig_snaps);
-    free(grant_eff_exps);
     ta_trust_doc_view_free(&doc);
     return st;
+}
+
+/* Status of the best DELEGATOR grant held by issuer_key_id: TA_OK if any has an active chain. */
+static ta_status_t issuer_chain_status(const ta_trust_store_t *store,
+                                       const uint8_t issuer_key_id[TA_HASH_SIZE], uint64_t now_unix) {
+    bool saw_revoked = false, saw_expired = false;
+    for (size_t i = 0; i < store->grant_count; ++i) {
+        const stored_grant_t *g = &store->grants[i];
+        if (memcmp(g->key_id, issuer_key_id, TA_HASH_SIZE) != 0) continue;
+        if ((g->allowed_roles & TA_TRUST_ROLE_DELEGATOR) == 0) continue;
+        ta_status_t cs = grant_chain_status(store, i, now_unix);
+        if (cs == TA_OK) return TA_OK;
+        if (cs == TA_ERR_TRUST_REVOKED) saw_revoked = true; else saw_expired = true;
+    }
+    if (saw_revoked) return TA_ERR_TRUST_REVOKED;
+    return saw_expired ? TA_ERR_TRUST_EXPIRED : TA_ERR_TRUST_UNAUTHORIZED;
+}
+
+ta_status_t ta_trust_store_add_docs(ta_trust_store_t *store,
+                                    const uint8_t *const *docs, const size_t *doc_lens,
+                                    size_t count, uint64_t now_unix,
+                                    ta_status_t *out_statuses) {
+    if (!store || (count && (!docs || !doc_lens))) return TA_ERR_INVALID_ARG;
+    ta_status_t *sts = calloc(count ? count : 1u, sizeof(ta_status_t));
+    bool *added = calloc(count ? count : 1u, sizeof(bool));
+    if (!sts || !added) { free(sts); free(added); return TA_ERR_OUT_OF_MEMORY; }
+
+    bool progress = true;
+    while (progress) {
+        progress = false;
+        for (size_t i = 0; i < count; ++i) {
+            if (added[i]) continue;
+            sts[i] = ta_trust_store_add_doc(store, docs[i], doc_lens[i], now_unix);
+            if (sts[i] == TA_OK) { added[i] = true; progress = true; }
+            else if (sts[i] == TA_ERR_OUT_OF_MEMORY) { progress = false; break; }
+        }
+    }
+
+    /* Final status does not depend on order: a document added before its issuer was revoked
+     * reports the same as one rejected after. */
+    ta_status_t first_err = TA_OK;
+    for (size_t i = 0; i < count; ++i) {
+        if (added[i]) {
+            ta_trust_doc_view_t doc;
+            if (ta_parse_trust_doc(docs[i], doc_lens[i], &doc) == TA_OK) {
+                sts[i] = issuer_chain_status(store, doc.header.issuer_key_id, now_unix);
+                ta_trust_doc_view_free(&doc);
+            }
+        }
+        if (out_statuses) out_statuses[i] = sts[i];
+        if (first_err == TA_OK && sts[i] != TA_OK &&
+            sts[i] != TA_ERR_TRUST_REVOKED && sts[i] != TA_ERR_TRUST_EXPIRED) {
+            first_err = sts[i];
+        }
+    }
+    free(sts);
+    free(added);
+    return first_err;
 }
 
 static uint8_t sig_role_to_trust_bit(uint8_t sig_role) {
@@ -697,10 +762,9 @@ ta_status_t ta_trust_store_verify_sig(const ta_trust_store_t *store,
             if (memcmp(g->key_id, se->key_id, TA_HASH_SIZE) != 0) continue;
             if ((g->allowed_roles & needed_bit) == 0) continue;
             if (!scope_matches(g->scope_kind, g->scope, subject_id)) continue;
-            if (now_unix != 0 && g->not_after_unix != 0 && now_unix > g->not_after_unix) {
-                saw_expired = true;
-                continue;
-            }
+            ta_status_t cs = grant_chain_status(store, g_idx, now_unix);
+            if (cs == TA_ERR_TRUST_REVOKED) { saw_revoked = true; continue; }
+            if (cs != TA_OK) { saw_expired = true; continue; }
             if (ta_ed25519_verify_artifact(payload_hash, g->pubkey, se->role, se->signature) == TA_OK) {
                 return TA_OK;
             }

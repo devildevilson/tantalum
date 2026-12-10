@@ -20,7 +20,8 @@ bool in_bounds(uint64_t off, uint64_t sz, size_t total) {
 
 bool elf_find_symbol_rva(const std::vector<uint8_t> &elf_bytes,
                          const std::string &sym_name,
-                         uint64_t &out_rva) {
+                         uint64_t &out_rva,
+                         bool globals_only) {
     if (elf_bytes.size() < sizeof(Elf64_Ehdr)) return false;
     Elf64_Ehdr ehdr{};
     std::memcpy(&ehdr, elf_bytes.data(), sizeof(ehdr));
@@ -33,6 +34,11 @@ bool elf_find_symbol_rva(const std::vector<uint8_t> &elf_bytes,
         return false;
     }
 
+    /* Every definition is considered, not the first one: sealed .talib internals become
+     * STB_LOCAL and may share a name with an export, so a name that resolves to more than one
+     * address is ambiguous and rejected. */
+    bool found = false;
+    uint64_t found_rva = 0;
     for (uint16_t i = 1; i < ehdr.e_shnum; ++i) {
         Elf64_Shdr sh{};
         std::memcpy(&sh, elf_bytes.data() + ehdr.e_shoff + i * sizeof(Elf64_Shdr), sizeof(sh));
@@ -52,14 +58,20 @@ bool elf_find_symbol_rva(const std::vector<uint8_t> &elf_bytes,
             Elf64_Sym sym{};
             std::memcpy(&sym, elf_bytes.data() + sh.sh_offset + s * sizeof(Elf64_Sym), sizeof(sym));
             if (sym.st_shndx == SHN_UNDEF || sym.st_name >= str_sh.sh_size) continue;
+            if (ELF64_ST_TYPE(sym.st_info) == STT_SECTION || ELF64_ST_TYPE(sym.st_info) == STT_FILE) continue;
+            const unsigned bind = ELF64_ST_BIND(sym.st_info);
+            if (globals_only && bind != STB_GLOBAL && bind != STB_WEAK) continue;
+            if (globals_only && ELF64_ST_VISIBILITY(sym.st_other) != STV_DEFAULT &&
+                ELF64_ST_VISIBILITY(sym.st_other) != STV_PROTECTED) continue;
             const char *name = strtab + sym.st_name;
-            if (sym_name == name) {
-                out_rva = sym.st_value;
-                return true;
-            }
+            if (sym_name != name) continue;
+            if (found && found_rva != sym.st_value) return false; /* ambiguous */
+            found = true;
+            found_rva = sym.st_value;
         }
     }
-    return false;
+    if (found) out_rva = found_rva;
+    return found;
 }
 
 bool elf_patch_symbol_u64(std::vector<uint8_t> &elf_bytes,
@@ -80,6 +92,9 @@ bool elf_patch_symbol_u64(std::vector<uint8_t> &elf_bytes,
         return false;
     }
 
+    /* Resolve the target first; a name defined at more than one place is ambiguous. */
+    bool found = false;
+    Elf64_Sym target{};
     for (uint16_t i = 1; i < ehdr.e_shnum; ++i) {
         Elf64_Shdr sh{};
         std::memcpy(&sh, elf_bytes.data() + ehdr.e_shoff + i * sizeof(Elf64_Shdr), sizeof(sh));
@@ -102,7 +117,17 @@ bool elf_patch_symbol_u64(std::vector<uint8_t> &elf_bytes,
                 continue;
             }
             if (sym_name != (strtab + sym.st_name)) continue;
-
+            if (found && (target.st_value != sym.st_value || target.st_shndx != sym.st_shndx)) {
+                out_err = "link-time ID target symbol '" + sym_name + "' is defined more than once";
+                return false;
+            }
+            found = true;
+            target = sym;
+        }
+    }
+    if (found) {
+        {
+            const Elf64_Sym &sym = target;
             Elf64_Shdr sec_sh{};
             std::memcpy(&sec_sh, elf_bytes.data() + ehdr.e_shoff + sym.st_shndx * sizeof(Elf64_Shdr),
                         sizeof(sec_sh));
@@ -166,7 +191,8 @@ bool elf_upsert_sections(const std::vector<uint8_t> &in_elf,
     std::memcpy(shdrs.data(), in_elf.data() + ehdr.e_shoff,
                 static_cast<size_t>(ehdr.e_shnum) * sizeof(Elf64_Shdr));
 
-    const Elf64_Shdr &old_shstr_hdr = shdrs[ehdr.e_shstrndx];
+    // Copy by value: `shdrs` grows via push_back below, which would invalidate a reference.
+    const Elf64_Shdr old_shstr_hdr = shdrs[ehdr.e_shstrndx];
     if (!in_bounds(old_shstr_hdr.sh_offset, old_shstr_hdr.sh_size, in_elf.size()) ||
         old_shstr_hdr.sh_size == 0) {
         out_err = "invalid .shstrtab section";

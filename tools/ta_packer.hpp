@@ -23,11 +23,15 @@ struct ElfAddedSection {
 
 /*
  * Looks up a defined symbol's st_value (RVA) in an ELF64 ET_DYN/ET_REL image
- * (searches .symtab and .dynsym). Returns true if found.
+ * (searches .symtab and .dynsym). Returns false if the name is not defined or is defined at
+ * more than one address. With globals_only, only STB_GLOBAL/STB_WEAK symbols of default or
+ * protected visibility count: use it for exports, so a sealed (local) internal of another
+ * library can never be bound as one.
  */
 bool elf_find_symbol_rva(const std::vector<uint8_t> &elf_bytes,
                          const std::string &sym_name,
-                         uint64_t &out_rva);
+                         uint64_t &out_rva,
+                         bool globals_only = false);
 
 /*
  * Patches a little-endian uint64_t value directly at (sym + offset) inside an

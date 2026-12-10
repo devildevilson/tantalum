@@ -109,6 +109,7 @@ bool read_file(const std::string &path, std::vector<uint8_t> &out) {
 void run_stage1_e2e(const std::string &ta_cli, const std::string &sample_so) {
     namespace fs = std::filesystem;
     fs::path tmp_dir = fs::temp_directory_path() / "tantalum_stage1_e2e";
+    fs::remove_all(tmp_dir);  // keygen refuses to overwrite keys left by an aborted run
     fs::create_directories(tmp_dir);
 
     std::string pub_key_path = (tmp_dir / "publisher.takey").string();

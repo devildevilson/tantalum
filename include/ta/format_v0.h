@@ -52,6 +52,13 @@ extern "C" {
 #define TA_SEC_SIG          ".ta.sig"
 #define TA_SEC_DOC          ".ta.doc"
 #define TA_SEC_HINTS        ".ta.hints"
+/* ET_REL only: canonical TAEX contract of one export block, named
+ * ".ta.contract.<module>:<block>"; hashed into payload_hash, stripped from .tadyn. */
+#define TA_SEC_CONTRACT_PFX ".ta.contract."
+
+/* .ta.import_slots, .ta.error_slots and .ta.rt_hooks of a .tadyn each start on a page boundary
+ * and span whole pages, so the loader can seal them read-only (RELRO) before activation. */
+#define TA_RELRO_PAGE_SIZE 4096u
 
 /* Domain separation prefixes (include trailing NUL byte in hash/signature input) */
 #define TA_DOMAIN_PAYLOAD_V1     "tantalum-payload-v1"

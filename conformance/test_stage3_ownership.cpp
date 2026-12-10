@@ -275,6 +275,7 @@ void test_ownership_e2e_with_budget_allocator(const std::string &ta_cli,
   std::string pack_cmd =
       "\"" + ta_cli + "\" obj-pack"
       " --in \"" + budget_o + "\" --out \"" + budget_obj + "\" --module budget_alloc"
+      " --contract v1=\"" + alloc_exp + "\""
       " --export v1:std:allocate:budget_allocate"
       " --export v1:std:free:budget_free"
       " --export v1:std:set_budget:budget_set_budget"

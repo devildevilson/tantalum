@@ -734,6 +734,8 @@ bool analyzer::synthesize_lambda_or_local_fn(const fn_decl &lf,
           fail(cloc, "cannot move type '" + res_.types[vtid].name + "' (move is deleted)");
           return false;
         }
+        if (!check_move_vs_pending_defers(vname, cloc)) return false;
+        if (!check_not_alloc_bound(vname, cloc, "move")) return false;
         vb->is_moved = true;
       } else if (!is_ref && res_.types[vtid].is_move_only) {
         fail(cloc, "cannot capture move-only variable '" + vname + "' by value; use '[move " + vname + "]'");
@@ -924,6 +926,8 @@ bool analyzer::synthesize_lambda_or_local_fn(const fn_decl &lf,
     value_guard g_fn_params(cur_fn_params_);
     value_guard g_scopes(scopes_);
     value_guard g_loop(loop_depth_, 0);
+    value_guard g_loop_moves(loop_move_stack_, decltype(loop_move_stack_){});
+    value_guard g_loop_iter(next_loop_iter_var_, std::string{});
     value_guard g_unsafe(unsafe_depth_);
     value_guard g_defer(defer_depth_, 0);
     value_guard g_rem_stmts(remaining_stmts_stack_, decltype(remaining_stmts_stack_){});
@@ -1283,6 +1287,89 @@ bool analyzer::stmt_uses_var(const stmt *s, const std::string &vname) {
 }
 
 
+std::string analyzer::alloc_bound_of(const std::string &name) const {
+  for (size_t si = scopes_.size(); si > 0; --si) {
+    auto it = scopes_[si - 1].find(name);
+    if (it == scopes_[si - 1].end()) continue;
+    if (!it->second.alloc_bound_to.empty()) return it->second.alloc_bound_to;
+    if (!it->second.is_narrow_alias) break; // narrowing aliases share their origin's storage
+  }
+  return {};
+}
+
+
+bool analyzer::check_not_alloc_bound(const std::string &name, source_loc loc, const char *what) {
+  std::string a = alloc_bound_of(name);
+  if (a.empty()) return true;
+  fail(loc, std::string("cannot ") + what + " '" + name + "': it is allocated by local allocator '" + a +
+            "' and must not outlive it");
+  return false;
+}
+
+
+bool analyzer::bind_alloc_result(const expr *e, const std::string &alloc_root) {
+  if (e == alloc_init_slot_ && e) {
+    if (!alloc_slot_is_return_) {
+      alloc_init_bound_ = alloc_root;
+      return true;
+    }
+    const var_binding *avb = alloc_root == "this" ? nullptr : lookup_var(alloc_root);
+    if (alloc_root == "this" || (avb && avb->is_param)) return true; // the caller owns the allocator
+    fail(e->loc, "cannot return a value allocated by local allocator '" + alloc_root +
+                 "': it would outlive the allocator");
+    return false;
+  }
+  fail(e->loc, "value allocated by local allocator '" + alloc_root +
+               "' must directly initialize a local variable or be returned: it cannot outlive the allocator");
+  return false;
+}
+
+
+bool analyzer::check_alloc_not_in_use(const std::string &name, source_loc loc, const char *what) {
+  for (const auto &sc : scopes_) {
+    for (const auto &[vname, vb] : sc) {
+      if (vb.alloc_bound_to == name && !vb.is_moved) {
+        fail(loc, std::string("cannot ") + what + " allocator '" + name + "' while '" + vname +
+                  "' allocated from it is alive");
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+
+std::string analyzer::call_result_alloc(const std::vector<call_effect_arg> &args, uint32_t result_tid) {
+  if (result_tid == UINT32_MAX || !res_.types[result_tid].needs_drop) return {};
+  for (const auto &ca : args) {
+    if (!ca.arg || !ca.writable) continue;
+    const auto &pt = res_.types[strip_ref(ca.param_tid)];
+    if (pt.kind != sem_type_kind::class_t || !methods_.count(pt.name + "::allocate") ||
+        !methods_.count(pt.name + "::free")) {
+      continue;
+    }
+    std::string rv, rf;
+    if (!extract_direct_lvalue_path(ca.arg, rv, rf)) {
+      if (ca.arg->kind != expr_kind::ident) continue;
+      rv = ca.arg->text; // a `ref mut` to an allocator
+    }
+    if (rv == "this" || lookup_var(rv)) return rv;
+  }
+  return {};
+}
+
+
+bool analyzer::check_move_vs_pending_defers(const std::string &vname, source_loc loc) {
+  for (const stmt *ds : active_defers_) {
+    if (stmt_uses_var(ds, vname)) {
+      fail(loc, "cannot move '" + vname + "': a pending defer/errdefer uses it and would run after the move");
+      return false;
+    }
+  }
+  return true;
+}
+
+
 bool analyzer::is_var_used_later(const std::string &vname, uint32_t decl_scope) const {
   for (const stmt *ds : active_defers_) {
     if (stmt_uses_var(ds, vname)) return true;
@@ -1362,7 +1449,13 @@ std::vector<borrow_origin> analyzer::extract_expr_borrows(const expr *e, bool as
   if (e->kind == expr_kind::ident) {
     uint32_t sc = 0;
     var_binding *vb = lookup_var_with_scope(e->text, sc);
-    if (!vb) return out;
+    if (!vb) {
+      // Unqualified field of `this` (also a lambda capture): borrowed through the receiver.
+      if (!cur_owner_class_.empty() && has_this_field(e->text)) {
+        out.push_back({"this", e->text, 0, true, as_mut, enforce_excl});
+      }
+      return out;
+    }
     if (res_.types[vb->type_id].contains_ref) {
       for (auto bo : vb->borrows) {
         if (!as_mut) bo.is_mut = false;
@@ -1545,6 +1638,203 @@ bool analyzer::check_call_aliasing(source_loc loc, const std::vector<call_borrow
     }
   }
   return true;
+}
+
+
+bool analyzer::check_borrow_store(source_loc loc, const expr *dst, uint32_t dst_decl_tid,
+                                  std::vector<borrow_origin> rhs, bool replace) {
+  if (rhs.empty() && !replace) return true;
+  // A static (module-level or function-local `static`) outlives every local and parameter.
+  const expr *lroot = dst;
+  while (lroot && (lroot->kind == expr_kind::field || lroot->kind == expr_kind::index) && lroot->lhs) {
+    lroot = lroot->lhs.get();
+  }
+  if (lroot && lroot->kind == expr_kind::ident && !lookup_var(lroot->text)) {
+    // Unqualified field of `this` in a method: only parameters outlive the call.
+    const bool this_field = !cur_owner_class_.empty() && has_this_field(lroot->text);
+    bool ref_capture = false;
+    if (this_field) {
+      for (const auto &f : res_.types[named_types_.at(cur_owner_class_)].fields) {
+        if (f.name == lroot->text) ref_capture = f.is_ref_capture;
+      }
+    }
+    if (ref_capture && !rhs.empty()) {
+      // `[&v]` writes the enclosing function's variable, whose lifetime the lambda cannot see.
+      const auto &bo = rhs.front();
+      const std::string what = (bo.root_var == "this" && !bo.field_name.empty()) ? bo.field_name : bo.root_var;
+      fail(loc, "cannot store a borrow of '" + what + "' into by-reference capture '" + lroot->text + "'");
+      return false;
+    }
+    for (const auto &bo : rhs) {
+      if (this_field && bo.is_param) continue;
+      fail(loc, "borrowed value from '" + bo.root_var + "' does not live long enough for " +
+                (this_field ? "field '" : "static '") + lroot->text + "'");
+      return false;
+    }
+    return true;
+  }
+
+  if (dst->kind == expr_kind::ident && res_.types[dst_decl_tid].kind != sem_type_kind::ref_t) {
+    uint32_t dst_scope = 0;
+    var_binding *dst_vb = lookup_var_with_scope(dst->text, dst_scope);
+    if (!dst_vb) return true;
+    for (const auto &bo : rhs) {
+      if (bo.root_var == dst->text) continue; // a value cannot outlive itself
+      if ((dst_vb->is_param && !bo.is_param) || (!bo.is_param && bo.root_scope > dst_scope)) {
+        fail(loc, "borrowed value from '" + bo.root_var +
+                  "' does not live long enough for outer variable '" + dst->text + "'");
+        return false;
+      }
+      if (bo.enforce_exclusivity &&
+          !check_borrow_conflict(loc, bo.root_var, bo.field_name, bo.is_mut, dst->text)) {
+        return false;
+      }
+    }
+    if (replace) {
+      dst_vb->borrows = std::move(rhs);
+    } else {
+      for (auto &bo : rhs) {
+        if (bo.root_var != dst->text) dst_vb->borrows.push_back(std::move(bo));
+      }
+    }
+    return true;
+  }
+
+  // Through `ref mut`, a struct field (`outer.v = ...`), or an array/view element (`arr[0] = ...`)
+  auto lhs_origins = extract_expr_borrows(dst, true, false);
+  bool dst_is_param = false;
+  uint32_t min_dst_scope = UINT32_MAX;
+  std::string dst_desc = "target";
+  for (const auto &lo : lhs_origins) {
+    if (lo.is_param) {
+      dst_is_param = true;
+      min_dst_scope = 0;
+      dst_desc = lo.root_var;
+    } else if (lo.root_scope < min_dst_scope) {
+      min_dst_scope = lo.root_scope;
+      dst_desc = lo.root_var;
+    }
+  }
+  if (min_dst_scope == UINT32_MAX) return true;
+  for (const auto &bo : rhs) {
+    if ((dst_is_param && !bo.is_param) || (!bo.is_param && bo.root_scope > min_dst_scope)) {
+      fail(loc, "borrowed value from '" + bo.root_var + "' does not live long enough for '" + dst_desc + "'");
+      return false;
+    }
+    if (bo.enforce_exclusivity &&
+        !check_borrow_conflict(loc, bo.root_var, bo.field_name, bo.is_mut, dst_desc)) {
+      return false;
+    }
+  }
+  // Propagate borrows onto the owning outer aggregate if it's a direct local variable
+  std::string root_v, root_f;
+  if (extract_direct_lvalue_path(dst, root_v, root_f)) {
+    if (auto *rvb = lookup_var(root_v)) {
+      rvb->borrows.insert(rvb->borrows.end(), rhs.begin(), rhs.end());
+    }
+  }
+  return true;
+}
+
+
+bool analyzer::check_call_borrow_effects(source_loc loc, const std::vector<call_effect_arg> &args,
+                                         std::vector<call_borrow_access> &acc) {
+  auto &einfo = res_.fn_expr_info[cur_fn_sym_];
+  auto arg_tid = [&](const expr *a) -> uint32_t {
+    auto it = einfo.find(a);
+    return it == einfo.end() ? UINT32_MAX : it->second.type_id;
+  };
+  auto writes_view = [&](uint32_t pt) {
+    const auto &t = res_.types[pt];
+    return (t.kind == sem_type_kind::ref_t && t.is_mut_ref) || (t.kind == sem_type_kind::view_t && t.is_mut_view) ||
+           (t.kind == sem_type_kind::runtime_iface_t && t.runtime_own == TA_OWN_MUT_BORROW);
+  };
+
+  // 1. Arguments that are not plain lvalues but carry borrows (`a.view_mut()`, `r`, ...) take part
+  //    in the same-call aliasing check.
+  for (const auto &ca : args) {
+    if (!ca.arg) continue;
+    uint32_t at = arg_tid(ca.arg);
+    if (at == UINT32_MAX || !res_.types[at].contains_ref) continue;
+    for (const auto &bo : extract_expr_borrows(ca.arg, writes_view(ca.param_tid), true)) {
+      if (bo.enforce_exclusivity) acc.push_back({bo.root_var, bo.field_name, bo.is_mut});
+    }
+  }
+  if (!check_call_aliasing(loc, acc)) return false;
+
+  // 2. Stores the callee can make: into a writable argument whose target holds references, from
+  //    whatever the callee can reach through the other arguments.
+  for (size_t i = 0; i < args.size(); ++i) {
+    const auto &dst = args[i];
+    if (!dst.arg || !dst.writable) continue;
+    const auto &pt = res_.types[dst.param_tid];
+    uint32_t target_tid = dst.param_tid;
+    if (pt.kind == sem_type_kind::ref_t || pt.kind == sem_type_kind::view_t) target_tid = pt.elem_type_id;
+    if (!res_.types[target_tid].contains_ref) continue;
+    std::vector<borrow_origin> src;
+    for (size_t j = 0; j < args.size(); ++j) {
+      if (j == i || !args[j].arg) continue;
+      const expr *a = args[j].arg;
+      uint32_t at = arg_tid(a);
+      const bool carries = at != UINT32_MAX && res_.types[at].contains_ref;
+      const bool param_is_ref = res_.types[args[j].param_tid].kind == sem_type_kind::ref_t;
+      if (carries) {
+        auto sub = extract_expr_borrows(a, false, false);
+        src.insert(src.end(), sub.begin(), sub.end());
+      }
+      if (args[j].by_ptr || param_is_ref) {
+        std::string rv, rf;
+        uint32_t sc = 0;
+        if (extract_direct_lvalue_path(a, rv, rf)) {
+          if (rv == "this") {
+            src.push_back({"this", rf, 0, true, false, false});
+          } else if (var_binding *vb = lookup_var_with_scope(rv, sc)) {
+            src.push_back({rv, rf, sc, vb->is_param, false, false});
+          }
+        }
+      }
+    }
+    uint32_t dst_decl = arg_tid(dst.arg);
+    if (dst.arg->kind == expr_kind::ident) {
+      if (var_binding *vb = lookup_var(dst.arg->text)) dst_decl = vb->type_id;
+    }
+    if (dst_decl == UINT32_MAX) continue;
+    if (!check_borrow_store(dst.arg->loc, dst.arg, dst_decl, std::move(src), false)) return false;
+  }
+  return true;
+}
+
+
+std::vector<borrow_origin> analyzer::borrows_for(const expr *e, uint32_t target_tid, bool as_mut, bool excl) {
+  auto out = extract_expr_borrows(e, as_mut, excl);
+  if (res_.types[target_tid].kind != sem_type_kind::ref_t) return out;
+  std::string rv, rf;
+  if (!extract_direct_lvalue_path(e, rv, rf)) return out;
+  if (rv == "this") {
+    out.push_back({"this", rf, 0, true, as_mut, excl});
+    return out;
+  }
+  uint32_t sc = 0;
+  const var_binding *vb = lookup_var_with_scope(rv, sc);
+  if (!vb) return out;
+  for (const auto &bo : out) {
+    if (bo.root_var == rv && bo.field_name == rf) return out;
+  }
+  out.push_back({rv, rf, sc, vb->is_param, as_mut, excl});
+  return out;
+}
+
+
+bool analyzer::check_narrowed_mut_arg(const expr *arg, uint32_t param_tid) {
+  if (!arg || arg->kind != expr_kind::ident) return true;
+  const var_binding *vb = lookup_var(arg->text);
+  if (!vb || !vb->is_narrow_alias) return true;
+  uint32_t target = param_tid;
+  if (res_.types[target].kind == sem_type_kind::ref_t) target = res_.types[target].elem_type_id;
+  if (target == vb->type_id) return true;
+  fail(arg->loc, "cannot pass '" + arg->text + "' (narrowed to " + res_.types[vb->type_id].name +
+                 ") as mutable " + res_.types[target].name + ": the callee could change its alternative");
+  return false;
 }
 
 

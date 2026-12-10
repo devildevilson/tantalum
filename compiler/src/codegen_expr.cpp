@@ -106,6 +106,9 @@ LLVMValueRef llvm_emitter::emit_expr(const expr *e) {
   }
 
   switch (e->kind) {
+    case expr_kind::int_lit:
+      // Only 128-bit literals above INT64_MAX reach here (others are folded constants).
+      return LLVMConstInt(lty, static_cast<unsigned long long>(e->int_val), 0);
     case expr_kind::null_lit:
       return LLVMConstPointerNull(ptr_type());
 

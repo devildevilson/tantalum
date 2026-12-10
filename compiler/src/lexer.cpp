@@ -4,6 +4,7 @@
 #include "lexer.hpp"
 
 #include <cctype>
+#include <cerrno>
 #include <cstdlib>
 #include <unordered_map>
 
@@ -550,7 +551,13 @@ lex_result lex_source(const std::string &src, uint32_t file_id) {
         t.float_val = std::strtod(raw.c_str(), nullptr);
       } else {
         t.kind = token_kind::int_lit;
+        errno = 0;
         t.int_val = std::strtoull(raw.c_str(), nullptr, is_hex ? 16 : 10);
+        if (errno == ERANGE) {
+          res.error = std::to_string(loc.line) + ":" + std::to_string(loc.col) +
+                      ": integer literal " + raw + " exceeds 64 bits";
+          return res;
+        }
       }
       res.tokens.push_back(std::move(t));
       continue;

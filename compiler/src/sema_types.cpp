@@ -123,6 +123,7 @@ uint32_t analyzer::intern_tuple_type(const std::vector<uint32_t> &elem_tids) {
     if (res_.types[et].needs_drop) t.needs_drop = true;
     if (res_.types[et].drop_has_error) t.drop_has_error = true;
     if (res_.types[et].is_move_only) t.is_move_only = true;
+    if (res_.types[et].contains_ref) t.contains_ref = true;
   }
   uint32_t id = static_cast<uint32_t>(res_.types.size());
   res_.types.push_back(std::move(t));
@@ -160,6 +161,7 @@ uint32_t analyzer::intern_named_tuple_type(const std::vector<uint32_t> &elem_tid
     if (res_.types[et].needs_drop) t.needs_drop = true;
     if (res_.types[et].drop_has_error) t.drop_has_error = true;
     if (res_.types[et].is_move_only) t.is_move_only = true;
+    if (res_.types[et].contains_ref) t.contains_ref = true;
   }
   uint32_t id = static_cast<uint32_t>(res_.types.size());
   res_.types.push_back(std::move(t));
@@ -260,6 +262,7 @@ uint32_t analyzer::intern_array_type(uint32_t elem_tid, uint64_t len) {
     t.drop_has_error = res_.types[elem_tid].drop_has_error;
   }
   t.is_move_only = res_.types[elem_tid].is_move_only;
+  t.contains_ref = len > 0 && res_.types[elem_tid].contains_ref;
   uint32_t id = static_cast<uint32_t>(res_.types.size());
   res_.types.push_back(std::move(t));
   return id;
@@ -282,6 +285,7 @@ uint32_t analyzer::intern_unique_type(uint32_t elem_tid) {
   t.needs_drop = true;
   t.drop_has_error = res_.types[elem_tid].drop_has_error;
   t.is_move_only = true;
+  t.contains_ref = res_.types[elem_tid].contains_ref;
   uint32_t id = static_cast<uint32_t>(res_.types.size());
   res_.types.push_back(std::move(t));
   return id;
@@ -318,6 +322,7 @@ uint32_t analyzer::intern_shared_type(uint32_t elem_tid, source_loc loc) {
   t.needs_drop = true;
   t.drop_has_error = false;
   t.is_move_only = true;
+  t.contains_ref = res_.types[elem_tid].contains_ref;
   uint32_t id = static_cast<uint32_t>(res_.types.size());
   res_.types.push_back(std::move(t));
   return id;
@@ -384,6 +389,7 @@ uint32_t analyzer::intern_runtime_iface_type(uint32_t iface_idx, uint8_t own) {
   t.needs_drop = (own == TA_OWN_UNIQUE || own == TA_OWN_SHARED);
   t.drop_has_error = false;
   t.is_move_only = (own == TA_OWN_UNIQUE || own == TA_OWN_SHARED);
+  t.contains_ref = (own == TA_OWN_BORROW || own == TA_OWN_MUT_BORROW);
   uint32_t id = static_cast<uint32_t>(res_.types.size());
   res_.types.push_back(std::move(t));
   return id;
@@ -905,6 +911,7 @@ uint32_t analyzer::intern_variant_type(const std::vector<uint32_t> &alts, source
     if (res_.types[atid].needs_drop) t.needs_drop = true;
     if (res_.types[atid].drop_has_error) t.drop_has_error = true;
     if (res_.types[atid].is_move_only) t.is_move_only = true;
+    if (res_.types[atid].contains_ref) t.contains_ref = true;
   }
 
   uint32_t id = static_cast<uint32_t>(res_.types.size());

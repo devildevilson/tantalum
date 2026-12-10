@@ -1,0 +1,131 @@
+// SPDX-FileCopyrightText: 2026 Tantalum Project Contributors
+// SPDX-License-Identifier: Apache-2.0
+//
+// Sound counterparts of the rejected borrow escapes: stores through calls, swaps, destructuring
+// and allocator-bound owners that never outlive what they borrow.
+
+module borrow_effects
+
+class vholder { v : view(i32) }
+
+class vbox {
+  v : view(i32)
+  fn set(this : mut self, w : view(i32)) { this.v = w }
+}
+
+fn setv(h : mut vholder, w : view(i32)) { h.v = w }
+
+fn read_store() : i32 {
+  arr : array(i32, 3) = {7, 8, 9}
+  h : mut vholder = {arr.view()}
+  setv(h, arr.view())
+  return h.v[1]
+}
+
+fn method_store() : i32 {
+  arr : array(i32, 3) = {4, 5, 6}
+  b : mut vbox = {arr.view()}
+  b.set(arr.view())
+  return b.v[2]
+}
+
+fn swap_same_lifetime() : i32 {
+  a : array(i32, 2) = {1, 2}
+  c : array(i32, 2) = {3, 4}
+  v : mut view(i32) = a.view()
+  w : mut view(i32) = c.view()
+  swap(v, w)
+  return v[0] * 10 + w[0]
+}
+
+fn destructure_same_lifetime() : i32 {
+  a : array(i32, 2) = {5, 6}
+  v : mut view(i32) = a.view()
+  n : mut i32 = 0
+  {v, n} = {a.view(), 2}
+  return v[1] + n
+}
+
+fn copy_views(d : view(mut i32), s : view(i32)) {
+  for i := usize(0)..d.len { d[i] = s[i] + 1 }
+}
+
+fn distinct_buffers() : i32 {
+  src : array(i32, 2) = {10, 20}
+  dst : mut array(i32, 2) = {0, 0}
+  copy_views(dst.view_mut(), src.view())
+  return dst[0] + dst[1]
+}
+
+// Allocator-bound owners
+
+static frees : mut i32 = 0
+
+class res {
+  v : i32 = 0
+}
+
+class arena {
+  buf : array(u8, 256) = {}
+  off : usize = 0
+  fn allocate(this : mut self, size : usize, align : usize) : variant(pointer, error) {
+    v := this.buf.view_mut()
+    base := usize(v.ptr)
+    a := (base + this.off + align - 1) & (usize(0) - align)
+    this.off = (a - base) + size
+    return pointer(a)
+  }
+  fn free(this : mut self, ptr : pointer, size : usize, align : usize) : error {
+    frees += 1
+    return error(0)
+  }
+}
+
+// The caller's arena outlives the result.
+fn make_in(a : mut arena, x : i32) : variant(unique res, error) {
+  with allocator = a {
+    return unique(res, {v := x})
+  }
+}
+
+fn forward(a : mut arena) : variant(unique res, error) {
+  u := make_in(a, 3)
+  return move u
+}
+
+fn use_arena() : i32 {
+  frees = 0
+  ar : mut arena = {}
+  total : mut i32 = 0
+  do {
+    u := make_in(ar, 40)
+    if u is unique res { total += u.v }
+    w := forward(ar)
+    if w is unique res { total += w.v }
+  }
+  with allocator = ar {
+    s := shared(res, {v := 100}) or return -1
+    c := s.clone()
+    total += c.v
+  }
+  ar = {} // nothing allocated from it is alive any more
+  return total * 10 + frees
+}
+
+test "stores through calls" {
+  assert(read_store() == 8)
+  assert(method_store() == 6)
+}
+
+test "swap and destructuring" {
+  assert(swap_same_lifetime() == 31)
+  assert(destructure_same_lifetime() == 8)
+}
+
+test "aliasing with distinct buffers" {
+  assert(distinct_buffers() == 32)
+}
+
+test "allocator-bound owners" {
+  assert(use_arena() == 1433)
+}

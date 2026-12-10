@@ -81,6 +81,23 @@ ta_status_t ta_trust_store_add_doc(ta_trust_store_t *store,
                                    uint64_t now_unix);
 
 /*
+ * Adds a set of .tatrust documents independently of their order: documents are retried until
+ * no more can be added, so a delegation may come before the grant of its issuer.
+ * out_statuses (optional, `count` entries) receives each document's final status:
+ *   TA_OK                 accepted, and its issuer still holds an active chain to a root;
+ *   TA_ERR_TRUST_REVOKED / TA_ERR_TRUST_EXPIRED
+ *                         its issuer's chain is revoked or expired (whether the document was
+ *                         rejected or added before the revocation, its grants are inactive);
+ *   any other error       the document is invalid or its issuer was never authorized.
+ * Returns TA_OK when every document is TA_OK, REVOKED or EXPIRED (a revoked delegation does not
+ * invalidate the rest of the set), otherwise the status of the first failing document.
+ */
+ta_status_t ta_trust_store_add_docs(ta_trust_store_t *store,
+                                    const uint8_t *const *docs, const size_t *doc_lens,
+                                    size_t count, uint64_t now_unix,
+                                    ta_status_t *out_statuses);
+
+/*
  * Verifies that a TASG signature section contains a valid, non-revoked, non-expired
  * Ed25519 signature over `payload_hash` by a key authorized for `subject_id`
  * (library_id for .tadyn, or "<family>/<name>" for .tapkg) and `required_role`.

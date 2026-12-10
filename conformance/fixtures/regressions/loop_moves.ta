@@ -1,0 +1,149 @@
+// SPDX-FileCopyrightText: 2026 Tantalum Project Contributors
+// SPDX-License-Identifier: Apache-2.0
+//
+// Moves inside loops that are sound: every allocation is freed exactly once.
+
+module loop_moves
+
+static heap : mut array(u8, 4096) = {}
+static off : mut usize = 0
+static nalloc : mut i32 = 0
+static nfree : mut i32 = 0
+static ndtor : mut i32 = 0
+error oom
+
+fn allocate(size : usize, align : usize) : variant(pointer, error) {
+  v := heap.view_mut()
+  base := usize(v.ptr)
+  cur := base + off
+  mask := align - 1
+  aligned := (cur + mask) & (usize(0) - align)
+  nxt := (aligned - base) + size
+  if nxt > 4096 { return oom }
+  off = nxt
+  nalloc += 1
+  return pointer(aligned)
+}
+
+fn free(ptr : pointer, size : usize, align : usize) : error {
+  nfree += 1
+  return error(0)
+}
+
+class res {
+  v : i32 = 0
+  dtor { ndtor += 1 }
+}
+
+fn reset() {
+  nalloc = 0
+  nfree = 0
+  ndtor = 0
+}
+
+fn take(u : move unique res) {}
+
+fn balanced() : bool { return nalloc == nfree && nfree == ndtor }
+
+// Moved, then reassigned before the iteration ends.
+fn reinit() : error {
+  u : mut unique res = unique(res, {v := 0}) or return err
+  for i := 0..3 {
+    take(move u)
+    u = unique(res, {v := i}) or return err
+  }
+  return error(0)
+}
+
+// Moved, then reassigned before `continue`.
+fn reinit_continue() : error {
+  u : mut unique res = unique(res, {v := 0}) or return err
+  i : mut i32 = 0
+  while i < 4 {
+    i += 1
+    if i == 2 {
+      take(move u)
+      u = unique(res, {v := i}) or return err
+      continue
+    }
+  }
+  return error(0)
+}
+
+// Moved, then the loop is left.
+fn move_then_break() : error {
+  u := unique(res, {v := 0}) or return err
+  for i := 0..5 {
+    if i == 3 {
+      take(move u)
+      break
+    }
+  }
+  return error(0)
+}
+
+fn move_then_return() : error {
+  u := unique(res, {v := 0}) or return err
+  while true {
+    take(move u)
+    return error(0)
+  }
+}
+
+// A value created inside the body is a fresh binding on every iteration.
+fn body_local() : error {
+  for i := 0..3 {
+    u := unique(res, {v := i}) or return err
+    take(move u)
+  }
+  return error(0)
+}
+
+// The inner loop leaves right after the move; the outer one reassigns.
+fn nested() : error {
+  u : mut unique res = unique(res, {v := 0}) or return err
+  for i := 0..2 {
+    for j := 0..2 {
+      take(move u)
+      break
+    }
+    u = unique(res, {v := i}) or return err
+  }
+  return error(0)
+}
+
+test "reinit" {
+  reset()
+  _ := reinit()
+  assert(nalloc == 4 && balanced())
+}
+
+test "reinit before continue" {
+  reset()
+  _ := reinit_continue()
+  assert(nalloc == 2 && balanced())
+}
+
+test "move then break" {
+  reset()
+  _ := move_then_break()
+  assert(nalloc == 1 && balanced())
+}
+
+test "move then return" {
+  reset()
+  _ := move_then_return()
+  assert(nalloc == 1 && balanced())
+}
+
+test "body local" {
+  reset()
+  _ := body_local()
+  assert(nalloc == 3 && balanced())
+}
+
+test "nested loops" {
+  reset()
+  _ := nested()
+  assert(nalloc == 3 && balanced())
+}

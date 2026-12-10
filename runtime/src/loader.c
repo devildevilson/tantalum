@@ -65,6 +65,11 @@ static size_t page_align_down(size_t v, size_t pg) {
     return v & ~(pg - 1u);
 }
 
+/* A RELRO slot section occupies whole pages of its own, so sealing it never touches other data. */
+static bool relro_isolated(const Elf64_Shdr *sh, size_t pg) {
+    return sh->sh_size != 0 && (sh->sh_addr % pg) == 0 && (sh->sh_size % pg) == 0;
+}
+
 static bool page_align_up_checked(uint64_t v, size_t pg, uint64_t *out) {
     if (v > UINT64_MAX - (uint64_t)(pg - 1u)) return false;
     *out = (v + (uint64_t)(pg - 1u)) & ~((uint64_t)(pg - 1u));
@@ -460,8 +465,9 @@ ta_status_t ta_lib_read(const uint8_t *bytes, size_t len,
             }
         }
 
-        /* RELRO: seal .ta.import_slots as RO when page-isolated */
-        if (has_islots && (islot_shdr.sh_addr % pg) == 0 && (islot_shdr.sh_size % pg) == 0) {
+        /* RELRO: .ta.import_slots must be page-isolated and is always sealed RO before activation */
+        if (has_islots) {
+            if (!relro_isolated(&islot_shdr, pg)) { st = TA_ERR_ELF_FORMAT; goto fail; }
             if (mprotect((void *)(h->load_bias + (uintptr_t)islot_shdr.sh_addr),
                          (size_t)islot_shdr.sh_size, PROT_READ) != 0) {
                 st = TA_ERR_MAP_FAILED; goto fail;
@@ -555,7 +561,8 @@ ta_status_t ta_lib_read(const uint8_t *bytes, size_t len,
             eslots[e->slot_idx] = err_id;
         }
 
-        /* RELRO: seal .ta.error_slots as RO when page-isolated */
+        /* RELRO: .ta.error_slots must be page-isolated and is always sealed RO before activation */
+        if (!relro_isolated(&eslot_shdr, pg)) { st = TA_ERR_ELF_FORMAT; goto fail; }
         if ((eslot_shdr.sh_addr % pg) == 0 && (eslot_shdr.sh_size % pg) == 0) {
             if (mprotect((void *)(h->load_bias + (uintptr_t)eslot_shdr.sh_addr),
                          (size_t)eslot_shdr.sh_size, PROT_READ) != 0) {
@@ -577,8 +584,9 @@ ta_status_t ta_lib_read(const uint8_t *bytes, size_t len,
                 hooks[1] = (uint64_t)(uintptr_t)&ta_rt_error_str_cb;
                 hooks[2] = (uint64_t)(uintptr_t)&ta_rt_error_owner_cb;
             }
-            /* RELRO: seal .ta.rt_hooks as RO when page-isolated */
-            if ((rth_shdr.sh_addr % pg) == 0 && (rth_shdr.sh_size % pg) == 0) {
+            /* RELRO: .ta.rt_hooks must be page-isolated and is always sealed RO before activation */
+            if (!relro_isolated(&rth_shdr, pg)) { st = TA_ERR_ELF_FORMAT; goto fail; }
+            {
                 if (mprotect((void *)(h->load_bias + (uintptr_t)rth_shdr.sh_addr),
                              (size_t)rth_shdr.sh_size, PROT_READ) != 0) {
                     st = TA_ERR_MAP_FAILED; goto fail;

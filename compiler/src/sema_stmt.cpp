@@ -104,6 +104,16 @@ bool analyzer::check_function_body(size_t fn_idx) {
     }
   }
 
+  {
+    const auto &rt = res_.types[cur_ret_type_];
+    if (body && !cur_is_test_ && rt.kind != sem_type_kind::unit && rt.kind != sem_type_kind::error_t &&
+        !block_always_returns(*body)) {
+      fail(body->empty() ? source_loc{} : body->back()->loc, "function '" + cur_fn_source_name_ + "' returning " + rt.name +
+                                       " does not return a value on every path");
+      return false;
+    }
+  }
+
   if (cur_in_ctor_ && (!body || !block_always_exits(*body))) {
     const auto &ct = res_.types[cur_ctor_class_tid_];
     for (size_t fi = 0; fi < ct.fields.size(); ++fi) {
@@ -121,14 +131,136 @@ bool analyzer::check_function_body(size_t fn_idx) {
 }
 
 
+namespace {
+
+// A `break` that leaves the loop whose body is `stmts` (nested loops own their breaks).
+bool breaks_out_of(const std::vector<stmt_ptr> &stmts) {
+  for (const auto &s : stmts) {
+    switch (s->kind) {
+      case stmt_kind::break_stmt:
+        return true;
+      case stmt_kind::if_stmt:
+        if (breaks_out_of(s->body) || breaks_out_of(s->else_body)) return true;
+        break;
+      case stmt_kind::match_stmt:
+        for (const auto &arm : s->match_arms) {
+          if (breaks_out_of(arm.body)) return true;
+        }
+        break;
+      case stmt_kind::do_block:
+      case stmt_kind::unsafe_block:
+      case stmt_kind::with_stmt:
+        if (breaks_out_of(s->body)) return true;
+        break;
+      default:
+        break;
+    }
+  }
+  return false;
+}
+
+bool is_const_true(const expr *e) {
+  return e && e->kind == expr_kind::bool_lit && e->bool_val;
+}
+
+} // namespace
+
+bool analyzer::block_always_returns(const std::vector<stmt_ptr> &stmts) const {
+  for (const auto &s : stmts) {
+    if (stmt_always_returns(s.get())) return true;
+  }
+  return false;
+}
+
+bool analyzer::stmt_always_returns(const stmt *s) const {
+  const stmt_info *si = nullptr;
+  auto fit = res_.fn_stmt_info.find(cur_fn_sym_);
+  if (fit != res_.fn_stmt_info.end()) {
+    auto it = fit->second.find(s);
+    if (it != fit->second.end()) si = &it->second;
+  }
+  switch (s->kind) {
+    case stmt_kind::return_stmt:
+      return true;
+    case stmt_kind::if_stmt:
+      if (s->is_const_if && si && si->const_if_taken == 1) return block_always_returns(s->body);
+      if (s->is_const_if && si && si->const_if_taken == 2) return block_always_returns(s->else_body);
+      return !s->else_body.empty() && block_always_returns(s->body) && block_always_returns(s->else_body);
+    case stmt_kind::match_stmt: {
+      if (s->match_arms.empty()) return false;
+      bool has_else = false;
+      for (const auto &arm : s->match_arms) {
+        if (arm.is_else) has_else = true;
+        if (!block_always_returns(arm.body)) return false;
+      }
+      // enum and variant matches are checked to be exhaustive; int/bool/error ones are not
+      return has_else || !si || !(si->is_int_match || si->is_error_match);
+    }
+    case stmt_kind::do_block:
+    case stmt_kind::unsafe_block:
+    case stmt_kind::with_stmt:
+      return block_always_returns(s->body);
+    case stmt_kind::while_stmt:
+      return is_const_true(s->expr1.get()) && !breaks_out_of(s->body);
+    case stmt_kind::for_c:
+      return (!s->expr1 || is_const_true(s->expr1.get())) && !breaks_out_of(s->body);
+    default:
+      return false;
+  }
+}
+
+bool analyzer::check_loop_back_edge(const loop_move_ctx &ctx, source_loc loc) {
+  for (size_t i = 0; i < ctx.entry.size() && i < scopes_.size(); ++i) {
+    for (const auto &[name, was_moved] : ctx.entry[i]) {
+      if (was_moved || (i == ctx.iter_scope && name == ctx.iter_var)) continue;
+      auto it = scopes_[i].find(name);
+      if (it != scopes_[i].end() && it->second.is_moved) {
+        fail(loc, "variable '" + name + "' is moved inside a loop and would be used again on the next "
+                  "iteration; reassign it before the iteration ends or leave the loop after the move");
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+
+bool analyzer::check_no_new_moves(const moved_snapshot &before, source_loc loc, const char *what) {
+  for (size_t i = 0; i < before.size() && i < scopes_.size(); ++i) {
+    for (const auto &[name, was_moved] : before[i]) {
+      if (was_moved) continue;
+      auto it = scopes_[i].find(name);
+      if (it != scopes_[i].end() && it->second.is_moved) {
+        fail(loc, "variable '" + name + "' is moved in " + what + ", which runs on every iteration");
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+
 bool analyzer::check_stmt_list(const std::vector<stmt_ptr> &stmts, bool is_loop,
                      const expr *loop_cond) {
   uint32_t sdepth = static_cast<uint32_t>(scopes_.size());
   vec_size_guard defer_guard(active_defers_);
   stack_push_guard frame_guard(remaining_stmts_stack_, stmt_frame{&stmts, 0, is_loop, sdepth, loop_cond});
+  if (is_loop) {
+    loop_move_stack_.push_back({capture_moved(), next_loop_iter_var_, scopes_.empty() ? 0 : scopes_.size() - 1});
+    next_loop_iter_var_.clear();
+  }
+  struct loop_pop {
+    std::vector<loop_move_ctx> *stack;
+    bool active;
+    ~loop_pop() { if (active) stack->pop_back(); }
+  } pop_guard{&loop_move_stack_, is_loop};
   for (size_t i = 0; i < stmts.size(); ++i) {
     remaining_stmts_stack_.back().next_idx = i + 1;
     if (!check_stmt(stmts[i].get())) return false;
+  }
+  if (is_loop && !block_always_exits(stmts)) {
+    source_loc end_loc = stmts.empty() ? source_loc{} : stmts.back()->loc;
+    if (!check_loop_back_edge(loop_move_stack_.back(), end_loc)) return false;
   }
   return true;
 }
@@ -189,7 +321,13 @@ bool analyzer::check_stmt(const stmt *s) {
       bool prev_mlc = in_mut_lvalue_ctx_;
       direct_ctor_ctx_ = has_explicit;
       if (want_mut_ref_ctx) in_mut_lvalue_ctx_ = true;
+      const expr *init_slot = s->expr1.get();
+      if (init_slot && init_slot->kind == expr_kind::or_else) init_slot = init_slot->lhs.get();
+      value_guard slot_g(alloc_init_slot_, init_slot);
+      value_guard slot_ret_g(alloc_slot_is_return_, false);
+      value_guard bound_g(alloc_init_bound_, std::string{});
       expr_info ei = check_expr(s->expr1.get(), has_explicit ? expected : UINT32_MAX);
+      std::string init_bound = alloc_init_bound_;
       direct_ctor_ctx_ = prev_dc;
       in_mut_lvalue_ctx_ = prev_mlc;
       if (!ok()) return false;
@@ -282,7 +420,7 @@ bool analyzer::check_stmt(const stmt *s) {
                       (res_.types[vtid].kind == sem_type_kind::runtime_iface_t &&
                        res_.types[vtid].runtime_own == TA_OWN_MUT_BORROW);
         bool excl = !(res_.types[vtid].kind == sem_type_kind::view_t && res_.types[vtid].is_mut_view);
-        new_borrows = extract_expr_borrows(s->expr1.get(), as_mut, excl);
+        new_borrows = borrows_for(s->expr1.get(), vtid, as_mut, excl);
         for (const auto &bo : new_borrows) {
           if (bo.enforce_exclusivity &&
               !check_borrow_conflict(s->loc, bo.root_var, bo.field_name, bo.is_mut)) {
@@ -293,6 +431,7 @@ bool analyzer::check_stmt(const stmt *s) {
       res_.fn_stmt_info[cur_fn_sym_][s].var_type_id = vtid;
       var_binding vb = make_var_binding(vtid, s->is_mut);
       vb.borrows = std::move(new_borrows);
+      vb.alloc_bound_to = std::move(init_bound);
       if (!s->is_mut) {
         vb.is_const_int = ei.is_const_int;
         vb.const_int = ei.const_int;
@@ -380,12 +519,25 @@ bool analyzer::check_stmt(const stmt *s) {
           return false;
         }
         if (!check_borrow_conflict(s->loc, s->names[i], "", true)) return false;
+        if (!check_alloc_not_in_use(s->names[i], s->loc, "reassign")) return false;
         uint32_t eff_dst = strip_ref(vb->type_id);
         if (!types_assignable(ft, eff_dst)) {
           fail(s->loc, "type mismatch in destructuring assignment to '" + s->names[i] +
                        "': expected " + res_.types[eff_dst].name +
                        ", got " + res_.types[ft].name);
           return false;
+        }
+        if (res_.types[ft].contains_ref) {
+          // Element `i` of a tuple literal, otherwise anything the whole value borrows.
+          const expr *src = s->expr1.get();
+          if (src->kind == expr_kind::tuple_lit && i < src->elems.size()) src = src->elems[i].get();
+          expr dst_e;
+          dst_e.kind = expr_kind::ident;
+          dst_e.loc = s->loc;
+          dst_e.text = s->names[i];
+          uint32_t decl = vb->type_id;
+          if (!check_borrow_store(s->loc, &dst_e, decl, extract_expr_borrows(src, false, true), true)) return false;
+          vb = lookup_var(s->names[i]);
         }
         vb->is_moved = false;
       }
@@ -449,6 +601,10 @@ bool analyzer::check_stmt(const stmt *s) {
         }
       }
 
+      if (s->expr1->kind == expr_kind::ident && s->assign_op == token_kind::eq &&
+          !check_alloc_not_in_use(s->expr1->text, s->loc, "reassign")) {
+        return false;
+      }
       // Allow re-assigning a previously moved `mut` local variable `x = new_val`
       var_binding *reinit_vb = nullptr;
       if (s->expr1->kind == expr_kind::ident) {
@@ -576,62 +732,8 @@ bool analyzer::check_stmt(const stmt *s) {
                        res_.types[eff_lhs_tid].runtime_own == TA_OWN_MUT_BORROW);
         bool excl = !(res_.types[eff_lhs_tid].kind == sem_type_kind::view_t &&
                       res_.types[eff_lhs_tid].is_mut_view);
-        auto rhs_borrows = extract_expr_borrows(s->expr2.get(), as_mut, excl);
-
-        if (s->expr1->kind == expr_kind::ident && res_.types[lhs_tid].kind != sem_type_kind::ref_t) {
-          uint32_t dst_scope = 0;
-          var_binding *dst_vb = lookup_var_with_scope(s->expr1->text, dst_scope);
-          if (dst_vb) {
-            for (const auto &bo : rhs_borrows) {
-              if ((dst_vb->is_param && !bo.is_param) || (!bo.is_param && bo.root_scope > dst_scope)) {
-                fail(s->loc, "borrowed value from '" + bo.root_var +
-                             "' does not live long enough for outer variable '" + s->expr1->text + "'");
-                return false;
-              }
-              if (bo.enforce_exclusivity &&
-                  !check_borrow_conflict(s->loc, bo.root_var, bo.field_name, bo.is_mut, s->expr1->text)) {
-                return false;
-              }
-            }
-            dst_vb->borrows = std::move(rhs_borrows);
-          }
-        } else {
-          // Assigning through `ref mut`, struct field (`outer.v = ...`), or array/view element (`arr[0] = ...`)
-          auto lhs_origins = extract_expr_borrows(s->expr1.get(), true, false);
-          bool dst_is_param = false;
-          uint32_t min_dst_scope = UINT32_MAX;
-          std::string dst_desc = "target";
-          for (const auto &lo : lhs_origins) {
-            if (lo.is_param) {
-              dst_is_param = true;
-              min_dst_scope = 0;
-              dst_desc = lo.root_var;
-            } else if (lo.root_scope < min_dst_scope) {
-              min_dst_scope = lo.root_scope;
-              dst_desc = lo.root_var;
-            }
-          }
-          if (min_dst_scope != UINT32_MAX) {
-            for (const auto &bo : rhs_borrows) {
-              if ((dst_is_param && !bo.is_param) || (!bo.is_param && bo.root_scope > min_dst_scope)) {
-                fail(s->loc, "borrowed value from '" + bo.root_var +
-                             "' does not live long enough for '" + dst_desc + "'");
-                return false;
-              }
-              if (bo.enforce_exclusivity &&
-                  !check_borrow_conflict(s->loc, bo.root_var, bo.field_name, bo.is_mut, dst_desc)) {
-                return false;
-              }
-            }
-            // Propagate borrows onto the owning outer aggregate if it's a direct local variable
-            std::string root_v, root_f;
-            if (extract_direct_lvalue_path(s->expr1.get(), root_v, root_f)) {
-              if (auto *rvb = lookup_var(root_v)) {
-                rvb->borrows.insert(rvb->borrows.end(), rhs_borrows.begin(), rhs_borrows.end());
-              }
-            }
-          }
-        }
+        auto rhs_borrows = borrows_for(s->expr2.get(), eff_lhs_tid, as_mut, excl);
+        if (!check_borrow_store(s->loc, s->expr1.get(), lhs_tid, std::move(rhs_borrows), true)) return false;
       }
       if (reinit_vb) reinit_vb->is_moved = false;
       return true;
@@ -699,9 +801,23 @@ bool analyzer::check_stmt(const stmt *s) {
       if (res_.types[cur_ret_type_].kind == sem_type_kind::ref_t && res_.types[cur_ret_type_].is_mut_ref) {
         in_mut_lvalue_ctx_ = true;
       }
-      expr_info ei = check_expr(s->expr1.get(), cur_ret_type_);
+      expr_info ei{};
+      {
+        value_guard slot_g(alloc_init_slot_, static_cast<const expr *>(s->expr1.get()));
+        value_guard slot_ret_g(alloc_slot_is_return_, true);
+        ei = check_expr(s->expr1.get(), cur_ret_type_);
+      }
       in_mut_lvalue_ctx_ = prev_mlc;
       if (!ok()) return false;
+      if (s->expr1->kind == expr_kind::ident) {
+        // Implicit move of a local on return
+        std::string bound = alloc_bound_of(s->expr1->text);
+        if (!bound.empty()) {
+          value_guard slot_g(alloc_init_slot_, static_cast<const expr *>(s->expr1.get()));
+          value_guard slot_ret_g(alloc_slot_is_return_, true);
+          if (!bind_alloc_result(s->expr1.get(), bound)) return false;
+        }
+      }
       if (res_.types[ei.type_id].has_ref_capture) {
         fail(s->loc, "lambda with reference capture '[&...]' cannot escape enclosing function via return");
         return false;
@@ -713,7 +829,7 @@ bool analyzer::check_stmt(const stmt *s) {
       }
       if (!prepare_assignment_coercion(s->expr1.get(), ei.type_id, cur_ret_type_)) return false;
       if (res_.types[cur_ret_type_].contains_ref) {
-        auto ret_borrows = extract_expr_borrows(s->expr1.get(), false, true);
+        auto ret_borrows = borrows_for(s->expr1.get(), cur_ret_type_, false, true);
         for (const auto &bo : ret_borrows) {
           if (!bo.is_param) {
             fail(s->loc, "cannot return reference/borrow to local variable '" + bo.root_var + "'");
@@ -725,7 +841,12 @@ bool analyzer::check_stmt(const stmt *s) {
     }
 
     case stmt_kind::if_stmt: {
-      expr_info ci = check_expr(s->expr1.get(), tid_bool_);
+      expr_info ci{};
+      {
+        pending_bodies_guard pg(remaining_stmts_stack_, static_cast<uint32_t>(scopes_.size()),
+                                {&s->body, &s->else_body});
+        ci = check_expr(s->expr1.get(), tid_bool_);
+      }
       if (!ok()) return false;
       if (strip_ref(ci.type_id) != tid_bool_) {
         fail(s->expr1->loc, "if condition must be explicit 'bool', got " + res_.types[ci.type_id].name);
@@ -851,7 +972,12 @@ bool analyzer::check_stmt(const stmt *s) {
     }
 
     case stmt_kind::match_stmt: {
-      expr_info si = check_expr(s->expr1.get(), UINT32_MAX);
+      expr_info si{};
+      {
+        pending_bodies_guard pg(remaining_stmts_stack_, static_cast<uint32_t>(scopes_.size()), {});
+        for (const auto &arm : s->match_arms) pg.add(&arm.body, static_cast<uint32_t>(scopes_.size()));
+        si = check_expr(s->expr1.get(), UINT32_MAX);
+      }
       if (!ok()) return false;
       const auto &vt = res_.types[si.type_id];
       if (vt.kind == sem_type_kind::enum_t) {
@@ -1124,8 +1250,16 @@ bool analyzer::check_stmt(const stmt *s) {
     }
 
     case stmt_kind::while_stmt: {
-      expr_info ci = check_expr(s->expr1.get(), tid_bool_);
+      moved_snapshot before_cond = capture_moved();
+      expr_info ci{};
+      {
+        pending_bodies_guard pg(remaining_stmts_stack_, static_cast<uint32_t>(scopes_.size()), {&s->body});
+        ci = check_expr(s->expr1.get(), tid_bool_);
+      }
       if (!ok()) return false;
+      if (!block_always_exits(s->body) && !check_no_new_moves(before_cond, s->expr1->loc, "a loop condition")) {
+        return false;
+      }
       if (strip_ref(ci.type_id) != tid_bool_) {
         fail(s->expr1->loc, "while condition must be explicit 'bool', got " + res_.types[ci.type_id].name);
         return false;
@@ -1167,6 +1301,7 @@ bool analyzer::check_stmt(const stmt *s) {
       scopes_.emplace_back();
       scopes_.back()[s->name] = make_var_binding(si.type_id, s->is_mut);
       loop_depth_++;
+      next_loop_iter_var_ = s->name;
       bool r = check_stmt_list(s->body, true, nullptr);
       loop_depth_--;
       scopes_.pop_back();
@@ -1413,6 +1548,7 @@ bool analyzer::check_stmt(const stmt *s) {
         }
         scopes_.back()[s->name] = std::move(lvb);
         loop_depth_++;
+        next_loop_iter_var_ = s->name;
         bool r = check_stmt_list(s->body, true, nullptr);
         loop_depth_--;
         scopes_.pop_back();
@@ -1453,12 +1589,14 @@ bool analyzer::check_stmt(const stmt *s) {
       }
       scopes_.back()[s->name] = make_var_binding(elem_tid, s->is_mut);
       value_guard loop_g(loop_depth_, loop_depth_ + 1);
+      next_loop_iter_var_ = s->name;
       return check_stmt_list(s->body, true, nullptr);
     }
 
     case stmt_kind::for_c: {
       scope_guard for_sg(scopes_);
       if (s->init_stmt && !check_stmt(s->init_stmt.get())) return false;
+      moved_snapshot before_cond = capture_moved();
       if (s->expr1) {
         expr_info ci = check_expr(s->expr1.get(), tid_bool_);
         if (!ok()) return false;
@@ -1468,6 +1606,7 @@ bool analyzer::check_stmt(const stmt *s) {
         }
       }
       if (s->step_stmt && !check_stmt(s->step_stmt.get())) return false;
+      if (!check_no_new_moves(before_cond, s->loc, "a loop condition or step")) return false;
       value_guard loop_g(loop_depth_, loop_depth_ + 1);
       return check_stmt_list(s->body, true, nullptr);
     }
@@ -1566,7 +1705,15 @@ bool analyzer::check_stmt(const stmt *s) {
       af.is_used = true;
       ff.is_used = true;
       res_.fn_stmt_info[cur_fn_sym_][s].var_type_id = ai.type_id;
-      with_alloc_stack_.push_back({ai.type_id, af.ret_type_id, af.elf_symbol, ff.elf_symbol});
+      std::string alloc_root, alloc_field;
+      bool local_alloc = extract_direct_lvalue_path(s->expr1.get(), alloc_root, alloc_field) &&
+                         (alloc_root == "this" || lookup_var(alloc_root) != nullptr);
+      if (!local_alloc && s->expr1->kind == expr_kind::ident && lookup_var(s->expr1->text)) {
+        alloc_root = s->expr1->text; // a `ref mut` to an allocator
+        local_alloc = true;
+      }
+      with_alloc_stack_.push_back({ai.type_id, af.ret_type_id, af.elf_symbol, ff.elf_symbol,
+                                   local_alloc ? alloc_root : std::string{}});
       bool r = check_block(s->body);
       with_alloc_stack_.pop_back();
       return r;
@@ -1580,6 +1727,10 @@ bool analyzer::check_stmt(const stmt *s) {
       }
       if (loop_depth_ == 0) {
         fail(s->loc, "break/continue outside loop");
+        return false;
+      }
+      if (s->kind == stmt_kind::continue_stmt && !loop_move_stack_.empty() &&
+          !check_loop_back_edge(loop_move_stack_.back(), s->loc)) {
         return false;
       }
       return true;

@@ -81,8 +81,11 @@ bool write_file_bytes(const std::string &path, const uint8_t *data, size_t len) 
     return static_cast<bool>(ofs);
 }
 
-bool write_secret_file_0600(const std::string &path, const uint8_t *data, size_t len) {
-    int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
+bool write_secret_file_0600(const std::string &path, const uint8_t *data, size_t len,
+                            bool overwrite = false) {
+    // Without `overwrite`, refuse to replace an existing file (O_EXCL): a secret key is not recoverable.
+    int flags = O_WRONLY | O_CREAT | O_NOFOLLOW | (overwrite ? O_TRUNC : O_EXCL);
+    int fd = ::open(path.c_str(), flags, 0600);
     if (fd < 0) return false;
     if (::fchmod(fd, 0600) != 0) {
         ::close(fd);
@@ -172,7 +175,7 @@ void print_usage() {
     std::cout
         << "Tantalum (ta) CLI v0.0.1-dev (GPL-3.0-or-later)\n"
         << "Usage:\n"
-        << "  ta keygen  --pub <out.takey> --sec <out.tasec>\n"
+        << "  ta keygen  --pub <out.takey> --sec <out.tasec> [--force]   (never overwrites without --force)\n"
         << "  ta pack    --in <in.so> --out <out.tadyn> --id <library_id> [options]\n"
         << "             [--version <tag>] [--target <triplet>] [--export-name <v1>]\n"
         << "             [--abi <profile>] [--cc <conv>] [--cpu-features <csv>]\n"
@@ -190,6 +193,7 @@ void print_usage() {
         << "  ta pkg-pack    --family <fam> --name <name> --version <tag> --dir <staging> --out <out.tapkg>\n"
         << "                 [--sec <key.tasec>] [--role publisher|builder]\n"
         << "  ta obj-pack    --in <in.o> --out <out.taobj> --module <name> [options]\n"
+        << "                 [--export <blk>:<abi>:<fn>:<sym>]... [--contract <blk>=<file.taexp>]...\n"
         << "  ta lib-pack    --in <a.taobj>... --out <out.talib> --id <library_id> [--sec <key.tasec>]\n"
         << "  ta link        --in <a.taobj|b.talib>... --out <out.tadyn> --id <library_id> [options]\n"
         << "                 [--provider-exp <prov>=<file.taexp>:<obj_id>:<block>]...\n"
@@ -203,15 +207,20 @@ void print_usage() {
         << "                 [--key <pub.takey> | --pubkey <64-hex>]\n"
         << "                 [--root <root.takey>]... [--trust <doc.tatrust>]... [--now <unix>]\n"
         << "                 [--role publisher|builder]\n"
+        << "                 defaults: --now = current time (0 disables expiry), --role publisher;\n"
+        << "                 with --key/--root an unsigned or unverified file fails\n"
         << "  ta --version | --help\n";
 }
 
 int cmd_keygen(int argc, char **argv) {
+    namespace fs = std::filesystem;
     std::string pub_path, sec_path;
+    bool force = false;
     for (int i = 2; i < argc; ++i) {
         std::string_view arg = argv[i];
         if (arg == "--pub" && i + 1 < argc) pub_path = argv[++i];
         else if (arg == "--sec" && i + 1 < argc) sec_path = argv[++i];
+        else if (arg == "--force") force = true;
         else {
             std::cerr << "error: unexpected argument: " << arg << "\n";
             return 1;
@@ -220,6 +229,24 @@ int cmd_keygen(int argc, char **argv) {
     if (pub_path.empty() || sec_path.empty()) {
         std::cerr << "error: keygen requires --pub <out.takey> and --sec <out.tasec>\n";
         return 1;
+    }
+    {
+        std::error_code ec1, ec2;
+        fs::path pub_c = fs::weakly_canonical(pub_path, ec1);
+        fs::path sec_c = fs::weakly_canonical(sec_path, ec2);
+        if (ec1 || ec2 || pub_c == sec_c) {
+            std::cerr << "error: --pub and --sec must name different files\n";
+            return 1;
+        }
+    }
+    if (!force) {
+        for (const std::string *p : {&pub_path, &sec_path}) {
+            std::error_code ec;
+            if (fs::symlink_status(*p, ec).type() != fs::file_type::not_found) {
+                std::cerr << "error: refusing to overwrite existing " << *p << " (use --force)\n";
+                return 1;
+            }
+        }
     }
 
     uint8_t pk[TA_PUBKEY_SIZE]{}, sk[TA_SECKEY_SIZE]{};
@@ -233,11 +260,13 @@ int cmd_keygen(int argc, char **argv) {
     ta_encode_pubkey_file(pk, pub_wire);
     ta_encode_seckey_file(pk, sk, sec_wire);
 
-    bool pub_ok = write_file_bytes(pub_path, pub_wire, sizeof(pub_wire));
-    bool sec_ok = pub_ok && write_secret_file_0600(sec_path, sec_wire, sizeof(sec_wire));
+    // Secret first (atomic O_EXCL unless --force), then public; never leave a lone public key.
+    bool sec_ok = write_secret_file_0600(sec_path, sec_wire, sizeof(sec_wire), force);
+    bool pub_ok = sec_ok && write_file_bytes(pub_path, pub_wire, sizeof(pub_wire));
     sodium_memzero(sk, sizeof(sk));
     sodium_memzero(sec_wire, sizeof(sec_wire));
-    if (!sec_ok) {
+    if (!sec_ok || !pub_ok) {
+        if (sec_ok) ::unlink(sec_path.c_str());
         std::cerr << "error: failed to write key files\n";
         return 1;
     }
@@ -483,8 +512,9 @@ int cmd_pack(int argc, char **argv) {
     std::vector<ta_fn_binding_t> fn_binds;
     for (uint32_t i = 0; i < fn_names.size(); ++i) {
         uint64_t rva = 0;
-        if (!ta_tools::elf_find_symbol_rva(in_elf, fn_names[i], rva)) {
-            std::cerr << "error: exported symbol not found in ELF: " << fn_names[i] << "\n";
+        if (!ta_tools::elf_find_symbol_rva(in_elf, fn_names[i], rva, /*globals_only=*/true)) {
+            std::cerr << "error: exported symbol is not a unique global symbol of default visibility in ELF: "
+                      << fn_names[i] << "\n";
             return 1;
         }
         ta_fn_spec_t fs{};
@@ -1078,10 +1108,36 @@ int cmd_pkg_pack(int argc, char **argv) {
             return 1;
         }
         std::string rel = fs::relative(ent.path(), root).generic_string();
+        // Hidden files and directories (.env, .git/, editor state) are never package content.
+        bool hidden = false;
+        for (const auto &seg : fs::path(rel)) {
+            const std::string sg = seg.string();
+            if (!sg.empty() && sg[0] == '.') { hidden = true; break; }
+        }
+        if (hidden) {
+            std::cerr << "error: hidden file forbidden in .tapkg: " << rel << "\n";
+            return 1;
+        }
+        if (ta_pkg_classify_path(rel.c_str()) == 0) {
+            std::cerr << "error: file not allowed in .tapkg (outside cfg/ src/ exp/ doc/ lib/ bin/ dbg/ key/,"
+                         " a secret key, or a non-.takey/.tatrust file in key/): " << rel << "\n";
+            return 1;
+        }
         std::vector<uint8_t> data;
         if (!read_file_bytes(ent.path().string(), data)) {
             std::cerr << "error: failed to read file: " << ent.path() << "\n";
             return 1;
+        }
+        {
+            // Catch a renamed secret key by content, not only by name.
+            uint8_t probe_pk[TA_PUBKEY_SIZE]{}, probe_sk[TA_SECKEY_SIZE]{};
+            bool is_secret = ta_decode_seckey_file(data.data(), data.size(), probe_pk, probe_sk) == TA_OK;
+            sodium_memzero(probe_sk, sizeof(probe_sk));
+            if (is_secret) {
+                sodium_memzero(data.data(), data.size());
+                std::cerr << "error: secret key content forbidden in .tapkg: " << rel << "\n";
+                return 1;
+            }
         }
         loaded.push_back({std::move(rel), std::move(data)});
     }
@@ -1487,8 +1543,11 @@ int main(int argc, char **argv) {
 
         uint8_t pubkey[TA_PUBKEY_SIZE]{};
         bool has_pubkey = false;
+        // Strict defaults: expiry is checked against the current time and only the PUBLISHER
+        // role authorizes artifacts. `--now 0` (expiry off) and `--role builder` must be explicit.
         uint8_t req_role = 0;
-        uint64_t now_unix = 0;
+        bool role_explicit = false;
+        uint64_t now_unix = static_cast<uint64_t>(std::time(nullptr));
         std::vector<std::string> root_paths;
         std::vector<std::string> trust_paths;
 
@@ -1529,6 +1588,7 @@ int main(int argc, char **argv) {
                     std::cerr << "error: unknown --role (expected publisher or builder)\n";
                     return 1;
                 }
+                role_explicit = true;
             } else {
                 std::cerr << "error: unexpected argument: " << arg << "\n";
                 return 1;
@@ -1539,6 +1599,16 @@ int main(int argc, char **argv) {
             std::cerr << "error: --trust requires at least one --root .takey\n";
             return 1;
         }
+        if (!role_explicit) req_role = TA_SIG_ROLE_PUBLISHER;
+        if (now_unix == 0) {
+            std::cerr << "warning: --now 0 disables expiry checks of trust grants\n";
+        }
+        const bool sig_requested = has_pubkey || !root_paths.empty();
+        auto sig_tag = [&](bool verified, bool present) -> const char * {
+            if (verified) return "verified";
+            return present ? "present-unchecked (pass --key or --root to verify)"
+                           : "unsigned (integrity only)";
+        };
         ta_trust_store_t *store = nullptr;
         if (!root_paths.empty()) {
             store = ta_trust_store_create();
@@ -1552,19 +1622,33 @@ int main(int argc, char **argv) {
                 }
                 ta_trust_store_add_root(store, rpk);
             }
-            for (const auto &tp : trust_paths) {
-                std::vector<uint8_t> tb;
-                if (!read_file_bytes(tp, tb)) {
-                    std::cerr << "FAIL: cannot read --trust file: " << tp << "\n";
+            std::vector<std::vector<uint8_t>> tdocs(trust_paths.size());
+            std::vector<const uint8_t *> tptrs;
+            std::vector<size_t> tlens;
+            for (size_t ti = 0; ti < trust_paths.size(); ++ti) {
+                if (!read_file_bytes(trust_paths[ti], tdocs[ti])) {
+                    std::cerr << "FAIL: cannot read --trust file: " << trust_paths[ti] << "\n";
                     ta_trust_store_destroy(store);
                     return 1;
                 }
-                ta_status_t tst = ta_trust_store_add_doc(store, tb.data(), tb.size(), now_unix);
-                if (tst != TA_OK) {
-                    std::cerr << "FAIL: --trust rejected (" << tp << "): " << ta_status_str(tst) << "\n";
-                    ta_trust_store_destroy(store);
-                    return 1;
+                tptrs.push_back(tdocs[ti].data());
+                tlens.push_back(tdocs[ti].size());
+            }
+            std::vector<ta_status_t> tsts(trust_paths.size(), TA_OK);
+            ta_status_t tst = ta_trust_store_add_docs(store, tptrs.data(), tlens.data(), tptrs.size(),
+                                                      now_unix, tsts.data());
+            for (size_t ti = 0; ti < trust_paths.size(); ++ti) {
+                if (tsts[ti] == TA_ERR_TRUST_REVOKED || tsts[ti] == TA_ERR_TRUST_EXPIRED) {
+                    std::cerr << "warning: --trust " << trust_paths[ti] << " grants nothing: "
+                              << ta_status_str(tsts[ti]) << "\n";
+                } else if (tsts[ti] != TA_OK) {
+                    std::cerr << "FAIL: --trust rejected (" << trust_paths[ti] << "): "
+                              << ta_status_str(tsts[ti]) << "\n";
                 }
+            }
+            if (tst != TA_OK) {
+                ta_trust_store_destroy(store);
+                return 1;
             }
         }
 
@@ -1621,9 +1705,14 @@ int main(int argc, char **argv) {
                 std::cerr << "FAIL: " << ta_status_str(st) << "\n";
                 return 1;
             }
+            if (sig_requested && !res.sig_verified) {
+                std::cerr << "FAIL: signature required (--key/--root) but not verified\n";
+                ta_obj_verify_result_free(&res);
+                return 1;
+            }
             const char *tag = (res.meta.header.kind == TA_OBJ_KIND_TALIB) ? "talib" : "taobj";
             std::cout << "OK " << tag << " payload_hash=" << hex_str(res.payload_hash, TA_HASH_SIZE)
-                      << " sig=" << (res.sig_verified ? "verified" : (res.has_sig ? "present-unchecked" : "unsigned"))
+                      << " sig=" << (sig_tag(res.sig_verified, res.has_sig))
                       << "\n";
             ta_obj_verify_result_free(&res);
             return 0;
@@ -1643,8 +1732,13 @@ int main(int argc, char **argv) {
                 std::cerr << "FAIL: " << ta_status_str(st) << "\n";
                 return 1;
             }
+            if (sig_requested && !res.sig_verified) {
+                std::cerr << "FAIL: signature required (--key/--root) but not verified\n";
+                ta_elf_verify_result_free(&res);
+                return 1;
+            }
             std::cout << "OK tadyn payload_hash=" << hex_str(res.payload_hash, TA_HASH_SIZE)
-                      << " sig=" << (res.sig_verified ? "verified" : (res.has_sig ? "present-unchecked" : "unsigned"))
+                      << " sig=" << (sig_tag(res.sig_verified, res.has_sig))
                       << "\n";
             ta_elf_verify_result_free(&res);
             return 0;
@@ -1664,8 +1758,13 @@ int main(int argc, char **argv) {
                 std::cerr << "FAIL: " << ta_status_str(st) << "\n";
                 return 1;
             }
+            if (sig_requested && !res.sig_verified) {
+                std::cerr << "FAIL: signature required (--key/--root) but not verified\n";
+                ta_pkg_verify_result_free(&res);
+                return 1;
+            }
             std::cout << "OK tapkg revision=" << hex_str(res.revision_hash, TA_HASH_SIZE)
-                      << " sig=" << (res.sig_verified ? "verified" : (res.has_sig ? "present-unchecked" : "unsigned"))
+                      << " sig=" << (sig_tag(res.sig_verified, res.has_sig))
                       << "\n";
             ta_pkg_verify_result_free(&res);
             return 0;

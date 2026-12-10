@@ -8,10 +8,18 @@ namespace ta_comp {
 namespace {
 
 
-bool append_ta_obj_section(const std::vector<uint8_t> &in_elf,
-                           const uint8_t *sec_data, size_t sec_len,
-                           std::vector<uint8_t> &out_elf,
-                           std::string &out_err) {
+struct ta_added_section {
+  std::string name;
+  const uint8_t *data = nullptr;
+  size_t len = 0;
+};
+
+// Appends non-alloc SHT_PROGBITS sections (.ta.obj, .ta.contract.*) after LLVM's sections, so
+// the indices of the emitted sections stay unchanged.
+bool append_ta_sections(const std::vector<uint8_t> &in_elf,
+                        const std::vector<ta_added_section> &secs,
+                        std::vector<uint8_t> &out_elf,
+                        std::string &out_err) {
   if (in_elf.size() < sizeof(Elf64_Ehdr)) {
     out_err = "LLVM emitted invalid ELF64 object";
     return false;
@@ -27,7 +35,7 @@ bool append_ta_obj_section(const std::vector<uint8_t> &in_elf,
   std::vector<Elf64_Shdr> shdrs(ehdr.e_shnum);
   std::memcpy(shdrs.data(), in_elf.data() + ehdr.e_shoff,
               static_cast<size_t>(ehdr.e_shnum) * sizeof(Elf64_Shdr));
-  const auto &old_shstr = shdrs[ehdr.e_shstrndx];
+  const Elf64_Shdr old_shstr = shdrs[ehdr.e_shstrndx];
   std::vector<uint8_t> shstrtab(
       in_elf.begin() + static_cast<std::ptrdiff_t>(old_shstr.sh_offset),
       in_elf.begin() + static_cast<std::ptrdiff_t>(old_shstr.sh_offset + old_shstr.sh_size));
@@ -38,23 +46,24 @@ bool append_ta_obj_section(const std::vector<uint8_t> &in_elf,
     while (out_elf.size() % 8 != 0) out_elf.push_back(0);
   };
 
-  align8();
-  Elf64_Off obj_off = out_elf.size();
-  out_elf.insert(out_elf.end(), sec_data, sec_data + sec_len);
+  for (const auto &sec : secs) {
+    align8();
+    Elf64_Off sec_off = out_elf.size();
+    out_elf.insert(out_elf.end(), sec.data, sec.data + sec.len);
 
-  Elf64_Word name_off = static_cast<Elf64_Word>(shstrtab.size());
-  const std::string sname = TA_SEC_OBJ;
-  shstrtab.insert(shstrtab.end(), sname.begin(), sname.end());
-  shstrtab.push_back('\0');
+    Elf64_Word name_off = static_cast<Elf64_Word>(shstrtab.size());
+    shstrtab.insert(shstrtab.end(), sec.name.begin(), sec.name.end());
+    shstrtab.push_back('\0');
 
-  Elf64_Shdr nsh{};
-  nsh.sh_name = name_off;
-  nsh.sh_type = SHT_PROGBITS;
-  nsh.sh_flags = 0;
-  nsh.sh_offset = obj_off;
-  nsh.sh_size = sec_len;
-  nsh.sh_addralign = 8;
-  shdrs.push_back(nsh);
+    Elf64_Shdr nsh{};
+    nsh.sh_name = name_off;
+    nsh.sh_type = SHT_PROGBITS;
+    nsh.sh_flags = 0;
+    nsh.sh_offset = sec_off;
+    nsh.sh_size = sec.len;
+    nsh.sh_addralign = 8;
+    shdrs.push_back(nsh);
+  }
 
   align8();
   shdrs[ehdr.e_shstrndx].sh_offset = out_elf.size();
@@ -271,9 +280,21 @@ compile_output llvm_emitter::emit() {
     return out;
   }
 
+  // Canonical .taexp contract of every public export block; embedded into the object so the
+  // linker can check any .taexp it is given against the code it describes.
+  if (!build_exported_taexps(out.exports, out.error)) {
+    ta_buf_free(&meta_buf);
+    return out;
+  }
+  std::vector<ta_added_section> added;
+  added.push_back({TA_SEC_OBJ, meta_buf.data, meta_buf.len});
+  for (const auto &eb : out.exports) {
+    added.push_back({std::string(TA_SEC_CONTRACT_PFX) + sema_.module_name + ":" + eb.block_name,
+                     eb.taexp_bytes.data(), eb.taexp_bytes.size()});
+  }
+
   std::string wrap_err;
-  bool wrapped = append_ta_obj_section(raw_elf, meta_buf.data, meta_buf.len,
-                                       out.taobj_bytes, wrap_err);
+  bool wrapped = append_ta_sections(raw_elf, added, out.taobj_bytes, wrap_err);
   ta_buf_free(&meta_buf);
   if (!wrapped) {
     out.error = wrap_err;
@@ -285,11 +306,6 @@ compile_output llvm_emitter::emit() {
   ta_obj_verify_result_free(&vres);
   if (st != TA_OK) {
     out.error = std::string("emitted .taobj failed TAELF self-verification: ") + ta_status_str(st);
-    return out;
-  }
-
-  // Build canonical .taexp export blocks for every public export block
-  if (!build_exported_taexps(out.exports, out.error)) {
     return out;
   }
 

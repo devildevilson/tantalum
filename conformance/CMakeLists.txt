@@ -388,5 +388,56 @@ if(TA_BUILD_TOOLS)
           "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/core/pass_b_hardening.ta"
           $<TARGET_OBJECTS:c_abi_provider_obj>
       )
+
+      # Security and memory-safety regressions (sema UAF, keygen, pkg-pack, verify defaults)
+      # Compiler correctness regressions (missing return, ...)
+      add_executable(test_compiler_regressions
+        test_compiler_regressions.cpp
+      )
+      target_link_libraries(test_compiler_regressions PRIVATE ta_compiler ta_runtime)
+      target_compile_features(test_compiler_regressions PRIVATE cxx_std_20)
+      target_compile_options(test_compiler_regressions PRIVATE -Wall -Wextra -Wpedantic -Werror)
+      add_dependencies(test_compiler_regressions ta)
+
+      add_test(
+        NAME conformance_compiler_regressions
+        COMMAND test_compiler_regressions
+          $<TARGET_FILE:ta>
+          "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/regressions"
+      )
+
+      add_library(shadow_lib_obj OBJECT fixtures/regressions/shadow_lib.c)
+      add_library(shadow_app_obj OBJECT fixtures/regressions/shadow_app.c)
+      add_library(shadow_app_hidden_obj OBJECT fixtures/regressions/shadow_app.c)
+      target_compile_definitions(shadow_app_hidden_obj PRIVATE SHADOW_HIDDEN)
+      foreach(t shadow_lib_obj shadow_app_obj shadow_app_hidden_obj)
+        target_compile_options(${t} PRIVATE
+          -fPIC
+          -fno-plt
+          -fno-asynchronous-unwind-tables
+          -fno-stack-protector
+          -Wall -Wextra -Wpedantic -Werror
+        )
+      endforeach()
+
+      add_executable(test_security_regressions
+        test_security_regressions.cpp
+      )
+      target_link_libraries(test_security_regressions PRIVATE ta_runtime)
+      target_compile_features(test_security_regressions PRIVATE cxx_std_20)
+      target_compile_options(test_security_regressions PRIVATE -Wall -Wextra -Wpedantic -Werror)
+      add_dependencies(test_security_regressions ta sample_lib_raw
+        shadow_lib_obj shadow_app_obj shadow_app_hidden_obj)
+
+      add_test(
+        NAME conformance_security_regressions
+        COMMAND test_security_regressions
+          $<TARGET_FILE:ta>
+          $<TARGET_FILE:sample_lib_raw>
+          "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/regressions"
+          $<TARGET_OBJECTS:shadow_lib_obj>
+          $<TARGET_OBJECTS:shadow_app_obj>
+          $<TARGET_OBJECTS:shadow_app_hidden_obj>
+      )
     endif()
 endif()
