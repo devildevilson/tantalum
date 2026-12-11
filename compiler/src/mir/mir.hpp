@@ -7,7 +7,9 @@
 
 #pragma once
 
+#include "../ct_int.hpp"
 #include "../sema.hpp"
+#include <memory>
 
 #include <cstdint>
 #include <string>
@@ -309,7 +311,7 @@ struct body {
   uint32_t arg_count = 0;
 };
 
-// A function the lowering does not support yet (it keeps the AST code generator).
+// A function the lowering does not support yet (its compilation fails with the reason).
 struct skipped_fn {
   uint32_t fn_index = 0;
   std::string reason;
@@ -337,6 +339,14 @@ bool validate(const sema_result &sema, const body &b, std::string &err);
 // Removes blocks unreachable from bb0 and renumbers the rest.
 void remove_unreachable_blocks(body &b);
 
+// The kinds of errors the flow analyses report.
+enum class flow_check : uint8_t {
+  moved,           // use of a moved or uninitialized value
+  return_path,     // a value-returning function can fall off its end
+  borrow_conflict, // an access to a place conflicts with a live borrow of it (narrowing included)
+  borrow_escape,   // a borrow outlives the borrowed value (returned, stored further out, dangling)
+};
+
 // Flow analyses: initialization and moves over move paths, return on every path.
 struct flow_finding {
   flow_check kind = flow_check::moved;
@@ -345,12 +355,37 @@ struct flow_finding {
   std::string msg;
 };
 std::vector<flow_finding> check_flow(const sema_result &sema, const body &b);
+// Drop elaboration (after the checks): a drop guarded by its drop flag where the owner is
+// initialized on every path becomes unconditional; a flag nothing reads any more is removed.
+// Flags stay only where paths diverge (a move on some of them).
+void elaborate_drops(const sema_result &sema, body &b);
 // Borrow analysis: conflicts with live borrows, borrows outliving what they borrow.
 std::vector<flow_finding> check_borrows(const sema_result &sema, const body &b);
 
 // Stable textual form.
 std::string print_body(const sema_result &sema, const body &b);
 std::string print_module(const sema_result &sema, const module &m);
+
+// Compile-time evaluation of a `const fn` instance (mir_interp.cpp).
+struct ct_value {
+  enum class kind : uint8_t { none, int_, float_, bool_, unit, agg, ptr };
+  kind k = kind::none;
+  uint32_t type_id = 0;
+  ct_int::uwide i = 0; // int: the bit pattern at the type width, extended by its signedness
+  double f = 0.0;
+  bool b = false;
+  uint32_t alt = 0;              // variant: the alternative held (the payload is elems[0])
+  std::vector<ct_value> elems;   // tuple, class, array, variant
+  std::shared_ptr<ct_value> root; // ptr: the value pointed into, along `path`
+  std::vector<uint32_t> path;
+};
+struct ct_error {
+  source_loc loc;
+  std::string msg;
+};
+// Runs function `fn_index` (marked `is_const_fn`) on `args`; a trap, an unsupported construct
+// or a limit is an error at its position.
+bool interpret(const sema_result &sema, uint32_t fn_index, std::vector<ct_value> args, ct_value &out, ct_error &err);
 
 // Type of a place / operand / rvalue (UINT32_MAX when it cannot be determined).
 uint32_t place_type(const body &b, const sema_result &sema, const place &p);

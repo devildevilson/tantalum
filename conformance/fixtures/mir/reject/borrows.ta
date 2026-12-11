@@ -1,8 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Tantalum Project Contributors
 // SPDX-License-Identifier: Apache-2.0
 //
-// Borrows: sema and the MIR analysis must both reject each `bad_*` function and accept each
-// `ok_*` one.
+// Borrows: the borrow analysis must reject each `bad_*` function and accept each `ok_*` one.
 //
 // expect: borrow-conflict in bad_write_while_borrowed
 // expect: borrow-conflict in bad_read_while_mut
@@ -32,7 +31,7 @@
 // expect: borrow-escape in bad_static
 // expect: borrow-escape in __lambda_1::operator()
 
-module shadow_borrows
+module reject_borrows
 
 class buf {
   a : mut array(i32, 4) = {42, 42, 42, 42}

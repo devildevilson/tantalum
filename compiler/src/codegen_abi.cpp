@@ -27,17 +27,6 @@ void llvm_emitter::emit_runtime_trap(const char *bb_prefix) {
 }
 
 
-void llvm_emitter::emit_bounds_check(LLVMValueRef idx_val, LLVMValueRef len_val) {
-  LLVMValueRef ok_cond = LLVMBuildICmp(builder_, LLVMIntULT, idx_val, len_val, "in_bounds");
-  LLVMBasicBlockRef fail_bb = LLVMAppendBasicBlockInContext(ctx_, cur_llvm_fn_, "oob.trap");
-  LLVMBasicBlockRef ok_bb   = LLVMAppendBasicBlockInContext(ctx_, cur_llvm_fn_, "oob.ok");
-  LLVMBuildCondBr(builder_, ok_cond, ok_bb, fail_bb);
-  LLVMPositionBuilderAtEnd(builder_, fail_bb);
-  emit_runtime_trap("oob");
-  LLVMPositionBuilderAtEnd(builder_, ok_bb);
-}
-
-
 void llvm_emitter::emit_freestanding_mem_builtins() {
   LLVMTypeRef pty = ptr_type();
   LLVMTypeRef i8_ty = LLVMInt8TypeInContext(ctx_);
@@ -293,34 +282,6 @@ uint32_t llvm_emitter::int_kind_bits(sem_type_kind k) {
 }
 
 
-LLVMValueRef llvm_emitter::emit_checked_int_div_rem(LLVMValueRef l, LLVMValueRef r, sem_type_kind k, bool is_rem) {
-  LLVMTypeRef ty = LLVMTypeOf(l);
-  bool is_sgn = is_signed_int(k);
-  uint32_t bits = int_kind_bits(k);
-
-  LLVMValueRef zero = LLVMConstInt(ty, 0, 0);
-  LLVMValueRef is_zero = LLVMBuildICmp(builder_, LLVMIntEQ, r, zero, "div.z");
-  LLVMValueRef bad = is_zero;
-  if (is_sgn) {
-    LLVMValueRef neg1 = LLVMConstAllOnes(ty);
-    LLVMValueRef int_min = LLVMBuildShl(builder_, LLVMConstInt(ty, 1, 0),
-                                        LLVMConstInt(ty, bits - 1u, 0), "div.min");
-    LLVMValueRef ovf = LLVMBuildAnd(builder_,
-                                    LLVMBuildICmp(builder_, LLVMIntEQ, l, int_min, "div.ismin"),
-                                    LLVMBuildICmp(builder_, LLVMIntEQ, r, neg1, "div.isneg1"),
-                                    "div.ovf");
-    bad = LLVMBuildOr(builder_, is_zero, ovf, "div.bad");
-  }
-  LLVMBasicBlockRef trap_bb = LLVMAppendBasicBlockInContext(ctx_, cur_llvm_fn_, "div.trap");
-  LLVMBasicBlockRef ok_bb   = LLVMAppendBasicBlockInContext(ctx_, cur_llvm_fn_, "div.ok");
-  LLVMBuildCondBr(builder_, bad, trap_bb, ok_bb);
-  LLVMPositionBuilderAtEnd(builder_, trap_bb);
-  emit_runtime_trap("div");
-  LLVMPositionBuilderAtEnd(builder_, ok_bb);
-  return emit_int_div_rem(l, r, k, is_rem);
-}
-
-
 // `l / r` or `l % r` for operands already known to be valid (r != 0, not MIN / -1).
 LLVMValueRef llvm_emitter::emit_int_div_rem(LLVMValueRef l, LLVMValueRef r, sem_type_kind k, bool is_rem) {
   LLVMTypeRef ty = LLVMTypeOf(l);
@@ -354,22 +315,6 @@ LLVMValueRef llvm_emitter::emit_int_div_rem(LLVMValueRef l, LLVMValueRef r, sem_
     return is_sgn ? LLVMBuildSRem(builder_, l, r, "srem") : LLVMBuildURem(builder_, l, r, "urem");
   }
   return is_sgn ? LLVMBuildSDiv(builder_, l, r, "sdiv") : LLVMBuildUDiv(builder_, l, r, "udiv");
-}
-
-
-LLVMValueRef llvm_emitter::emit_checked_int_shift(LLVMValueRef l, LLVMValueRef r, sem_type_kind k, bool is_right) {
-  LLVMTypeRef ty = LLVMTypeOf(l);
-  uint32_t bits = int_kind_bits(k);
-  LLVMValueRef oob = LLVMBuildICmp(builder_, LLVMIntUGE, r, LLVMConstInt(ty, bits, 0), "sh.oob");
-  LLVMBasicBlockRef trap_bb = LLVMAppendBasicBlockInContext(ctx_, cur_llvm_fn_, "sh.trap");
-  LLVMBasicBlockRef ok_bb   = LLVMAppendBasicBlockInContext(ctx_, cur_llvm_fn_, "sh.ok");
-  LLVMBuildCondBr(builder_, oob, trap_bb, ok_bb);
-  LLVMPositionBuilderAtEnd(builder_, trap_bb);
-  emit_runtime_trap("sh");
-  LLVMPositionBuilderAtEnd(builder_, ok_bb);
-  if (!is_right) return LLVMBuildShl(builder_, l, r, "shl");
-  return is_signed_int(k) ? LLVMBuildAShr(builder_, l, r, "ashr")
-                          : LLVMBuildLShr(builder_, l, r, "lshr");
 }
 
 

@@ -30,15 +30,9 @@ struct compile_options {
   bool include_tests = false;
   bool emit_llvm_ir = false;
   bool emit_mir = false; // lower to MIR, validate and print it (functions outside the supported subset are listed)
-  // Code generation path: "ast" — from the syntax tree; "mir" — every function through MIR (an
-  // error if one cannot be lowered); "auto" — through MIR where lowering supports the function,
-  // from the syntax tree otherwise. Empty: the TA_BACKEND environment variable, else "ast".
-  std::string backend;
-  // Shadow mode: the move and return-path checks of sema are also made by MIR analyses and the
-  // two are compared; divergences go to `compile_output::shadow_report`. The program is accepted
-  // or rejected by sema as without it. The TA_MIR_SHADOW environment variable (a file path)
-  // turns it on as well and appends the report to that file.
-  bool mir_shadow = false;
+  // List every finding of the flow analyses (moves, initialization, return paths, borrows) in
+  // `compile_output::flow_report`, not only the first one, which is still the error.
+  bool flow_report = false;
   std::vector<imported_export_input> library_exports;
   std::vector<imported_module_input> source_modules;
   std::vector<std::string> sys_roots;    // system search roots (searched first)
@@ -68,7 +62,9 @@ struct compile_output {
   std::vector<emitted_export_block> exports;
   std::string llvm_ir;
   std::string mir_text;
-  std::string shadow_report; // one line per divergence (shadow mode)
+  // `compile_options::flow_report`: one line per finding, "<check> in <function>: <line>:<col>:
+  // <message>"; a finding on a compiler temporary (a defect of the lowering) starts with "internal ".
+  std::vector<std::string> flow_report;
   std::vector<compiled_test_entry> tests;
   std::string error;
   std::string error_file;

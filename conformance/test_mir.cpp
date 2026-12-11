@@ -8,12 +8,10 @@
 //     without tests; every lowered body must pass the MIR validator (an invalid body is a
 //     compile error), and the corpus must lower at least one body;
 //   - execution: every function outside the tests of `<golden>/exec/*.ta` must lower to MIR, and
-//     the tests must pass with `--backend=ast` and `--backend=auto` at -O0 and -O2;
-//   - backend selection: `mir` rejects a function outside the subset, an unknown name is an error;
-//   - shadow mode: the corpus is compiled with the MIR flow analyses next to the sema checks and
-//     no divergence is allowed; every `<golden>/shadow/*.ta` lists the functions both must reject
-//     (`// expect: <check> in <fn>`), and only those, and the known gaps of sema: functions only
-//     the analysis rejects (`// sema misses: <check> in <fn>`).
+//     the tests must pass at -O0 and -O2;
+//   - flow analyses: no finding of the corpus may be on a compiler temporary alone (a defect of
+//     the lowering); every `<golden>/reject/*.ta` lists the functions the analyses must reject
+//     (`// expect: <check> in <fn>`), and only those.
 //
 // Usage: test_mir <path/to/ta> <fixtures/mir> <fixtures>
 
@@ -126,7 +124,7 @@ void test_corpus(const fs::path &root) {
       ta_comp::compile_options opts;
       opts.include_tests = tests;
       opts.emit_mir = true;
-      opts.mir_shadow = true;
+      opts.flow_report = true;
       opts.source_name = src.filename().string();
       auto r = ta_comp::compile_source(text, opts);
       if (r.error.find("invalid MIR") != std::string::npos) {
@@ -134,11 +132,9 @@ void test_corpus(const fs::path &root) {
         ++g_failures;
         continue;
       }
-      std::istringstream rep(r.shadow_report);
-      const bool own_test = src.parent_path().filename() == "shadow"; // checked by test_shadow
-      for (std::string line; std::getline(rep, line);) {
-        if (!own_test && line.rfind("mir-shadow:", 0) == 0) {
-          std::cerr << line << "\n";
+      for (const auto &line : r.flow_report) {
+        if (line.rfind("internal ", 0) == 0) {
+          std::cerr << src.string() << (tests ? " (with tests)" : "") << ": " << line << "\n";
           ++g_failures;
         }
       }
@@ -172,14 +168,11 @@ void test_exec(const std::string &ta, const fs::path &dir) {
       std::cerr << src.filename().string() << ": a function is not lowered to MIR:\n" << r.mir_text << "\n";
       ++g_failures;
     }
-    for (const char *backend : {"ast", "auto"}) {
-      for (const char *opt : {"-O0", "-O2"}) {
-        const std::string cmd = "\"" + ta + "\" test \"" + src.string() + "\" " + opt + " --backend=" + backend +
-                                " >/dev/null 2>&1";
-        if (std::system(cmd.c_str()) != 0) {
-          std::cerr << src.filename().string() << ": tests failed with --backend=" << backend << " " << opt << "\n";
-          ++g_failures;
-        }
+    for (const char *opt : {"-O0", "-O2"}) {
+      const std::string cmd = "\"" + ta + "\" test \"" + src.string() + "\" " + opt + " >/dev/null 2>&1";
+      if (std::system(cmd.c_str()) != 0) {
+        std::cerr << src.filename().string() << ": tests failed at " << opt << "\n";
+        ++g_failures;
       }
     }
   }
@@ -189,68 +182,45 @@ void test_exec(const std::string &ta, const fs::path &dir) {
   }
 }
 
-void test_shadow(const fs::path &dir) {
+void test_reject(const fs::path &dir) {
   size_t n = 0, expected = 0;
   for (const auto &src : ta_files(dir, false)) {
     ++n;
     const std::string text = read_file(src);
     const std::string name = src.filename().string();
-    std::vector<std::string> want, gaps; // "<check> in <fn>"
+    std::vector<std::string> want; // "<check> in <fn>"
     std::istringstream in(text);
     for (std::string line; std::getline(in, line);) {
       const std::string tag = "// expect: ";
-      const std::string gap = "// sema misses: ";
       if (line.rfind(tag, 0) == 0) want.push_back(line.substr(tag.size()));
-      if (line.rfind(gap, 0) == 0) gaps.push_back(line.substr(gap.size()));
     }
-    expected += want.size() + gaps.size();
-    ta_comp::compile_options opts;
-    opts.mir_shadow = true;
-    opts.source_name = name;
-    auto r = ta_comp::compile_source(text, opts);
-    if (want.empty() && gaps.empty()) {
+    expected += want.size();
+    if (want.empty()) {
       std::cerr << name << ": no expectations\n";
       ++g_failures;
     }
-    if (r.ok() != want.empty()) {
-      std::cerr << name << ": sema " << (r.ok() ? "accepted the source" : "rejected the source: " + r.error) << "\n";
+    ta_comp::compile_options opts;
+    opts.flow_report = true;
+    opts.source_name = name;
+    auto r = ta_comp::compile_source(text, opts);
+    if (r.ok()) {
+      std::cerr << name << ": accepted\n";
       ++g_failures;
     }
-    std::vector<std::string> got, got_gaps;
-    std::istringstream rep(r.shadow_report);
-    for (std::string line; std::getline(rep, line);) {
-      const std::string ok = "mir-shadow-ok: " + name + ": ";
-      const std::string div = "mir-shadow: " + name + ": ";
-      if (line.rfind(ok, 0) == 0) {
-        std::string rest = line.substr(ok.size());
-        got.push_back(rest.substr(0, rest.find(": "))); // a function name may hold "::"
+    std::vector<std::string> got;
+    for (const auto &line : r.flow_report) {
+      if (line.rfind("internal ", 0) == 0) {
+        std::cerr << name << ": " << line << "\n";
+        ++g_failures;
         continue;
       }
-      if (line.rfind(div, 0) == 0) {
-        // "<check> mir-only in <fn>: ..." is a gap of sema
-        std::string rest = line.substr(div.size());
-        rest = rest.substr(0, rest.find(": "));
-        auto at = rest.find(" mir-only in ");
-        if (at != std::string::npos) {
-          std::string g = rest.substr(0, at) + " in " + rest.substr(at + 13);
-          if (std::find(gaps.begin(), gaps.end(), g) != gaps.end()) {
-            got_gaps.push_back(g);
-            continue;
-          }
-        }
-      }
-      std::cerr << line << "\n";
-      ++g_failures;
+      std::string g = line.substr(0, line.find(": ")); // a function name may hold "::"
+      if (std::find(got.begin(), got.end(), g) == got.end()) got.push_back(g);
     }
-    for (const auto &g : gaps) {
-      if (std::find(got_gaps.begin(), got_gaps.end(), g) == got_gaps.end()) {
-        std::cerr << name << ": expected only MIR to report " << g << " (a known gap of sema)\n" << r.shadow_report;
-        ++g_failures;
-      }
-    }
+    if (got.empty() && !r.ok()) std::cerr << name << ": " << r.error << "\n";
     for (const auto &w : want) {
       if (std::find(got.begin(), got.end(), w) == got.end()) {
-        std::cerr << name << ": expected both sema and MIR to report " << w << "\n" << r.shadow_report;
+        std::cerr << name << ": expected " << w << "\n";
         ++g_failures;
       }
     }
@@ -261,40 +231,11 @@ void test_shadow(const fs::path &dir) {
       }
     }
   }
-  std::cout << "MIR shadow: " << n << " files, " << expected << " expected rejections\n";
+  std::cout << "MIR rejections: " << n << " files, " << expected << " expected\n";
   if (n == 0) {
-    std::cerr << "no shadow sources in " << dir.string() << "\n";
+    std::cerr << "no rejection sources in " << dir.string() << "\n";
     ++g_failures;
   }
-}
-
-void expect_error(const std::string &src, const std::string &backend, const std::string &substr, int line) {
-  ta_comp::compile_options opts;
-  opts.backend = backend;
-  auto r = ta_comp::compile_source(src, opts);
-  if (r.ok() || r.error.find(substr) == std::string::npos) {
-    std::cerr << __FILE__ << ":" << line << " expected error containing '" << substr << "', got: "
-              << (r.ok() ? "success" : r.error) << "\n";
-    ++g_failures;
-  }
-}
-
-void test_backend_selection() {
-  const std::string subset = "fn f(a : i32) : i32 {\n  return a * 2;\n}\n";
-  for (const char *backend : {"ast", "mir", "auto"}) {
-    ta_comp::compile_options opts;
-    opts.backend = backend;
-    auto r = ta_comp::compile_source(subset, opts);
-    if (!r.ok()) {
-      std::cerr << __FILE__ << ":" << __LINE__ << " backend " << backend << " failed: " << r.error << "\n";
-      ++g_failures;
-    }
-  }
-  expect_error("class res {\n  v : i32\n  dtor(this : mut self) {\n  }\n}\n"
-               "fn make() : res {\n  return res{1};\n}\n"
-               "fn peek() : i32 {\n  return make().v;\n}\n",
-               "mir", "function 'peek' is not supported: temporary with a destructor used as a place", __LINE__);
-  expect_error(subset, "llvm", "unknown backend 'llvm'", __LINE__);
 }
 
 } // namespace
@@ -307,8 +248,7 @@ int main(int argc, char **argv) {
   test_golden(argv[2]);
   test_corpus(argv[3]);
   test_exec(argv[1], fs::path(argv[2]) / "exec");
-  test_shadow(fs::path(argv[2]) / "shadow");
-  test_backend_selection();
+  test_reject(fs::path(argv[2]) / "reject");
   if (g_failures != 0) {
     std::cerr << g_failures << " failure(s)\n";
     return 1;

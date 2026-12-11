@@ -2,6 +2,9 @@
 // SPDX-License-Identifier: MPL-2.0
 
 #include "sema_internal.hpp"
+#include "mir/mir.hpp"
+
+#include <functional>
 
 namespace ta_comp {
 
@@ -1181,8 +1184,166 @@ bool analyzer::eval_ct_stmt(const stmt *s, ct_env &env) {
 }
 
 
+bool analyzer::is_value_const_fn(const fn_decl &fn) const {
+  if (!fn.is_const_fn || is_template_fn(fn) || !fn.captures.empty()) return false;
+  auto value_type = [](const type_expr *t) {
+    return t && t->kind != type_expr_kind::any_t && t->kind != type_expr_kind::type_kw &&
+           t->kind != type_expr_kind::vatypes_kw && t->kind != type_expr_kind::as_param;
+  };
+  for (const auto &p : fn.params) {
+    if (p.is_type_param || p.is_const || p.is_vaargs || p.is_vatypes || p.is_this || !value_type(p.type.get())) {
+      return false;
+    }
+  }
+  return !fn.ret_type || value_type(fn.ret_type.get());
+}
+
+
+bool analyzer::const_fn_instance(const fn_decl &fn, uint32_t &fn_idx) {
+  auto it = const_fn_idx_.find(&fn);
+  if (it != const_fn_idx_.end()) {
+    fn_idx = it->second;
+    return true;
+  }
+  sem_fn sf;
+  sf.source_name = fn.ns_prefix.empty() ? fn.name : (fn.ns_prefix + "::" + fn.name);
+  sf.elf_symbol = make_fn_elf_sym(ast_.module_name, "", fn.ns_prefix, "", "__constfn_" + fn.name);
+  sf.body = &fn.body;
+  sf.is_pure = fn.is_pure;
+  sf.is_const_fn = true;
+  std::unordered_map<std::string, uint32_t> pmap;
+  for (const auto &p : fn.params) {
+    uint32_t pt = resolve_type(p.type.get(), "", &pmap);
+    if (!ok()) return false;
+    sf.params.push_back({p.name, pt, p.is_mut, p.is_copy, p.is_move, false, p.default_expr.get()});
+    pmap[p.name] = pt;
+  }
+  sf.ret_type_id = resolve_type(fn.ret_type.get(), "", &pmap);
+  if (!ok()) return false;
+  fn_idx = static_cast<uint32_t>(res_.functions.size());
+  res_.functions.push_back(std::move(sf));
+  // Registered before its body is checked: a recursive call finds it. A body that fails its
+  // check is not kept (a caller may drop the error and try again).
+  const_fn_idx_[&fn] = fn_idx;
+  if (check_function_body_nested(fn_idx)) return true;
+  const_fn_idx_.erase(&fn);
+  return false;
+}
+
+
+bool analyzer::eval_const_fn_mir(const fn_decl &fn, const std::vector<ct_eval_val> &args, source_loc call_loc,
+                                 ct_eval_val &out_val) {
+  uint32_t idx = 0;
+  if (!const_fn_instance(fn, idx)) return false;
+  const std::vector<sem_param> params = res_.functions[idx].params;
+  const uint32_t ret_tid = res_.functions[idx].ret_type_id;
+  if (args.size() != params.size()) {
+    fail(call_loc, "wrong argument count calling const fn '" + fn.name + "'");
+    return false;
+  }
+  // ct_eval_val -> interpreter value of type `tid`.
+  std::function<bool(const ct_eval_val &, uint32_t, mir::ct_value &)> to_mir =
+      [&](const ct_eval_val &v, uint32_t tid, mir::ct_value &out) -> bool {
+    const sem_type &t = res_.types[tid];
+    out = mir::ct_value{};
+    out.type_id = tid;
+    ct_int::kind ik{};
+    if (ct_int_kind_of(tid, ik) && t.kind != sem_type_kind::ref_t) {
+      ct_eval_val iv = v;
+      if (iv.kind != ct_eval_val::kind_t::int_v) {
+        fail(call_loc, "argument of const fn '" + fn.name + "' must be an integer of type " + t.name);
+        return false;
+      }
+      if (!ct_eval_int_retype(iv, tid, call_loc)) return false;
+      ct_int::kind sk{};
+      ct_int_kind_of(tid, sk);
+      out.k = mir::ct_value::kind::int_;
+      out.i = static_cast<ct_int::uwide>(ct_int::to_wide(iv.ival, sk));
+      return true;
+    }
+    if (is_float_type(t.kind) && (v.kind == ct_eval_val::kind_t::float_v || v.kind == ct_eval_val::kind_t::int_v)) {
+      out.k = mir::ct_value::kind::float_;
+      out.f = v.kind == ct_eval_val::kind_t::float_v ? v.fval : static_cast<double>(v.ival);
+      if (t.kind == sem_type_kind::f32) out.f = static_cast<double>(static_cast<float>(out.f));
+      return true;
+    }
+    if (t.kind == sem_type_kind::bool_t && v.kind == ct_eval_val::kind_t::bool_v) {
+      out.k = mir::ct_value::kind::bool_;
+      out.b = v.bval;
+      return true;
+    }
+    if (t.kind == sem_type_kind::array_t && v.kind == ct_eval_val::kind_t::array_v && v.elems.size() == t.array_len) {
+      out.k = mir::ct_value::kind::agg;
+      out.elems.resize(v.elems.size());
+      for (size_t i = 0; i < v.elems.size(); ++i) {
+        if (!to_mir(v.elems[i], t.elem_type_id, out.elems[i])) return false;
+      }
+      return true;
+    }
+    fail(call_loc, "argument of type " + t.name + " is not supported by const fn '" + fn.name + "'");
+    return false;
+  };
+  std::vector<mir::ct_value> margs(args.size());
+  for (size_t i = 0; i < args.size(); ++i) {
+    if (!to_mir(args[i], params[i].type_id, margs[i])) return false;
+  }
+  mir::ct_value rv;
+  mir::ct_error err;
+  if (!mir::interpret(res_, idx, std::move(margs), rv, err)) {
+    if (ok()) {
+      fail(err.loc.line > 1 || err.loc.col > 1 ? err.loc : call_loc,
+           err.msg + " (evaluated at " + std::to_string(call_loc.line) + ":" + std::to_string(call_loc.col) + ")");
+    }
+    return false;
+  }
+  // Interpreter value -> ct_eval_val.
+  std::function<bool(const mir::ct_value &, uint32_t, ct_eval_val &)> from_mir =
+      [&](const mir::ct_value &v, uint32_t tid, ct_eval_val &out) -> bool {
+    const sem_type &t = res_.types[tid];
+    ct_int::kind ik{};
+    if (v.k == mir::ct_value::kind::int_ && ct_int_kind_of(tid, ik)) {
+      const ct_int::wide w = static_cast<ct_int::wide>(v.i); // u128 at or above 2^127 is caught below
+      int64_t c = 0;
+      ct_int::status st = (ik.is_unsigned && ik.bits == 128 && (v.i >> 127) != 0) ? ct_int::status::not_representable
+                                                                                   : ct_int::from_wide(w, ik, c);
+      if (st != ct_int::status::ok) {
+        fail(call_loc, std::string(ct_int::message(st)) + " (result of const fn '" + fn.name + "')");
+        return false;
+      }
+      out = {ct_eval_val::kind_t::int_v, tid, false, c, 0.0, ""};
+      return true;
+    }
+    if (v.k == mir::ct_value::kind::float_) {
+      out = {ct_eval_val::kind_t::float_v, tid, false, 0, v.f, ""};
+      return true;
+    }
+    if (v.k == mir::ct_value::kind::bool_) {
+      out = {ct_eval_val::kind_t::bool_v, tid, v.b, 0, 0.0, ""};
+      return true;
+    }
+    if (v.k == mir::ct_value::kind::unit) {
+      out = {ct_eval_val::kind_t::unit_v, tid_unit_, false, 0, 0.0, ""};
+      return true;
+    }
+    if (v.k == mir::ct_value::kind::agg && t.kind == sem_type_kind::array_t) {
+      out = {ct_eval_val::kind_t::array_v, tid, false, 0, 0.0, ""};
+      out.elems.resize(v.elems.size());
+      for (size_t i = 0; i < v.elems.size(); ++i) {
+        if (!from_mir(v.elems[i], t.elem_type_id, out.elems[i])) return false;
+      }
+      return true;
+    }
+    fail(call_loc, "const fn '" + fn.name + "' returns a value of type " + t.name +
+                       ", which is not supported at compile time");
+    return false;
+  };
+  return from_mir(rv, ret_tid, out_val);
+}
+
+
 bool analyzer::eval_const_fn(const fn_decl &fn, const std::vector<ct_eval_val> &args,
                    source_loc call_loc, ct_eval_val &out_val, int depth) {
+  if (is_value_const_fn(fn)) return eval_const_fn_mir(fn, args, call_loc, out_val);
   if (depth > 64) {
     fail(call_loc, "const fn recursion depth exceeded for '" + fn.name + "'");
     return false;
@@ -2203,7 +2364,6 @@ expr_info analyzer::check_concrete_fn_call(size_t fn_idx, const std::string &cna
   }
   bool used_default = (eargs.size() < sf.params.size());
   std::vector<call_arg_source> call_srcs;
-  std::vector<call_borrow_access> acc;
   std::vector<call_effect_arg> effects;
   for (size_t i = 0; i < sf.params.size(); ++i) {
     uint32_t pt = sf.params[i].type_id;
@@ -2241,29 +2401,10 @@ expr_info analyzer::check_concrete_fn_call(size_t fn_idx, const std::string &cna
           return ei;
         }
         if (pmut && !check_lvalue_mutable(ea.ast_expr)) return ei;
-        if ((pmut || want_ref_mut) && !check_narrowed_mut_arg(ea.ast_expr, pt)) return ei;
         if (!by_ptr) {
           if (!prepare_assignment_coercion(ea.ast_expr, ai.type_id, pt)) return ei;
         }
-        bool is_b = pmut || want_ref_mut || by_ptr ||
-                    res_.types[pt].kind == sem_type_kind::ref_t ||
-                    (res_.types[pt].kind == sem_type_kind::runtime_iface_t &&
-                     (res_.types[pt].runtime_own == TA_OWN_BORROW ||
-                      res_.types[pt].runtime_own == TA_OWN_MUT_BORROW));
-        if (is_b) {
-          bool is_m = pmut || want_ref_mut ||
-                      (res_.types[pt].kind == sem_type_kind::runtime_iface_t &&
-                       res_.types[pt].runtime_own == TA_OWN_MUT_BORROW);
-          std::string rvar, rfld;
-          if (extract_direct_lvalue_path(ea.ast_expr, rvar, rfld)) {
-            if (!check_borrow_conflict(ea.ast_expr->loc, rvar, rfld, is_m)) return ei;
-            acc.push_back({rvar, rfld, is_m});
-          } else if (!check_ref_var_use(ea.ast_expr, is_m)) {
-            return ei;
-          }
-        }
-        call_param_tids_[e][ea.elem_idx] = pt;
-        effects.push_back({ea.ast_expr, pt, by_ptr,
+        effects.push_back({ea.ast_expr, pt,
                            pmut || want_ref_mut ||
                                (res_.types[pt].kind == sem_type_kind::view_t && res_.types[pt].is_mut_view)});
         call_srcs.push_back({call_arg_source::kind_t::expr_arg, ea.elem_idx, 0,
@@ -2288,8 +2429,6 @@ expr_info analyzer::check_concrete_fn_call(size_t fn_idx, const std::string &cna
       ei.runtime_arg_is_mut.push_back(by_ptr);
     }
   }
-  if (!check_call_aliasing(e->loc, acc)) return ei;
-  if (!check_call_borrow_effects(e->loc, effects, acc)) return ei;
   {
     std::string ra = call_result_alloc(effects, sf.ret_type_id);
     if (!ra.empty() && !bind_alloc_result(e, ra)) return ei;

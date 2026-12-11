@@ -383,7 +383,7 @@ void test_negative_pass_b_rules() {
   expect_compile_fail(
       "module pb_b1\n"
       "fn bad(x : i32) : ref i32 { return x }\n",
-      "cannot return reference/borrow to local", __LINE__);
+      "cannot return a borrow of local", __LINE__);
 
   // 2. Escaping local view into mut view parameter rejected
   expect_compile_fail(
@@ -392,7 +392,7 @@ void test_negative_pass_b_rules() {
       "  a : array(i32, 2) = {1, 2}\n"
       "  out = a.view()\n"
       "}\n",
-      "does not live long enough", __LINE__);
+      "stored in the memory of the caller", __LINE__);
 
   // 3. Escaping local view into outer struct field rejected
   expect_compile_fail(
@@ -402,7 +402,7 @@ void test_negative_pass_b_rules() {
       "  a : array(i32, 2) = {1, 2}\n"
       "  h.v = a.view()\n"
       "}\n",
-      "does not live long enough", __LINE__);
+      "stored in the memory of the caller", __LINE__);
 
   // 4. Active defer keeps borrow alive across subsequent mutation
   expect_compile_fail(

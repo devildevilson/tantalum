@@ -17,7 +17,7 @@ error io_fail
 const fn make_squares() : array(u32, 8) {
   arr : mut array(u32, 8) = {}
   for i := 0..8 {
-    arr[i] = u32(i * i)
+    arr[usize(i)] = u32(i * i)
   }
   return arr
 }

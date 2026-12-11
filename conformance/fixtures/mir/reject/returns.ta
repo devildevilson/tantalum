@@ -1,15 +1,15 @@
 // SPDX-FileCopyrightText: 2026 Tantalum Project Contributors
 // SPDX-License-Identifier: Apache-2.0
 //
-// Return on every path: sema and the MIR analysis must both reject each `bad_*` function and
-// accept each `ok_*` one.
+// Return on every path: the flow analysis must reject each `bad_*` function and accept each
+// `ok_*` one.
 //
 // expect: return-path in bad_if
 // expect: return-path in bad_int_match
 // expect: return-path in bad_loop_break
 // expect: return-path in bad_cond_loop
 
-module shadow_returns
+module reject_returns
 
 enum color { red, green }
 

@@ -111,7 +111,7 @@ void test_negative_stage6b_rules() {
         "}\n",
         opts);
     CHECK_TRUE(!r.ok());
-    CHECK_TRUE(r.error.find("reference capture") != std::string::npos);
+    CHECK_TRUE(r.error.find("cannot return a borrow of local 'f'") != std::string::npos);
   }
 
   // 7. Moving `[&x]` lambda into `unique(...)` is REJECTED

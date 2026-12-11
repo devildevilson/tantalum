@@ -201,8 +201,7 @@ void print_usage() {
         << "  ta compile     <in.ta> -o <out.taobj> [--emit-exp <blk>=<out.taexp>]...\n"
         << "                 [--import-exp <lib>::<blk>=<file.taexp>]... [--import-mod <mod>=<file.ta>]...\n"
         << "                 [-I <dir>]... [--dep <lib_id>]... [--emit-llvm] [--emit-mir] [--target <triplet>]\n"
-        << "                 [--backend=ast|mir|auto] [--mir-shadow]\n"
-        << "  ta test        <in.ta> [-I <dir>]... [--import-mod <mod>=<file.ta>]... [--backend=ast|mir|auto]\n"
+        << "  ta test        <in.ta> [-I <dir>]... [--import-mod <mod>=<file.ta>]...\n"
         << "  ta inspect     <file.taexp | file.taobj | file.talib | file.tadyn | file.tatrust | file.tapkg>\n"
         << "  ta verify      <file.taexp | file.taobj | file.talib | file.tadyn | file.tatrust | file.tapkg>\n"
         << "                 [--key <pub.takey> | --pubkey <64-hex>]\n"
@@ -1202,13 +1201,11 @@ int cmd_compile(int argc, char **argv) {
         if ((arg == "-o" || arg == "--out") && i + 1 < argc) out_path = argv[++i];
         else if (arg == "--emit-llvm") opts.emit_llvm_ir = true;
         else if (arg == "--emit-mir") opts.emit_mir = true;
-        else if (arg == "--mir-shadow") opts.mir_shadow = true;
         else if (arg == "-O0" || arg == "-O1" || arg == "-O2" || arg == "-O3" ||
                  arg == "-Os" || arg == "-Oz") {
             opts.opt_level = std::string(arg.substr(1));
         }
         else if (arg == "--target" && i + 1 < argc) opts.target_triplet = argv[++i];
-        else if (arg.rfind("--backend=", 0) == 0) opts.backend = std::string(arg.substr(10));
         else if (arg == "--tests") opts.include_tests = true;
         else if (arg == "--sys-root" && i + 1 < argc) opts.sys_roots.emplace_back(argv[++i]);
         else if ((arg == "-I" || arg == "--pkg-dir") && i + 1 < argc) opts.search_paths.emplace_back(argv[++i]);
@@ -1292,7 +1289,6 @@ int cmd_compile(int argc, char **argv) {
 
     opts.source_name = in_path;
     auto res = ta_comp::compile_source(src, opts);
-    if (opts.mir_shadow) std::cerr << res.shadow_report;
     if (!res.ok()) {
         std::cerr << (res.error_file.empty() ? in_path : res.error_file) << ":" << res.error << "\n";
         return 1;
@@ -1356,7 +1352,6 @@ int cmd_test(int argc, char **argv) {
             opts.opt_level = std::string(arg.substr(1));
         }
         else if (arg == "--target" && i + 1 < argc) opts.target_triplet = argv[++i];
-        else if (arg.rfind("--backend=", 0) == 0) opts.backend = std::string(arg.substr(10));
         else if (arg == "--define" && i + 1 < argc) opts.defines.emplace_back(argv[++i]);
         else if (arg == "--define-file" && i + 1 < argc) opts.define_files.emplace_back(argv[++i]);
         else if (arg == "--import-mod" && i + 1 < argc) {

@@ -50,13 +50,13 @@ add_library(ta_compiler STATIC
   src/codegen_llvm.cpp
   src/codegen_abi.cpp
   src/codegen_ownership.cpp
-  src/codegen_stmt.cpp
-  src/codegen_expr.cpp
+  src/codegen_values.cpp
   src/compiler.cpp
   src/mir/mir.cpp
   src/mir/mir_build.cpp
   src/mir/mir_borrow.cpp
   src/mir/mir_check.cpp
+  src/mir/mir_interp.cpp
   src/mir/mir_llvm.cpp
 )
 

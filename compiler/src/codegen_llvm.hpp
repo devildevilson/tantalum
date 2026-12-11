@@ -13,10 +13,8 @@ namespace mir {
 struct module;
 }
 
-// `mir` (optional) holds the MIR bodies of the module; with backend `mir` or `auto` the lowered
-// functions are emitted from it, the rest from the AST.
-compile_output emit_llvm_taobj(const sema_result &sema, const compile_options &opts,
-                               const mir::module *mir = nullptr);
+// Emits the module from its MIR bodies (one for every function with a body).
+compile_output emit_llvm_taobj(const sema_result &sema, const compile_options &opts, const mir::module &mir);
 
 } // namespace ta_comp
 

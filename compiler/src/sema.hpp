@@ -172,6 +172,7 @@ struct sem_fn {
   bool is_pure = false;
   bool is_unsafe = false;
   bool is_fn_thunk = false;           // forwarding operator() thunk for zero-sized fn functor
+  bool is_const_fn = false;           // a `const fn` instance: evaluated at compile time, never emitted
   std::string thunk_target_sym;
   uint32_t ctor_class_tid = 0;
   std::vector<bool> ctor_field_auto_default; // fields pre-initialized from default_expr before ctor body
@@ -345,7 +346,6 @@ struct expr_info {
   uint32_t or_ok_alt = 0;
   bool or_src_is_bare_err = false;
   bool or_src_is_void_opt = false; // `variant(T, void) or ...`
-  bool or_block_exits = false;
   const expr *or_block_yield_expr = nullptr;
   const tavl_value *tavl_val = nullptr;
   int ternary_const_taken = 0; // 0=runtime, 1=const then, 2=const else
@@ -377,13 +377,11 @@ struct expr_info {
   bool is_fn_addr_of = false;     // taking raw `fn_ptr` address of a free function
   bool is_fn_ptr_call = false;    // indirect call through raw `fn_ptr(...)`
   bool is_union_field = false;    // reading/writing a `union` field (unsafe)
-  bool is_ref_capture_field = false; // implicit this.field holding ptr to outer local
   bool is_lambda_ctor = false;    // lambda construction
   std::vector<lambda_cap_init> lambda_caps;
   uint32_t runtime_iface_idx = 0; // iface index for runtime field/method
   bool uses_with_alloc = false; // make_unique / make_shared bound to `with allocator = impl`
   uint32_t with_alloc_tid = 0;
-  uint32_t with_alloc_ret_tid = 0;
   std::string with_alloc_fn_sym;
   std::string with_free_fn_sym;
   uint32_t variant_alt_index = 0;
@@ -457,28 +455,10 @@ struct stmt_info {
   uint32_t iter_state_tid = 0;
   uint32_t iter_res_tid = 0;
   uint32_t iter_elem_alt = 0;
-  bool iter_init_needs_mut = false;
   bool is_const_for_type_tuple = false;
   std::vector<const_for_iter> const_for_iters;
   // `stmt_kind::local_fn`
   std::vector<lambda_cap_init> local_fn_caps;
-};
-
-// The checks sema and MIR analyses both make (MIR is compared with sema in shadow mode).
-enum class flow_check : uint8_t {
-  moved,       // use of a moved value: after the move, on the next loop iteration, in a pending defer
-  return_path, // a value-returning function can fall off its end
-  borrow_conflict, // an access to a place conflicts with a live borrow of it (narrowing included)
-  borrow_escape,   // a borrow outlives the borrowed value (returned, stored further out, dangling)
-};
-
-struct flow_diag {
-  flow_check kind = flow_check::moved;
-  std::string fn_sym; // elf symbol of the function being checked
-  std::string file;
-  uint32_t line = 0;
-  uint32_t col = 0;
-  std::string msg; // as `error` would hold it: "line:col: text"
 };
 
 struct sema_result {
@@ -508,11 +488,6 @@ struct sema_result {
   std::string error_file;
   uint32_t error_line = 0;
   uint32_t error_col = 0;
-  // Shadow mode (`sema_context::shadow_flow`): the diagnostics of the checks MIR analyses are
-  // to replace, kept here instead of `error`; checking goes on after them.
-  std::vector<flow_diag> flow_diags;
-  // A flow diagnostic came before the first other error: it is the one to report.
-  bool flow_diag_first = false;
 
   bool ok() const { return error.empty(); }
 };
@@ -528,8 +503,6 @@ struct sema_context {
   const tavl_value *build_config = nullptr;
   const std::vector<imported_export_input> *library_exports = nullptr;
   const std::vector<resolved_source_module> *source_modules = nullptr;
-  // Keep flow diagnostics in `flow_diags` and go on checking (MIR shadow mode).
-  bool shadow_flow = false;
 };
 
 bool is_signed_int(sem_type_kind k);

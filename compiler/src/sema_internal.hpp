@@ -71,22 +71,6 @@ struct flat_iface {
   std::vector<method_sig> methods;
 };
 
-struct borrow_origin {
-  std::string root_var;
-  std::string field_name;
-  uint32_t root_scope = 0;
-  bool is_param = false;
-  bool is_mut = false;
-  // The borrow-holding variables it was copied through, innermost last (`rr := r` with `r`
-  // borrowing `x`: a borrow of `x` via `r`). While the copy lives they are reborrowed: using them
-  // conflicts as using `x` would.
-  std::vector<std::string> via;
-  // Copied from a variable that already held it: the copy does not access the borrowed memory.
-  bool inherited = false;
-  // Copied from this `ref` / `view` variable just now: the copy accesses what it points at.
-  std::string reborrow_src;
-};
-
 struct var_binding {
   uint32_t type_id = 0;
   bool is_mut = false;
@@ -99,28 +83,19 @@ struct var_binding {
   bool is_const_str = false;
   std::string const_str;
   const tavl_value *tavl_val = nullptr;
-  bool is_moved = false;
-  bool maybe_moved = false; // moved on some paths only: its destructor may still run
   bool is_borrow_param = false;
-  bool is_param = false;
-  bool is_pinned_borrow = false;
-  std::string parent_pin_var;
-  std::vector<borrow_origin> borrows;
-  bool is_narrow_alias = false;
-  std::string narrow_origin_name;
+  bool is_narrow_alias = false; // `if v is T` / a match arm: `v` names the alternative
   // Owner (`unique`/`shared`) whose memory belongs to the local/parameter allocator variable
   // named here (allocated inside `with allocator = ...`, or returned by a call that was given
   // that allocator): it must not outlive the allocator.
   std::string alloc_bound_to;
 };
 
-inline var_binding make_var_binding(uint32_t tid, bool is_mut = false, bool is_borrow_param = false,
-                                    bool is_param = false) {
+inline var_binding make_var_binding(uint32_t tid, bool is_mut = false, bool is_borrow_param = false) {
   var_binding vb{};
   vb.type_id = tid;
   vb.is_mut = is_mut;
   vb.is_borrow_param = is_borrow_param;
-  vb.is_param = is_param;
   return vb;
 }
 
@@ -288,6 +263,9 @@ private:
 
   // `const fn` declarations & compile-time unified `meta` descriptors
   std::unordered_map<std::string, const fn_decl *> const_fns_;
+  // `const fn` over values: their instances in `res_.functions` (checked like any body, run by
+  // the MIR interpreter).
+  std::unordered_map<const fn_decl *, uint32_t> const_fn_idx_;
 
   enum class ct_meta_kind {
     none,
@@ -332,6 +310,7 @@ private:
   uint32_t cur_ret_type_ = 0;
 
   bool cur_is_test_ = false;
+  bool cur_is_const_fn_ = false; // checking the body of a `const fn` instance
 
   bool cur_in_ctor_ = false;
 
@@ -356,9 +335,6 @@ private:
   uint32_t lambda_counter_ = 0;
 
   std::unordered_map<std::string, uint32_t> fn_functor_types_;
-  // Parameter type of each argument of a free function call, by argument index.
-  std::unordered_map<const expr *, std::unordered_map<size_t, uint32_t>> call_param_tids_;
-
   std::unordered_map<std::string, size_t> global_functor_by_name_;
 
   std::unordered_map<std::string, size_t> literal_ops_;
@@ -373,57 +349,6 @@ private:
 
   bool in_mut_lvalue_ctx_ = false;
 
-  uint32_t for_iter_counter_ = 0;
-
-  struct stmt_frame {
-    const std::vector<stmt_ptr> *stmts = nullptr;
-    size_t next_idx = 0;
-    bool is_loop_body = false;
-    uint32_t loop_scope_depth = 0;
-    const expr *loop_cond = nullptr;
-  };
-
-  std::vector<stmt_frame> remaining_stmts_stack_;
-  // While a condition / match subject is checked, the bodies of that statement still run later:
-  // borrows used there are live at the condition.
-  struct pending_bodies_guard {
-    std::vector<stmt_frame> &stack;
-    size_t saved;
-    pending_bodies_guard(std::vector<stmt_frame> &st, uint32_t depth,
-                         std::initializer_list<const std::vector<stmt_ptr> *> bodies)
-        : stack(st), saved(st.size()) {
-      for (const auto *b : bodies) {
-        if (b && !b->empty()) stack.push_back(stmt_frame{b, 0, false, depth, nullptr});
-      }
-    }
-    void add(const std::vector<stmt_ptr> *b, uint32_t depth) {
-      if (b && !b->empty()) stack.push_back(stmt_frame{b, 0, false, depth, nullptr});
-    }
-    ~pending_bodies_guard() { stack.resize(saved); }
-  };
-  // A narrowed variable (`if v is T`) passed where the whole variant may be written.
-  bool check_narrowed_mut_arg(const expr *arg, uint32_t param_tid);
-  // Borrows of a value of `e` stored as `target_tid`: a `ref` made from an lvalue also borrows
-  // the lvalue's own storage, not just the references inside it.
-  std::vector<borrow_origin> borrows_for(const expr *e, uint32_t target_tid, bool as_mut);
-
-  // Back edge of a loop: a variable that lives across iterations must not still be moved when
-  // control returns to the loop head (end of the body or `continue`), unless it already was.
-  // Per variable: 0 not moved, 1 moved, 2 moved on some paths.
-  using moved_snapshot = std::vector<std::unordered_map<std::string, uint8_t>>;
-  struct loop_move_ctx {
-    moved_snapshot entry;
-    std::string iter_var;   // per-iteration loop variable (fresh binding each iteration)
-    size_t iter_scope = 0;
-  };
-  std::vector<loop_move_ctx> loop_move_stack_;
-  std::string next_loop_iter_var_;
-  bool check_loop_back_edge(const loop_move_ctx &ctx, source_loc loc);
-  // A loop condition / step runs on every iteration: it must not move an outer variable.
-  bool check_no_new_moves(const moved_snapshot &before, source_loc loc, const char *what);
-  bool check_move_vs_pending_defers(const std::string &vname, source_loc loc);
-
-  std::vector<const stmt *> active_defers_;
 
   struct active_with_alloc {
     uint32_t tid = 0;
@@ -444,9 +369,6 @@ private:
   bool check_not_alloc_bound(const std::string &name, source_loc loc, const char *what);
   // `e` yields an owner bound to allocator variable `alloc_root`.
   bool bind_alloc_result(const expr *e, const std::string &alloc_root);
-  // Replacing or moving allocator variable `name` while owners allocated from it are alive
-  // would leave their deleters pointing at a destroyed / moved allocator.
-  bool check_alloc_not_in_use(const std::string &name, source_loc loc, const char *what);
 
   std::vector<std::unordered_map<std::string, var_binding>> scopes_;
 
@@ -490,18 +412,11 @@ private:
   };
 
 
-  struct call_borrow_access {
-    std::string root_var;
-    std::string field_name;
-    bool is_mut = false;
-  };
+
 
 
   bool ok() const;
   void fail(source_loc loc, const std::string &msg);
-  // A diagnostic of a check MIR analyses also make. Returns true when it was only recorded
-  // (shadow mode): the caller goes on checking as if nothing was wrong.
-  bool fail_flow(flow_check kind, source_loc loc, const std::string &msg);
   void init_builtin_types();
   uint32_t materialize_tavl_type(const tavl_value &v);
   expr_info make_tavl_expr_info(const tavl_value &v, uint32_t tid);
@@ -639,6 +554,13 @@ private:
   bool ct_eval_int_retype(ct_eval_val &v, uint32_t dst, source_loc loc);
   bool eval_ct_block(const std::vector<stmt_ptr> &stmts, ct_env &env);
   bool eval_ct_stmt(const stmt *s, ct_env &env);
+  // A `const fn` whose parameters and result are values (not `type`, `any`, template or const
+  // parameters): it is evaluated through MIR.
+  bool is_value_const_fn(const fn_decl &fn) const;
+  // The instance of the value `const fn` `fn`, created and checked on first use.
+  bool const_fn_instance(const fn_decl &fn, uint32_t &fn_idx);
+  bool eval_const_fn_mir(const fn_decl &fn, const std::vector<ct_eval_val> &args, source_loc call_loc,
+                         ct_eval_val &out_val);
   bool eval_const_fn(const fn_decl &fn, const std::vector<ct_eval_val> &args,
                      source_loc call_loc, ct_eval_val &out_val, int depth);
   bool is_type_expr_arg(const expr *ae);
@@ -659,17 +581,9 @@ private:
   bool is_fn_symbol_pure(const std::string &sym) const;
   bool check_pure_drop_allowed(uint32_t tid, source_loc loc);
   bool check_fn_allows_drop_error(uint32_t tid, source_loc loc);
-  void mark_var_moved(const std::string &name);
   bool check_value_consumed(const expr *e, uint32_t tid);
   bool prepare_assignment_coercion(const expr *src_e, uint32_t actual_tid, uint32_t expected_tid);
-  moved_snapshot capture_moved() const;
-  void restore_moved(const moved_snapshot &snap);
-  void merge_moved_or(const moved_snapshot &a, const moved_snapshot &b);
   static bool block_always_exits(const std::vector<stmt_ptr> &stmts);
-  // True if control can never reach the end of `stmts`: every path returns or loops forever.
-  // Uses the branch chosen by `if const` and match exhaustiveness recorded while checking.
-  bool block_always_returns(const std::vector<stmt_ptr> &stmts) const;
-  bool stmt_always_returns(const stmt *s) const;
   var_binding *lookup_var(const std::string &name);
   bool check_class_field_defaults(uint32_t tid);
   int match_custom_ctor(const sem_type &ct, const std::vector<expr_ptr> &elems,
@@ -690,52 +604,20 @@ private:
                                      bool &out_is_mut);
   expr_info check_callable_invoke(const expr *e, const expr *callee_e);
   bool check_function_body(size_t fn_idx);
-  bool check_stmt_list(const std::vector<stmt_ptr> &stmts, bool is_loop = false,
-                       const expr *loop_cond = nullptr);
+  // `check_function_body` in the middle of checking another body: its state is kept.
+  bool check_function_body_nested(size_t fn_idx);
+  bool check_stmt_list(const std::vector<stmt_ptr> &stmts);
   bool check_block(const std::vector<stmt_ptr> &stmts);
   bool check_stmt(const stmt *s);
-  var_binding *lookup_var_with_scope(const std::string &name, uint32_t &out_scope);
   static std::string op_method_name(token_kind op, bool is_unary);
   bool is_addressable_lvalue(const expr *e);
-  static bool expr_uses_var(const expr *e, const std::string &vname);
-  static bool stmt_uses_var(const stmt *s, const std::string &vname);
-  bool is_var_used_later(const std::string &vname, uint32_t decl_scope) const;
-  static bool borrows_overlap(const std::string &v1, const std::string &f1,
-                              const std::string &v2, const std::string &f2);
   bool extract_direct_lvalue_path(const expr *e, std::string &out_root, std::string &out_field);
-  std::vector<borrow_origin> extract_expr_borrows(const expr *e, bool as_mut);
-  // The type element `i` of a tuple, array or class literal is stored as (UINT32_MAX: unknown).
-  uint32_t aggregate_elem_type(const expr *e, size_t i);
-  // `via`: the holders a new borrow is taken through (they are suspended, not in conflict).
-  // `rebinds`: a new value for a reference or view variable itself; its copies keep their target.
-  bool check_borrow_conflict(source_loc loc, const std::string &target_var,
-                             const std::string &target_field, bool want_mut,
-                             const std::string &ignore_var = "",
-                             const std::string &ignore_var2 = "",
-                             const std::vector<std::string> *via = nullptr, bool rebinds = false);
-  bool check_call_aliasing(source_loc loc, const std::vector<call_borrow_access> &acc);
-  // Taking the borrows `bs` (a new value stored somewhere): a new borrow accesses its memory, a
-  // reborrow the variable it goes through; a borrow copied from a holder accesses nothing.
-  bool check_new_borrows(source_loc loc, const std::vector<borrow_origin> &bs, const std::string &ignore_var = "");
-  // A `ref` variable used as a whole (`f(r)`): conflicts with the copies of it still in use.
-  bool check_ref_var_use(const expr *e, bool want_mut);
-  // Storing a value that carries `rhs` borrows into the lvalue `dst` (whose declared type is
-  // `dst_decl_tid`): every origin must outlive the destination and must not conflict with live
-  // borrows; the destination's root variable then holds the origins (`replace` for a plain
-  // assignment, appended for a possible store by a callee).
-  bool check_borrow_store(source_loc loc, const expr *dst, uint32_t dst_decl_tid,
-                          std::vector<borrow_origin> rhs, bool replace);
+  // An argument of a call, for the allocator its result is bound to.
   struct call_effect_arg {
     const expr *arg = nullptr;  // nullptr: default argument / spread (not tracked)
     uint32_t param_tid = 0;
-    bool by_ptr = false;        // the argument's address is passed
     bool writable = false;      // the callee may write through it
   };
-  // Side effects of a call on borrows: arguments that carry borrows join the same-call aliasing
-  // check, and anything the callee can reach from one argument may be stored into another
-  // writable argument whose target holds references.
-  bool check_call_borrow_effects(source_loc loc, const std::vector<call_effect_arg> &args,
-                                 std::vector<call_borrow_access> &acc);
   // Allocator variable a call result is bound to: the root of a `mut` argument of an allocator
   // class (one with allocate/free), when the result owns memory ("" otherwise).
   std::string call_result_alloc(const std::vector<call_effect_arg> &args, uint32_t result_tid);

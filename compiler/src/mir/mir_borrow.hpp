@@ -85,8 +85,9 @@ struct borrow_facts {
   struct subset { uint32_t from, to, point; };
   struct store { uint32_t ptr, from, point; };
   struct store_loan { uint32_t ptr, loan, point; };
-  struct origin_at { uint32_t origin, point; source_loc loc; };
-  struct loan_at { uint32_t loan, point; source_loc loc; };
+  // `into`: where the value goes, for diagnostics ("" when it is the value of a call or capture).
+  struct origin_at { uint32_t origin, point; source_loc loc; std::string into; };
+  struct loan_at { uint32_t loan, point; source_loc loc; std::string into; };
   struct call {
     uint32_t point = 0;
     source_loc loc;

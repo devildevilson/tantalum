@@ -260,13 +260,6 @@ expr_info analyzer::check_expr(const expr *e, uint32_t expected_tid) {
       }
       auto *vb = lookup_var(e->text);
       if (vb) {
-        if (vb->is_moved && !fail_flow(flow_check::moved, e->loc, "use of moved variable '" + e->text + "'")) return ei;
-        // Reading a variable while it is mutably borrowed is forbidden (except when inside field/mut-lvalue check)
-        if (!in_mut_lvalue_ctx_ && res_.types[vb->type_id].kind != sem_type_kind::class_t &&
-            res_.types[vb->type_id].kind != sem_type_kind::tuple_t) {
-          // For a reference: a copy of it that is still in use reborrows its target.
-          if (!check_borrow_conflict(e->loc, e->text, "", false)) return ei;
-        }
         ei.type_id = vb->type_id;
         ei.is_const_int = vb->is_const_int;
         ei.const_int = vb->const_int;
@@ -339,7 +332,6 @@ expr_info analyzer::check_expr(const expr *e, uint32_t expected_tid) {
             ei.type_id = ct.fields[fi].type_id;
             ei.field_index = fi;
             ei.resolved_symbol = "__implicit_this_field";
-            ei.is_ref_capture_field = ct.fields[fi].is_ref_capture;
             return record_expr(e, ei);
           }
         }
@@ -512,24 +504,19 @@ expr_info analyzer::check_expr(const expr *e, uint32_t expected_tid) {
         fail(e->loc, "unknown variable in 'move': " + vname);
         return ei;
       }
-      if (vb->is_moved && !fail_flow(flow_check::moved, e->loc, "use of moved variable '" + vname + "'")) return ei;
       if (vname == "this" || vb->is_borrow_param) {
         fail(e->loc, "cannot move out of borrowed parameter '" + vname + "'");
         return ei;
       }
-      if (!check_borrow_conflict(e->loc, vname, "", true)) return ei;
       uint32_t vtid = vb->type_id;
       if (res_.types[vtid].move_deleted) {
         fail(e->loc, "move operation of type '" + res_.types[vtid].name + "' is deleted");
         return ei;
       }
-      if (!check_move_vs_pending_defers(vname, e->loc)) return ei;
       {
         std::string bound = alloc_bound_of(vname);
         if (!bound.empty() && !bind_alloc_result(e, bound)) return ei;
       }
-      if (!check_alloc_not_in_use(vname, e->loc, "move")) return ei;
-      mark_var_moved(vname);
       ei.type_id = vtid;
       ei.resolved_symbol = vname;
       return record_expr(e, ei);
@@ -904,22 +891,15 @@ expr_info analyzer::check_expr(const expr *e, uint32_t expected_tid) {
         chosen.ternary_const_taken = ci.const_bool ? 1 : 2;
         return record_expr(e, chosen);
       }
-      moved_snapshot before_t = capture_moved();
       expr_info ti = check_expr(e->rhs.get(), expected_tid);
       if (!ok()) return ei;
-      moved_snapshot after_then = capture_moved();
-      restore_moved(before_t);
       expr_info fi = check_expr(e->else_expr.get(), expected_tid != UINT32_MAX ? expected_tid : ti.type_id);
       if (!ok()) return ei;
       if (ti.type_id != fi.type_id) {
         if (e->rhs->kind == expr_kind::int_lit && is_int_type(res_.types[fi.type_id].kind)) {
-          restore_moved(before_t);
           ti = check_expr(e->rhs.get(), fi.type_id);
-          after_then = capture_moved();
         } else if (e->rhs->kind == expr_kind::float_lit && is_float_type(res_.types[fi.type_id].kind)) {
-          restore_moved(before_t);
           ti = check_expr(e->rhs.get(), fi.type_id);
-          after_then = capture_moved();
         } else if (expected_tid != UINT32_MAX &&
                    types_assignable(ti.type_id, expected_tid) &&
                    types_assignable(fi.type_id, expected_tid)) {
@@ -935,8 +915,6 @@ expr_info analyzer::check_expr(const expr *e, uint32_t expected_tid) {
           return ei;
         }
       }
-      moved_snapshot after_else = capture_moved();
-      merge_moved_or(after_then, after_else);
       ei.type_id = ti.type_id;
       ei.ternary_const_taken = 0;
       return record_expr(e, ei);
@@ -1026,7 +1004,6 @@ expr_info analyzer::check_expr(const expr *e, uint32_t expected_tid) {
           for (const auto &bs : e->or_body) {
             if (!check_stmt(bs.get())) { scopes_.pop_back(); return ei; }
           }
-          ei.or_block_exits = true;
           scopes_.pop_back();
           return record_expr(e, ei);
         }
@@ -1034,7 +1011,6 @@ expr_info analyzer::check_expr(const expr *e, uint32_t expected_tid) {
           for (const auto &bs : e->or_body) {
             if (!check_stmt(bs.get())) { scopes_.pop_back(); return ei; }
           }
-          ei.or_block_exits = false;
           scopes_.pop_back();
           return record_expr(e, ei);
         }
@@ -1069,7 +1045,6 @@ expr_info analyzer::check_expr(const expr *e, uint32_t expected_tid) {
           scopes_.pop_back();
           return ei;
         }
-        ei.or_block_exits = false;
         ei.or_block_yield_expr = yield_e;
         scopes_.pop_back();
         return record_expr(e, ei);
@@ -1429,12 +1404,6 @@ expr_info analyzer::check_expr(const expr *e, uint32_t expected_tid) {
       if (!ok()) return ei;
       uint32_t eff_ltid = strip_ref(li.type_id);
       const auto &lt = res_.types[eff_ltid];
-      // An element of a tuple variable is read like a field.
-      if (!in_mut_lvalue_ctx_ && lt.kind == sem_type_kind::tuple_t) {
-        std::string froot, ffld;
-        if (extract_direct_lvalue_path(e, froot, ffld) && !check_borrow_conflict(e->loc, froot, ffld, false)) return ei;
-      }
-
       // Class indexing operator overload: `a[k]` -> `operator[]` (const) or `operator[]_mut` (mut)
       if (lt.kind == sem_type_kind::class_t) {
         std::string mkey_ro = lt.name + "::operator[]";
@@ -1639,13 +1608,6 @@ expr_info analyzer::check_expr(const expr *e, uint32_t expected_tid) {
       }
       expr_info li = check_expr(e->lhs.get(), UINT32_MAX);
       if (!ok()) return ei;
-      // Borrow-checker: reading field `a.x` directly while `a` or `a.x` is mutably borrowed is forbidden!
-      if (!in_mut_lvalue_ctx_) {
-        std::string froot, ffld;
-        if (extract_direct_lvalue_path(e, froot, ffld)) {
-          if (!check_borrow_conflict(e->loc, froot, ffld, false)) return ei;
-        }
-      }
       uint32_t eff_ltid = strip_ref(li.type_id);
       const auto &lt = res_.types[eff_ltid];
       // Compile-time `.len` on array(T, N) or ANY tuple (homogeneous, vaargs, args, ...)
@@ -2135,18 +2097,12 @@ expr_info analyzer::check_expr(const expr *e, uint32_t expected_tid) {
         if (sm.params[0].is_mut && !check_lvalue_mutable(e->lhs->lhs.get())) {
           return ei;
         }
-        // Borrow-checker: calling method on receiver checks conflict + same-call aliasing!
-        std::vector<call_borrow_access> macc;
+        // The receiver and the arguments, for the allocator a result is bound to.
         std::vector<call_effect_arg> meffects;
         {
-          std::string rvar, rfld;
-          if (extract_direct_lvalue_path(e->lhs->lhs.get(), rvar, rfld)) {
-            if (!check_borrow_conflict(e->loc, rvar, rfld, sm.params[0].is_mut)) return ei;
-            macc.push_back({rvar, rfld, sm.params[0].is_mut});
-          }
           auto rit = res_.fn_expr_info[cur_fn_sym_].find(e->lhs->lhs.get());
           if (rit != res_.fn_expr_info[cur_fn_sym_].end()) {
-            meffects.push_back({e->lhs->lhs.get(), strip_ref(rit->second.type_id), true, sm.params[0].is_mut});
+            meffects.push_back({e->lhs->lhs.get(), strip_ref(rit->second.type_id), sm.params[0].is_mut});
           }
         }
         std::vector<expanded_call_arg> eargs;
@@ -2192,20 +2148,10 @@ expr_info analyzer::check_expr(const expr *e, uint32_t expected_tid) {
                 return ei;
               }
               if (pmut && !check_lvalue_mutable(ea.ast_expr)) return ei;
-              if ((pmut || want_rm) && !check_narrowed_mut_arg(ea.ast_expr, pt)) return ei;
               if (!by_ptr) {
                 if (!prepare_assignment_coercion(ea.ast_expr, ai.type_id, pt)) return ei;
               }
-              if (pmut || want_rm || by_ptr || res_.types[pt].kind == sem_type_kind::ref_t) {
-                std::string avar, afld;
-                if (extract_direct_lvalue_path(ea.ast_expr, avar, afld)) {
-                  if (!check_borrow_conflict(ea.ast_expr->loc, avar, afld, pmut || want_rm)) return ei;
-                  macc.push_back({avar, afld, pmut || want_rm});
-                } else if (!check_ref_var_use(ea.ast_expr, pmut || want_rm)) {
-                  return ei;
-                }
-              }
-              meffects.push_back({ea.ast_expr, pt, by_ptr,
+              meffects.push_back({ea.ast_expr, pt,
                                   pmut || want_rm ||
                                       (res_.types[pt].kind == sem_type_kind::view_t && res_.types[pt].is_mut_view)});
               call_srcs.push_back({call_arg_source::kind_t::expr_arg, ea.elem_idx, 0,
@@ -2230,8 +2176,6 @@ expr_info analyzer::check_expr(const expr *e, uint32_t expected_tid) {
             ei.runtime_arg_is_mut.push_back(by_ptr);
           }
         }
-        if (!check_call_aliasing(e->loc, macc)) return ei;
-        if (!check_call_borrow_effects(e->loc, meffects, macc)) return ei;
         {
           std::string ra = call_result_alloc(meffects, sm.ret_type_id);
           if (!ra.empty() && !bind_alloc_result(e, ra)) return ei;
@@ -2465,10 +2409,7 @@ expr_info analyzer::check_expr(const expr *e, uint32_t expected_tid) {
         in_mut_lvalue_ctx_ = true;
         for (const auto &se : e->elems) {
           std::string rv, rf;
-          if (extract_direct_lvalue_path(se.get(), rv, rf) &&
-              (!check_not_alloc_bound(rv, se->loc, "swap") || (rf.empty() && !check_alloc_not_in_use(rv, se->loc, "swap")))) {
-            return ei;
-          }
+          if (extract_direct_lvalue_path(se.get(), rv, rf) && !check_not_alloc_bound(rv, se->loc, "swap")) return ei;
         }
         bool m0 = check_lvalue_mutable(e->elems[0].get());
         bool m1 = m0 && check_lvalue_mutable(e->elems[1].get());
@@ -2488,34 +2429,6 @@ expr_info analyzer::check_expr(const expr *e, uint32_t expected_tid) {
         if (!type_is_swappable(eff_a)) {
           fail(e->loc, "type '" + res_.types[eff_a].name + "' is not swappable");
           return ei;
-        }
-        {
-          std::vector<call_borrow_access> sacc;
-          std::string r0, f0, r1, f1;
-          if (extract_direct_lvalue_path(e->elems[0].get(), r0, f0)) {
-            if (!check_borrow_conflict(e->elems[0]->loc, r0, f0, true)) return ei;
-            sacc.push_back({r0, f0, true});
-          }
-          if (extract_direct_lvalue_path(e->elems[1].get(), r1, f1)) {
-            if (!check_borrow_conflict(e->elems[1]->loc, r1, f1, true)) return ei;
-            sacc.push_back({r1, f1, true});
-          }
-          if (!check_call_aliasing(e->loc, sacc)) return ei;
-        }
-        if (res_.types[eff_a].contains_ref) {
-          // Each side now holds what the other one borrowed.
-          auto decl_of = [&](const expr *x, uint32_t fallback) {
-            if (x->kind == expr_kind::ident) {
-              if (var_binding *vb = lookup_var(x->text)) return vb->type_id;
-            }
-            return fallback;
-          };
-          auto b0 = extract_expr_borrows(e->elems[0].get(), false);
-          auto b1 = extract_expr_borrows(e->elems[1].get(), false);
-          if (!check_borrow_store(e->loc, e->elems[0].get(), decl_of(e->elems[0].get(), ai.type_id), b1, true) ||
-              !check_borrow_store(e->loc, e->elems[1].get(), decl_of(e->elems[1].get(), bi.type_id), b0, true)) {
-            return ei;
-          }
         }
         ei.type_id = tid_unit_;
         ei.builtin = expr_builtin_op::swap_op;
@@ -2747,7 +2660,6 @@ expr_info analyzer::check_expr(const expr *e, uint32_t expected_tid) {
           if (!wa.local_alloc.empty() && !bind_alloc_result(e, wa.local_alloc)) return ei;
           ei.uses_with_alloc = true;
           ei.with_alloc_tid = wa.tid;
-          ei.with_alloc_ret_tid = wa.ret_tid;
           ei.with_alloc_fn_sym = wa.alloc_sym;
           ei.with_free_fn_sym = wa.free_sym;
         } else {
@@ -2832,6 +2744,13 @@ expr_info analyzer::check_expr(const expr *e, uint32_t expected_tid) {
       // 3b. Compile-time `const fn` call (guaranteed compile-time evaluation, zero runtime code!)
       if (const_fns_.count(cname)) {
         const fn_decl *cfn = const_fns_.at(cname);
+        // Inside a `const fn` body a value `const fn` is called like any function: the call runs
+        // in the interpreter with the caller.
+        if (cur_is_const_fn_ && is_value_const_fn(*cfn)) {
+          uint32_t cidx = 0;
+          if (!const_fn_instance(*cfn, cidx)) return ei;
+          return check_concrete_fn_call(cidx, cname, e);
+        }
         std::vector<ct_eval_val> cargs;
         for (const auto &arg_e : e->elems) {
           ct_eval_val av;
@@ -2861,6 +2780,12 @@ expr_info analyzer::check_expr(const expr *e, uint32_t expected_tid) {
       size_t n_conc = (fit != fn_overloads_.end()) ? fit->second.size() : 0;
       size_t n_tmpl = (git != generic_overloads_.end()) ? git->second.size() : 0;
       if (n_conc + n_tmpl == 0) {
+        // A const fn body may be checked before ordinary functions are registered; only const
+        // fns can be called from it anyway.
+        if (cur_is_const_fn_) {
+          fail(e->loc, "cannot call non-const function '" + cname + "' inside const fn");
+          return ei;
+        }
         fail(e->loc, "unknown function: " + cname);
         return ei;
       }

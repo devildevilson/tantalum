@@ -124,7 +124,7 @@ void test_loop_moves(const std::string &ta, const fs::path &fixtures) {
     return prelude + "fn f() : error {\n  u : mut unique res = unique(res, {v := 1}) or return oom\n" + body +
            "\n  return error(0)\n}\n";
   };
-  const std::string loop_msg = "is moved inside a loop";
+  const std::string loop_msg = "in an earlier iteration of the loop";
   expect_compile_fail(fn_src("  for i := 0..3 { take(move u) }"), loop_msg, __LINE__);
   expect_compile_fail(fn_src("  n : mut i32 = 0\n  while n < 3 { n += 1\n    take(move u) }"), loop_msg, __LINE__);
   expect_compile_fail(fn_src("  for i := 0..3 {\n    if i == 1 { take(move u) }\n  }"), loop_msg, __LINE__);
@@ -142,10 +142,10 @@ void test_loop_moves(const std::string &ta, const fs::path &fixtures) {
   expect_compile_fail(prelude + "fn f() : error {\n  s := shared(res, {v := 5}) or return oom\n"
                                 "  for i := 0..3 { takes(move s) }\n  return error(0)\n}\n",
                       loop_msg, __LINE__);
-  expect_compile_fail(fn_src("  while eat(move u) { }"), "moved in a loop condition", __LINE__);
-  expect_compile_fail(fn_src("  for i : mut i32 = 0; i < 3; take(move u) { }"), "moved in a loop condition or step",
+  expect_compile_fail(fn_src("  while eat(move u) { }"), loop_msg, __LINE__);
+  expect_compile_fail(fn_src("  for i : mut i32 = 0; i < 3; take(move u) { }"), loop_msg,
                       __LINE__);
-  expect_compile_fail(fn_src("  seen : mut i32 = 0\n  defer seen = peek(u)\n  take(move u)"), "pending defer",
+  expect_compile_fail(fn_src("  seen : mut i32 = 0\n  defer seen = peek(u)\n  take(move u)"), "use of moved variable 'u' (moved at 18:13)",
                       __LINE__);
   expect_fixture_tests_pass(ta, fixtures / "loop_moves.ta", __LINE__);
 }
@@ -188,9 +188,9 @@ void test_borrow_escapes(const std::string &ta, const fs::path &fixtures) {
   // (c) by-reference capture
   expect_compile_fail(fn_src(outer_c + "  v : mut view(i32) = c.view()\n  do {\n    b : buf = {}\n"
                                        "    st := fn [&v, &b] () { v = b.a.view() }\n    st()\n  }"),
-                      "into by-reference capture", __LINE__);
+                      "into a by-reference capture", __LINE__);
   // (d) static
-  expect_compile_fail(fn_src("  b : buf = {}\n  sv = b.a.view()"), "for static 'sv'", __LINE__);
+  expect_compile_fail(fn_src("  b : buf = {}\n  sv = b.a.view()"), "stored in static 'sv'", __LINE__);
   // (e) types first built inside a body
   expect_compile_fail(fn_src("  o : bi = {}\n  r : mut runtime gi = o\n  do {\n    b : bi = {}\n    r = b\n  }"), escape,
                       __LINE__);
@@ -202,11 +202,11 @@ void test_borrow_escapes(const std::string &ta, const fs::path &fixtures) {
                       "conflicting mutable borrow", __LINE__);
   // `ref` to a local returned
   expect_compile_fail(prelude + "fn g(p : view(i32)) : ref view(i32) {\n  v : view(i32) = p\n  return v\n}\n",
-                      "cannot return reference/borrow to local variable 'v'", __LINE__);
+                      "cannot return a borrow of local 'v'", __LINE__);
   // narrowing
   expect_compile_fail(fn_src("  arr : array(i32, 2) = {1, 2}\n  v : mut variant(i64, view(i32)) = i64(5)\n"
                              "  if v is i64 {\n    reset(v, arr.view())\n  }"),
-                      "narrowed to i64", __LINE__);
+                      "while it is narrowed", __LINE__);
   expect_compile_fail(fn_src("  arr : array(i32, 2) = {1, 2}\n  v : mut variant(i64, view(i32)) = i64(5)\n"
                              "  r : ref mut variant(i64, view(i32)) = v\n"
                              "  if v is i64 {\n    r = arr.view()\n    return i32(v)\n  }"),
@@ -248,7 +248,7 @@ void test_borrow_escapes(const std::string &ta, const fs::path &fixtures) {
                                         "  l := fn [move u] () : i32 { return 1 }\n  return error(0)"),
                       "must not outlive it", __LINE__);
   expect_compile_fail(arena_fn("error", "  ar : mut arena = {}\n  u := make_in(ar)\n  ar = {}\n  return error(0)"),
-                      "cannot reassign allocator 'ar' while 'u'", __LINE__);
+                      "cannot write allocator 'ar' while 'u'", __LINE__);
   expect_compile_fail(arena_fn("error", "  ar : mut arena = {}\n  u := make_in(ar)\n  a2 := move ar\n  return error(0)"),
                       "cannot move allocator 'ar' while 'u'", __LINE__);
   expect_fixture_tests_pass(ta, fixtures / "borrow_effects.ta", __LINE__);

@@ -32,7 +32,7 @@ struct module;
 
 class llvm_emitter {
 public:
-  llvm_emitter(const sema_result &sema, const compile_options &opts, const mir::module *mir = nullptr)
+  llvm_emitter(const sema_result &sema, const compile_options &opts, const mir::module &mir)
       : sema_(sema), opts_(opts), mir_(mir) {}
 
   compile_output emit();
@@ -42,7 +42,7 @@ private:
 
   const compile_options &opts_;
 
-  const mir::module *mir_ = nullptr; // bodies to emit through the MIR backend
+  const mir::module &mir_; // the bodies of the functions
 
   LLVMContextRef ctx_ = nullptr;
 
@@ -57,8 +57,6 @@ private:
   std::unordered_map<std::string, LLVMValueRef> fn_vals_;
 
   std::unordered_map<std::string, LLVMTypeRef> fn_types_;
-
-  std::unordered_map<std::string, const sem_fn *> fn_by_sym_;
 
   std::unordered_map<std::string, LLVMValueRef> err_globals_;
 
@@ -82,54 +80,10 @@ private:
 
   std::unordered_map<uint64_t, LLVMValueRef> witness_globals_;
 
-  struct local_slot {
-    LLVMValueRef ptr = nullptr;
-    uint32_t tid = 0;
-    LLVMValueRef alive_flag = nullptr; // i1* if owned droppable (or narrowed alias sharing parent's flag)
-  };
-
-  struct drop_item {
-    LLVMValueRef ptr = nullptr;
-    uint32_t tid = 0;
-    LLVMValueRef alive_flag = nullptr;
-  };
-
-  struct cleanup_item {
-    enum class kind_t { drop, defer, errdefer };
-    kind_t kind = kind_t::drop;
-    drop_item drop{};
-    const stmt *defer_stmt = nullptr;
-  };
-
-  struct scope_frame {
-    std::unordered_map<std::string, local_slot> vars;
-    std::vector<cleanup_item> cleanups; // unified LIFO stack of RAII drops + defer + errdefer
-  };
-
-  struct loop_ctx {
-    LLVMBasicBlockRef cont_bb = nullptr;
-    LLVMBasicBlockRef break_bb = nullptr;
-    size_t scope_depth = 0;
-  };
-
-  // Per-function codegen state
+  // The function being emitted
   const sem_fn *cur_fn_ = nullptr;
 
-  const std::unordered_map<const expr *, expr_info> *cur_einfo_ = nullptr;
-
-  const std::unordered_map<const stmt *, stmt_info> *cur_sinfo_ = nullptr;
-
   LLVMValueRef cur_llvm_fn_ = nullptr;
-
-  LLVMValueRef fn_drop_err_slot_ = nullptr; // i32* storing first non-zero dtor error in this function
-
-  std::vector<LLVMValueRef> cur_ctor_field_flags_; // i1* per field for fallible `ctor : error`
-
-  std::vector<LLVMValueRef> with_alloc_ptrs_;
-
-  std::vector<scope_frame> scopes_;
-
-  std::vector<loop_ctx> loop_stack_;
 
   LLVMValueRef udivrem128_fn_ = nullptr;
 
@@ -152,7 +106,6 @@ private:
 
   enum class sysv_eb_class : uint8_t { no_class = 0, sse = 1, integer = 2, memory = 3 };
 
-
   void cleanup();
   LLVMTypeRef ptr_type();
   LLVMTypeRef view_struct_type();
@@ -160,7 +113,6 @@ private:
   LLVMTypeRef make_aligned_blob_type(uint32_t sz, uint32_t al, const char *named);
   LLVMValueRef get_trap_fn();
   void emit_runtime_trap(const char *bb_prefix);
-  void emit_bounds_check(LLVMValueRef idx_val, LLVMValueRef len_val);
   LLVMValueRef make_view_value(LLVMValueRef ptr_val, LLVMValueRef len_val);
   void build_llvm_types();
   void declare_error_slots();
@@ -172,7 +124,6 @@ private:
   void declare_rt_hooks();
   void declare_link_id_slots();
   LLVMValueRef emit_str_lit_view(const std::string &s);
-  LLVMValueRef emit_tavl_const(const tavl_value &v, uint32_t tid);
   LLVMValueRef maybe_wrap_variant(LLVMValueRef val, uint32_t actual_tid, uint32_t expected_tid);
   LLVMValueRef emit_variant_read_tag(LLVMValueRef var_ptr, uint32_t vtid);
   LLVMValueRef emit_variant_payload_ptr(LLVMValueRef var_ptr, uint32_t vtid);
@@ -181,8 +132,6 @@ private:
   LLVMValueRef get_or_emit_udivrem128();
   static uint32_t int_kind_bits(sem_type_kind k);
   LLVMValueRef emit_int_div_rem(LLVMValueRef l, LLVMValueRef r, sem_type_kind k, bool is_rem);
-  LLVMValueRef emit_checked_int_div_rem(LLVMValueRef l, LLVMValueRef r, sem_type_kind k, bool is_rem);
-  LLVMValueRef emit_checked_int_shift(LLVMValueRef l, LLVMValueRef r, sem_type_kind k, bool is_right);
   bool fn_pure_has_mut_param(const sem_fn &sf) const;
   bool fn_pure_reads_memory(const sem_fn &sf) const;
   static sysv_eb_class merge_sysv_eb(sysv_eb_class a, sysv_eb_class b);
@@ -199,8 +148,6 @@ private:
   bool build_exported_taexps(std::vector<emitted_export_block> &out_exps, std::string &out_err);
   LLVMValueRef create_entry_alloca_type(LLVMTypeRef ty, const std::string &name);
   LLVMValueRef create_entry_alloca(uint32_t tid, const std::string &name);
-  local_slot lookup_local(const std::string &name);
-  bool block_terminated();
   static uint32_t round_up_u32(uint32_t v, uint32_t al);
   void record_drop_error(LLVMValueRef err_val, LLVMValueRef err_slot);
   LLVMValueRef get_or_emit_unique_deleter(uint32_t elem_tid);
@@ -212,13 +159,7 @@ private:
                                                const std::string &free_sym,
                                                uint32_t elem_tid);
   void emit_drop_in_place(LLVMValueRef ptr, uint32_t tid, LLVMValueRef err_slot);
-  void emit_drop_checked(const drop_item &item);
-  LLVMValueRef compute_return_err_cond(LLVMValueRef ret_val, uint32_t ret_tid);
-  void emit_scope_drops(size_t down_to_depth, LLVMValueRef base_err_cond = nullptr, bool is_fn_exit = false);
-  void register_owned_local(const std::string &name, LLVMValueRef slot, uint32_t tid);
   void emit_abi_ret(LLVMValueRef val, uint32_t ret_tid);
-  void emit_ret_merging_drop_err(LLVMValueRef ret_val, uint32_t ret_tid);
-  LLVMValueRef emit_smart_payload_ptr(const expr *smart_e);
   // `unique(T, init)` / `shared(T, init)`: allocates, stores `init` (dropped into `drop_err_slot`
   // when the allocation fails) and returns the `variant(owner, error)` value.
   struct smart_alloc_desc {
@@ -230,12 +171,12 @@ private:
   };
   LLVMValueRef emit_make_smart(bool is_unique, uint32_t elem_tid, uint32_t res_tid, LLVMValueRef init_val,
                                const smart_alloc_desc *with_alloc, LLVMValueRef drop_err_slot);
-  // `s.clone()` / `s.strong_count()` on a `shared T` or `shared runtime I` value.
+  // `ta::error_str(e)` / `ta::error_owner(e)` (`owner`): the runtime hook's view of the error.
   LLVMValueRef emit_error_hook_view(LLVMValueRef ev, bool owner, uint32_t res_tid);
+  // `s.clone()` / `s.strong_count()` on a `shared T` or `shared runtime I` value.
   LLVMValueRef emit_shared_clone(LLVMValueRef sval, uint32_t stid);
   LLVMValueRef emit_shared_strong_count(LLVMValueRef sval, uint32_t stid);
   LLVMValueRef lookup_witness(uint32_t class_tid, uint32_t iface_idx);
-  bool emit_runtime_data_and_wit(const expr *rt_e, LLVMValueRef &out_data, LLVMValueRef &out_wit);
   // The data pointer and witness of the `runtime I` value `rv` of type `rtid`.
   void runtime_data_and_wit(LLVMValueRef rv, uint32_t rtid, LLVMValueRef &out_data, LLVMValueRef &out_wit);
   // The `runtime I` value from a data pointer (or control block) and a witness.
@@ -249,29 +190,11 @@ private:
                                  const std::vector<LLVMValueRef> &args, const std::vector<bool> &by_ptr);
   // Address of field `field_index` of interface data through a witness.
   LLVMValueRef runtime_field_ptr(LLVMValueRef data, LLVMValueRef wit, uint32_t field_index);
-  LLVMValueRef emit_coerce_to_runtime(const expr *src_e, uint32_t actual_tid, uint32_t target_tid);
-  LLVMValueRef maybe_deref_ref(LLVMValueRef v, uint32_t &tid);
-  LLVMValueRef emit_expr_coerced(const expr *src_e, uint32_t expected_tid);
-  bool type_has_custom_copy(uint32_t tid, int depth = 0) const;
-  bool type_has_custom_move(uint32_t tid, int depth = 0) const;
   bool type_has_custom_swap(uint32_t tid, int depth = 0) const;
-  LLVMValueRef emit_load_or_copy(LLVMValueRef ptr, uint32_t tid);
-  LLVMValueRef emit_move_from_ptr(LLVMValueRef ptr, uint32_t tid);
   void emit_swap_in_place(LLVMValueRef ptr_a, LLVMValueRef ptr_b, uint32_t tid);
-  LLVMValueRef emit_field_default(uint32_t class_tid, size_t fi);
-  LLVMValueRef emit_default_value(uint32_t tid);
-  void emit_fallible_ctor_rollback(LLVMValueRef err_val);
-  LLVMValueRef emit_class_ctor_expr(const expr *e, const expr_info &ei);
-  bool emit_function_body(const sem_fn &sf);
   bool emit_mir_body(const sem_fn &sf, const mir::body &b); // MIR backend (mir/mir_llvm.cpp)
-  bool emit_block(const std::vector<stmt_ptr> &stmts);
-  LLVMValueRef emit_outer_var_ptr(const std::string &vname, uint32_t &out_tid);
-  LLVMValueRef emit_lambda_value(uint32_t ctid, const std::vector<lambda_cap_init> &caps);
-  LLVMValueRef emit_lvalue_ptr(const expr *e, uint32_t &out_tid);
-  bool emit_stmt(const stmt *s);
+  void emit_fn_thunk(const sem_fn &sf);
   LLVMValueRef emit_view_elem_eq(LLVMValueRef l, LLVMValueRef r, LLVMTypeRef elem_ty);
-  LLVMValueRef emit_view_u8_eq(LLVMValueRef l, LLVMValueRef r);
-  LLVMValueRef emit_expr(const expr *e);
 };
 
 } // namespace ta_comp

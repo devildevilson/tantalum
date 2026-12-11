@@ -1,0 +1,28 @@
+// SPDX-FileCopyrightText: 2026 Tantalum Project Contributors
+// SPDX-License-Identifier: Apache-2.0
+//
+// Errors inside one expression: a use later in the same expression keeps a borrow alive; a
+// borrow of a temporary returned from the function.
+//
+// expect: borrow-conflict in read_in_same_expr
+// expect: borrow-escape in return_by_value_lambda
+
+module reject_expressions
+
+fn read_ref(r : ref i32) : i32 { return r }
+fn bump_ref(r : ref mut i32, d : i32) { r += d }
+
+// `x` is read while `rm` (used later in the same expression) borrows it mutably.
+fn read_in_same_expr() : i32 {
+  x : mut i32 = 3
+  rm : ref mut = x
+  bump_ref(rm, 1)
+  return read_ref(x) * 100 + read_ref(rm)
+}
+
+// A `runtime fn` made from a lambda borrows the lambda object, a temporary of this call: the
+// returned value would point into a dead frame.
+fn return_by_value_lambda(v : i32) : runtime fn() : i32 {
+  y := v
+  return fn [y] () : i32 { return y }
+}

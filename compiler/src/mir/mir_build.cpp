@@ -2,15 +2,10 @@
 // SPDX-License-Identifier: MPL-2.0
 
 // Lowering AST + semantic side tables -> MIR. This is the only consumer of `expr_info` /
-// `stmt_info` on the MIR path: after it, a body depends on nothing but `sema_result` tables.
+// `stmt_info` in code generation: after it, a body depends on nothing but `sema_result` tables.
 //
-// Supported so far: plain values — scalars (integers, characters, bool, floats) and tuples,
-// arrays, views and classes made of plain values without destructors or custom copy / move;
-// local variables, fields, checked indexing, `this` and parameters passed by pointer;
-// arithmetic with explicit checks, comparisons, short-circuit logic, scalar casts, tuple
-// literals, `arr.view()`; `if`, `while`, `for` over integer ranges, C-style `for`, `break` /
-// `continue`, `return`, `do` / `unsafe` blocks; direct calls of free functions and methods.
-// Anything else stops lowering of that function with a reason (it keeps the AST code generator).
+// A construct the lowering does not support stops lowering of its function with a reason; the
+// compilation then fails with that reason.
 
 #include "mir.hpp"
 
@@ -176,7 +171,17 @@ private:
     // the semantic tables the body was checked with (an unrolled `for const` has its own)
     const std::unordered_map<const expr *, expr_info> *einfo = nullptr;
     const std::unordered_map<const stmt *, stmt_info> *sinfo = nullptr;
+    size_t full = 0; // a temporary of this full expression (0: not a temporary)
   };
+
+  // A full expression being lowered: the temporaries with a destructor it makes are owned by
+  // the scope at `depth` until its end.
+  struct full_expr {
+    size_t id = 0;
+    size_t depth = 0;
+  };
+  std::vector<full_expr> full_;
+  size_t next_full_ = 0;
 
   struct scope {
     std::vector<binding> names;
@@ -434,8 +439,8 @@ private:
 
   bool needs_drop(uint32_t tid) const { return sema_.types[tid].needs_drop; }
 
-  // Whether reading (`move_`: moving) a value of `tid` runs a user `copy` (`move`), as
-  // `emit_load_or_copy` / `emit_move_from_ptr` decide: the class's own, or one of a field.
+  // Whether reading (`move_`: moving) a value of `tid` runs a user `copy` (`move`): the class's
+  // own, or one of a field.
   bool has_custom(uint32_t tid, bool move_, int depth = 0) const {
     if (depth > 32) return false;
     const auto &t = sema_.types[tid];
@@ -629,8 +634,8 @@ private:
     return false;
   }
 
-  // storage_dead only, no cleanup: the exits the AST code generator takes without unwinding
-  // (a failed `assert` in a test, the trap after a missing `return`).
+  // storage_dead only, no cleanup: the exits taken without unwinding (a failed `assert` in a
+  // test, the trap after a missing `return`).
   void exit_storage(size_t depth, source_loc loc) {
     for (size_t si = scopes_.size(); si > depth; --si) {
       const auto &st = scopes_[si - 1].storage;
@@ -759,6 +764,62 @@ private:
     c.flag = f;
     scopes_.back().cleanups.push_back(std::move(c));
     return f;
+  }
+
+  void begin_full() { full_.push_back({++next_full_, scopes_.size()}); }
+
+  // The end of a full expression: its temporaries are dropped (on the paths that leave it early,
+  // `unwind` drops them).
+  void end_full(source_loc loc) {
+    const full_expr f = full_.back();
+    full_.pop_back();
+    auto &cl = scopes_[f.depth - 1].cleanups;
+    std::vector<cleanup> mine;
+    for (size_t i = 0; i < cl.size();) {
+      if (cl[i].full == f.id) {
+        mine.push_back(std::move(cl[i]));
+        cl.erase(cl.begin() + static_cast<std::ptrdiff_t>(i));
+      } else {
+        ++i;
+      }
+    }
+    if (terminated()) return;
+    for (size_t i = mine.size(); i > 0; --i) drop_flagged(mine[i - 1].p, mine[i - 1].flag, loc);
+  }
+
+  // A temporary holding `e`. One with a destructor lives to the end of the full expression.
+  place hold_temp(const expr *e, uint32_t tid) {
+    local_id t = new_temp(tid, e->loc);
+    lower_into(e, place::local(t));
+    if (!needs_drop(tid)) return place::local(t);
+    if (full_.empty()) throw unsupported{"temporary with a destructor outside a statement", e->loc};
+    // The flag is clear from the entry: a path that skips the temporary leaves it clear.
+    local_id f = new_local(tid_bool_, local_kind::drop_flag, "", true, e->loc);
+    statement init;
+    init.kind = statement_kind::assign;
+    init.dst = place::local(f);
+    init.rv = use_of(bool_const(false));
+    init.loc = e->loc;
+    b_.blocks[0].stmts.insert(b_.blocks[0].stmts.begin(), std::move(init));
+    assign(place::local(f), use_of(bool_const(true)), e->loc);
+    cleanup c;
+    c.kind = cleanup::kind_t::drop;
+    c.p = place::local(t);
+    c.tid = tid;
+    c.flag = f;
+    c.full = full_.back().id;
+    scopes_[full_.back().depth - 1].cleanups.push_back(std::move(c));
+    return place::local(t);
+  }
+
+  // A condition evaluated as a full expression of its own (each time it runs).
+  operand full_condition(const expr *e) {
+    begin_full();
+    const size_t before = scopes_[full_.back().depth - 1].cleanups.size();
+    operand c = coerce(e, tid_bool_);
+    if (scopes_[full_.back().depth - 1].cleanups.size() != before) c = bool_temp(use_of(std::move(c)), e->loc);
+    end_full(e->loc);
+    return c;
   }
 
   void drop_temps(const std::vector<place> &temps, source_loc loc) {
@@ -927,10 +988,14 @@ private:
     }
   }
 
-  // The payload of the `unique` / `shared` owner `e` (a place: a temporary owner would be lost).
+  // The payload of the `unique` / `shared` owner `e` (a temporary owner lives to the end of the
+  // full expression).
   place smart_payload(const expr *e, uint32_t elem_tid) {
     auto p = lower_place(e);
-    if (!p) throw unsupported{"payload of a temporary owner", e->loc};
+    if (!p) {
+      require_value(info(e).type_id, e->loc);
+      p = hold_temp(e, info(e).type_id);
+    }
     deref_all(*p);
     const auto &t = sema_.types[place_type(b_, sema_, *p)];
     if ((t.kind != sem_type_kind::unique_t && t.kind != sem_type_kind::shared_t) || t.elem_type_id != elem_tid) {
@@ -958,7 +1023,6 @@ private:
   // A place of `e` seen through references (`r.x`, `r[i]`, a receiver or an argument).
   place target_place(const expr *e) {
     auto lp = lower_place(e);
-    if (!lp && needs_drop(info(e).type_id)) throw unsupported{"temporary with a destructor used as a place", e->loc};
     place p = lp ? std::move(*lp) : place_or_temp(e);
     deref_all(p);
     return p;
@@ -977,6 +1041,15 @@ private:
 
   // A place holding the value of `e`: its own place, or a temporary with its value.
   place place_or_temp(const expr *e) {
+    if (auto p = lower_place(e)) return *p;
+    const auto &ei = info(e);
+    require_value(ei.type_id, e->loc);
+    return hold_temp(e, ei.type_id);
+  }
+
+  // A place of `e` whose value the caller takes over (moves out or owns): a temporary is not
+  // dropped at the end of the full expression.
+  place place_or_owned_temp(const expr *e) {
     if (auto p = lower_place(e)) return *p;
     const auto &ei = info(e);
     require_value(ei.type_id, e->loc);
@@ -1042,8 +1115,8 @@ private:
     return operand::move_of(place::local(t));
   }
 
-  // Copies (`move_`: moves) `src` into the uninitialized `dst` the way `emit_load_or_copy` /
-  // `emit_move_from_ptr` do.
+  // Copies (`move_`: moves) `src` into the uninitialized `dst` (a user `copy` / `move` runs as
+  // `has_custom` decides).
   void transfer(const place &dst, const place &src, uint32_t tid, bool move_, source_loc loc) {
     const auto &t = sema_.types[tid];
     const std::string &sym = move_ ? t.move_symbol : t.copy_symbol;
@@ -1110,7 +1183,7 @@ private:
     return ops;
   }
 
-  // The value of `e` converted to `want` the way the AST code generator converts it:
+  // The value of `e` converted to `want`:
   // taking a reference to a place, reading through references, a tuple into a tuple of the
   // same field types. `fixed` asks for a constant or a temporary (see `materialize`).
   operand coerce(const expr *e, uint32_t want, bool fixed = false) {
@@ -1143,7 +1216,7 @@ private:
       return operand::copy_of(place::local(t));
     }
     if (ht.kind == sem_type_kind::tuple_t && wt.kind == sem_type_kind::tuple_t && ht.fields.size() == wt.fields.size()) {
-      place p = place_or_temp(e);
+      place p = place_or_owned_temp(e); // its fields move into the result
       std::vector<operand> ops;
       for (size_t i = 0; i < ht.fields.size(); ++i) {
         if (ht.fields[i].type_id != wt.fields[i].type_id || has_custom(ht.fields[i].type_id, false)) {
@@ -1195,7 +1268,7 @@ private:
     return std::nullopt;
   }
 
-  // `e` as an alternative of the variant `want`, chosen the way the AST code generator chooses:
+  // `e` as an alternative of the variant `want`:
   // the alternative of `e`'s own type; a reference alternative (`ref mut T` -> `ref T`, a place
   // `T` -> `ref T`); the alternative `e` refers to.
   rvalue wrap_variant(const expr *e, uint32_t want) {
@@ -1266,12 +1339,7 @@ private:
     if (have == want) throw unsupported{"runtime conversion to itself", e->loc};
     if (ht.kind == sem_type_kind::class_t && borrow) {
       auto p = lower_place(e);
-      if (!p) {
-        if (needs_drop(have)) throw unsupported{"temporary with a destructor as runtime", e->loc};
-        local_id t = new_temp(have, e->loc);
-        lower_into(e, place::local(t));
-        p = place::local(t);
-      }
+      if (!p) p = hold_temp(e, have);
       rv.aux = have;
       rv.ops.push_back(operand::copy_of(std::move(*p)));
     } else {
@@ -1282,8 +1350,11 @@ private:
                                 (borrow || ht.runtime_own == wt.runtime_own);
       if (!from_ref && !from_owner && !from_runtime) throw unsupported{"conversion " + ht.name + " -> " + wt.name, e->loc};
       if (!from_runtime) rv.aux = ht.elem_type_id;
-      if (!lower_place(e) && needs_drop(have) && borrow) throw unsupported{"borrow of a temporary owner", e->loc};
-      rv.ops.push_back(lower_operand(e));
+      // `e` is evaluated once: a place, a temporary owner kept to the end of the full expression,
+      // or a value.
+      auto p = lower_place(e);
+      if (!p && needs_drop(have) && borrow) p = hold_temp(e, have);
+      rv.ops.push_back(p ? read(std::move(*p), e->loc) : lower_operand(e));
     }
     if (rv.aux != UINT32_MAX && !has_witness(rv.aux, rv.aux2)) throw unsupported{"runtime conversion without a witness", e->loc};
     return rv;
@@ -1349,7 +1420,6 @@ private:
     }
     uint32_t vtid = info(e->lhs.get()).type_id;
     if (sema_.types[vtid].kind != sem_type_kind::variant_t) throw unsupported{"is on " + sema_.types[vtid].name, e->loc};
-    if (!lower_place(e->lhs.get()) && needs_drop(vtid)) throw unsupported{"is on a temporary with a destructor", e->loc};
     place p = place_or_temp(e->lhs.get());
     local_id d = new_temp(tid_u32_, e->loc);
     assign(place::local(d), discriminant_of(std::move(p)), e->loc);
@@ -1386,7 +1456,7 @@ private:
     } else {
       // The source is consumed: its payload is moved out on success.
       if (lower_place(e->lhs.get()) && needs_drop(src_tid)) throw unsupported{"or on a place with a destructor", e->loc};
-      vp = place_or_temp(e->lhs.get());
+      vp = place_or_owned_temp(e->lhs.get());
       failed = holds(*vp, ei.or_err_alt, e->loc);
     }
     block_id ok_bb = new_block();
@@ -1700,7 +1770,7 @@ private:
     return operand::constant_of(std::move(c));
   }
 
-  // The default value of `tid`, as the AST code generator builds it: class field defaults,
+  // The default value of `tid`: class field defaults,
   // tuples field by field, zero for everything else (arrays included).
   operand default_operand(uint32_t tid, source_loc loc) {
     require_value(tid, loc);
@@ -2063,8 +2133,7 @@ private:
   }
 
   // `{a, ...t, b}`: the fields of each spread tuple in place, every element fixed in order.
-  // A spread temporary is not dropped, as in the AST code generator: one with a destructor
-  // stays with it.
+  // A spread temporary with a destructor lives to the end of the full expression.
   void lower_tuple_spread(const expr *e, const expr_info &ei, const place &dst) {
     const auto &tt = sema_.types[ei.type_id];
     const bool is_array = tt.kind == sem_type_kind::array_t;
@@ -2084,11 +2153,8 @@ private:
       if (stt.kind != sem_type_kind::tuple_t) throw unsupported{"spread of " + stt.name, x->loc};
       auto p = lower_place(te);
       if (!p) {
-        if (needs_drop(st)) throw unsupported{"spread of a temporary with a destructor", x->loc};
         require_value(st, x->loc);
-        local_id t = new_temp(st, x->loc);
-        lower_into(te, place::local(t));
-        p = place::local(t);
+        p = hold_temp(te, st);
       }
       if (place_type(b_, sema_, *p) != st) throw unsupported{"spread source", x->loc};
       for (uint32_t j = 0; j < stt.fields.size(); ++j) {
@@ -2405,7 +2471,7 @@ private:
       return;
     }
     if (construct) {
-      // An empty T is not even evaluated, as in the AST code generator.
+      // An empty T is not even evaluated.
       if (stores) {
         operand v = coerce(e->elems[2].get(), tt, true);
         assign(at, use_of(std::move(v)), e->loc);
@@ -2444,8 +2510,8 @@ private:
       return *p;
     }
     const uint32_t t = info(e).type_id;
-    if (needs_drop(t)) throw unsupported{"temporary with a destructor", e->loc};
     require_value(t, e->loc);
+    if (needs_drop(t)) return hold_temp(e, t);
     local_id tmp = new_temp(t, e->loc);
     lower_into(e, place::local(tmp));
     return place::local(tmp);
@@ -2662,7 +2728,7 @@ private:
       return;
     }
     if (ei.builtin == expr_builtin_op::smart_get) {
-      // A bitwise read of the payload, as in the AST code generator.
+      // A bitwise read of the payload.
       if (has_custom(ei.target_elem_tid, false) || ei.type_id != ei.target_elem_tid) throw unsupported{"get of this type", e->loc};
       require_value(ei.type_id, e->loc);
       assign(dst, use_of(operand::copy_of(smart_payload(e->lhs->lhs.get(), ei.target_elem_tid))), e->loc);
@@ -2850,7 +2916,10 @@ private:
     }
     const uint32_t rtid = info(recv_e).type_id;
     if (sema_.types[rtid].kind != sem_type_kind::runtime_iface_t) throw unsupported{"receiver of " + sema_.types[rtid].name, e->loc};
-    if (!lower_place(recv_e) && needs_drop(rtid)) throw unsupported{"call on a temporary owner", e->loc};
+    // The receiver is evaluated once: a place, or a temporary (one with a destructor lives to the
+    // end of the full expression).
+    auto rp = lower_place(recv_e);
+    if (!rp && needs_drop(rtid)) rp = hold_temp(recv_e, rtid);
     bool later_call = false;
     for (uint32_t ai : ei.runtime_arg_indices) later_call = later_call || has_call(e->elems.at(ai).get());
     terminator t;
@@ -2858,7 +2927,12 @@ private:
     t.ck = callee_kind::virtual_;
     t.iface = ei.runtime_iface_idx;
     t.method = ei.field_index;
-    t.callee = later_call ? materialize(recv_e) : lower_operand(recv_e);
+    if (rp) {
+      t.callee = read(std::move(*rp), e->loc);
+      if (later_call) t.callee = temp_of(use_of(std::move(t.callee)), e->loc);
+    } else {
+      t.callee = later_call ? materialize(recv_e) : lower_operand(recv_e);
+    }
     std::vector<place> temps;
     for (size_t k = 0; k < ei.runtime_arg_indices.size(); ++k) {
       const expr *a = e->elems.at(ei.runtime_arg_indices[k]).get();
@@ -2959,7 +3033,7 @@ private:
   }
 
   // Arguments built from `call_args` (`...spread`, default values, named arguments) or with a
-  // `vaargs` pack, in parameter order, as the AST code generator evaluates them. A spread
+  // `vaargs` pack, evaluated in parameter order. A spread
   // tuple is evaluated once, at its first use; one that is a temporary with a destructor is
   // dropped after the call. A default value is the callee's expression, checked in its tables.
   void lower_general_args(const expr *e, const expr_info &ei, const sem_fn &callee, size_t p_offset,
@@ -3235,19 +3309,27 @@ private:
   // -------------------------------------------------------------------------
   // Statements
 
+  // A statement that is one full expression: its temporaries live to its end.
+  template <typename F>
+  void as_full(const stmt *s, F &&lower) {
+    begin_full();
+    lower();
+    end_full(s->loc);
+  }
+
   void lower_stmt(const stmt *s) {
     ensure_open();
     switch (s->kind) {
-      case stmt_kind::var_decl: lower_var_decl(s); return;
-      case stmt_kind::assign: lower_assign(s); return;
-      case stmt_kind::expr_stmt: lower_expr_stmt(s); return;
-      case stmt_kind::return_stmt: lower_return(s); return;
+      case stmt_kind::var_decl: as_full(s, [&] { lower_var_decl(s); }); return;
+      case stmt_kind::assign: as_full(s, [&] { lower_assign(s); }); return;
+      case stmt_kind::expr_stmt: as_full(s, [&] { lower_expr_stmt(s); }); return;
+      case stmt_kind::return_stmt: as_full(s, [&] { lower_return(s); }); return;
       case stmt_kind::if_stmt: lower_if(s); return;
-      case stmt_kind::match_stmt: lower_match(s); return;
+      case stmt_kind::match_stmt: as_full(s, [&] { lower_match(s); }); return;
       case stmt_kind::while_stmt: lower_while(s); return;
       case stmt_kind::for_range: lower_for_range(s); return;
       case stmt_kind::for_c: lower_for_c(s); return;
-      case stmt_kind::for_each: lower_for_each(s); return;
+      case stmt_kind::for_each: as_full(s, [&] { lower_for_each(s); }); return; // a temporary source lasts the loop
       case stmt_kind::break_stmt:
       case stmt_kind::continue_stmt: lower_break_continue(s); return;
       case stmt_kind::do_block:
@@ -3514,7 +3596,7 @@ private:
     if (e->kind == expr_kind::tuple_lit && e->elems.empty()) return;
     const bool bare_place = e->kind == expr_kind::ident || e->kind == expr_kind::field || e->kind == expr_kind::index ||
                             e->kind == expr_kind::this_expr;
-    if (bare_place && needs_drop(ei.type_id)) return; // not even evaluated, as in the AST code generator
+    if (bare_place && needs_drop(ei.type_id)) return; // not even evaluated
     if (ei.type_id == tid_unit_ && e->kind == expr_kind::call && !ei.is_scalar_cast) {
       local_id t = new_temp(tid_unit_, e->loc);
       lower_call(e, ei, place::local(t));
@@ -3545,7 +3627,7 @@ private:
       else lower_block(s->else_body);
       return;
     }
-    operand c = coerce(s->expr1.get(), tid_bool_);
+    operand c = full_condition(s->expr1.get());
     // `if v is T`: in the branches `v` names the payload of the alternative it holds there.
     std::optional<binding> then_bind;
     std::optional<binding> else_bind;
@@ -3635,7 +3717,7 @@ private:
         if (info(s->expr1.get()).type_id != si->match_src_tid) throw unsupported{"match source conversion", s->loc};
         const bool drops = needs_drop(si->match_src_tid);
         if (drops && lower_place(s->expr1.get())) throw unsupported{"match on a place with a destructor", s->loc};
-        vp = place_or_temp(s->expr1.get());
+        vp = place_or_owned_temp(s->expr1.get());
         if (drops) {
           // The matched temporary lives to the end of the match.
           owns_temp = true;
@@ -3703,7 +3785,7 @@ private:
     block_id cond_bb = new_block();
     goto_block(cond_bb, s->loc);
     cur_ = cond_bb;
-    operand c = coerce(s->expr1.get(), tid_bool_);
+    operand c = full_condition(s->expr1.get());
     block_id body_bb = new_block();
     block_id exit_bb = new_block();
     branch(std::move(c), body_bb, exit_bb, s->loc);
@@ -3788,7 +3870,7 @@ private:
     }
   }
 
-  // `for x := array / view`: an index over the elements, as the AST code generator walks them.
+  // `for x := array / view`: an index over the elements.
   // `x` is a bitwise copy of the element (not owned), or the element itself with `mut`.
   void lower_for_index(const stmt *s, const stmt_info &si) {
     const uint32_t et = si.iter_elem_tid;
@@ -3810,10 +3892,7 @@ private:
       if (p) {
         deref_all(*p);
       } else {
-        if (needs_drop(st)) throw unsupported{"for over a temporary with a destructor", s->loc};
-        local_id t = new_temp(st, s->loc);
-        lower_into(s->expr1.get(), place::local(t));
-        p = place::local(t);
+        p = hold_temp(s->expr1.get(), st);
       }
       if (place_type(b_, sema_, *p) != st) throw unsupported{"for source conversion", s->loc};
       src = *p;
@@ -3961,11 +4040,8 @@ private:
         deref_all(*tup);
       } else {
         // The tuple is read once (with user `copy`); its elements are bitwise copies.
-        if (needs_drop(tt)) throw unsupported{"for const over a value with a destructor", s->loc};
         require_value(tt, s->loc);
-        local_id t = new_temp(tt, s->loc);
-        lower_into(s->expr1.get(), place::local(t));
-        tup = place::local(t);
+        tup = hold_temp(s->expr1.get(), tt);
       }
       if (place_type(b_, sema_, *tup) != tt || sema_.types[tt].kind != sem_type_kind::tuple_t) {
         throw unsupported{"for const source", s->loc};
@@ -4015,7 +4091,7 @@ private:
     goto_block(cond_bb, s->loc);
     cur_ = cond_bb;
     if (s->expr1) {
-      operand c = coerce(s->expr1.get(), tid_bool_);
+      operand c = full_condition(s->expr1.get());
       branch(std::move(c), body_bb, exit_bb, s->loc);
     } else {
       goto_block(body_bb, s->loc);
@@ -4062,7 +4138,7 @@ bool lower_one(const sema_result &sema, const module_ctx &mod, uint32_t fn_index
 }
 
 bool has_mir_body(const sem_fn &f) {
-  return f.body && !f.is_extern && !f.is_fn_thunk && !f.is_lib_import && !f.is_forward_decl;
+  return f.body && !f.is_extern && !f.is_fn_thunk && !f.is_lib_import && !f.is_forward_decl && !f.is_const_fn;
 }
 
 } // namespace

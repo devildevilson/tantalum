@@ -115,14 +115,21 @@ compile_output llvm_emitter::emit() {
   emit_witness_tables();
 
   std::unordered_map<uint32_t, const mir::body *> mir_bodies;
-  if (mir_) {
-    for (const auto &b : mir_->bodies) mir_bodies.emplace(b.fn_index, &b);
-  }
+  for (const auto &b : mir_.bodies) mir_bodies.emplace(b.fn_index, &b);
   for (uint32_t fi = 0; fi < sema_.functions.size(); ++fi) {
     const auto &sf = sema_.functions[fi];
-    if (sf.is_extern) continue;
+    if (sf.is_extern || sf.is_const_fn) continue;
+    if (sf.is_fn_thunk) {
+      emit_fn_thunk(sf);
+      continue;
+    }
     auto mit = mir_bodies.find(fi);
-    bool ok = (mit != mir_bodies.end()) ? emit_mir_body(sf, *mit->second) : emit_function_body(sf);
+    if (mit == mir_bodies.end()) {
+      cleanup();
+      out.error = "internal error: function '" + sf.source_name + "' has no MIR body";
+      return out;
+    }
+    bool ok = emit_mir_body(sf, *mit->second);
     if (!ok) {
       cleanup();
       out.error = err_;
@@ -750,56 +757,6 @@ LLVMValueRef llvm_emitter::emit_str_lit_view(const std::string &s) {
 }
 
 
-LLVMValueRef llvm_emitter::emit_tavl_const(const tavl_value &v, uint32_t tid) {
-  switch (v.kind) {
-    case tavl_kind::bool_v:
-      return LLVMConstInt(LLVMInt1TypeInContext(ctx_), v.bool_val ? 1 : 0, 0);
-    case tavl_kind::int_v:
-      return LLVMConstInt(llvm_types_[tid], static_cast<unsigned long long>(v.int_val), 1);
-    case tavl_kind::float_v:
-      return LLVMConstReal(llvm_types_[tid], v.float_val);
-    case tavl_kind::str_v:
-      return emit_str_lit_view(v.str_val);
-    case tavl_kind::object_v: {
-      const auto &st = sema_.types[tid];
-      LLVMValueRef agg = LLVMGetUndef(llvm_types_[tid]);
-      for (size_t i = 0; i < v.fields.size() && i < st.fields.size(); ++i) {
-        LLVMValueRef fv = emit_tavl_const(v.fields[i].second, st.fields[i].type_id);
-        agg = LLVMBuildInsertValue(builder_, agg, fv, static_cast<unsigned>(i), "tv.ins");
-      }
-      return agg;
-    }
-    case tavl_kind::tuple_v: {
-      const auto &st = sema_.types[tid];
-      LLVMValueRef agg = LLVMGetUndef(llvm_types_[tid]);
-      if (v.is_named_tuple) {
-        for (size_t i = 0; i < v.fields.size() && i < st.fields.size(); ++i) {
-          LLVMValueRef fv = emit_tavl_const(v.fields[i].second, st.fields[i].type_id);
-          agg = LLVMBuildInsertValue(builder_, agg, fv, static_cast<unsigned>(i), "tv.ins");
-        }
-      } else {
-        for (size_t i = 0; i < v.elems.size() && i < st.fields.size(); ++i) {
-          LLVMValueRef fv = emit_tavl_const(v.elems[i], st.fields[i].type_id);
-          agg = LLVMBuildInsertValue(builder_, agg, fv, static_cast<unsigned>(i), "tv.ins");
-        }
-      }
-      return agg;
-    }
-    case tavl_kind::array_v: {
-      const auto &st = sema_.types[tid];
-      LLVMValueRef agg = LLVMGetUndef(llvm_types_[tid]);
-      for (size_t i = 0; i < v.elems.size(); ++i) {
-        uint32_t etid = (st.kind == sem_type_kind::array_t) ? st.elem_type_id : st.fields[i].type_id;
-        LLVMValueRef fv = emit_tavl_const(v.elems[i], etid);
-        agg = LLVMBuildInsertValue(builder_, agg, fv, static_cast<unsigned>(i), "tv.ins");
-      }
-      return agg;
-    }
-  }
-  return LLVMConstNull(llvm_types_[tid]);
-}
-
-
 LLVMValueRef llvm_emitter::emit_variant_read_tag(LLVMValueRef var_ptr, uint32_t vtid) {
   const auto &vt = sema_.types[vtid];
   LLVMTypeRef i32_ty = LLVMInt32TypeInContext(ctx_);
@@ -834,7 +791,7 @@ void llvm_emitter::declare_functions() {
   unsigned byval_kind    = LLVMGetEnumAttributeKindForName("byval", 5);
   unsigned align_kind    = LLVMGetEnumAttributeKindForName("align", 5);
   for (const auto &sf : sema_.functions) {
-    if (sf.is_extern && !sf.is_used) continue;
+    if ((sf.is_extern && !sf.is_used) || sf.is_const_fn) continue;
     fn_abi_desc abi = compute_fn_abi(sf);
     std::vector<LLVMTypeRef> ptypes;
     if (abi.ret.mode == abi_slot_desc::mode_t::indirect_sret) {
@@ -896,7 +853,6 @@ void llvm_emitter::declare_functions() {
     }
     fn_vals_[sf.elf_symbol] = fn;
     fn_types_[sf.elf_symbol] = fty;
-    fn_by_sym_[sf.elf_symbol] = &sf;
     fn_abis_[sf.elf_symbol] = std::move(abi);
   }
 }
@@ -1289,7 +1245,28 @@ bool llvm_emitter::build_exported_taexps(std::vector<emitted_export_block> &out_
 
 
 
-compile_output emit_llvm_taobj(const sema_result &sema, const compile_options &opts, const mir::module *mir) {
+// The forwarding `operator()` of the zero-sized functor of a named function (it fills witness
+// tables): calls the function with the arguments after the functor.
+void llvm_emitter::emit_fn_thunk(const sem_fn &sf) {
+  cur_fn_ = &sf;
+  cur_llvm_fn_ = fn_vals_.at(sf.elf_symbol);
+  LLVMBasicBlockRef entry = LLVMAppendBasicBlockInContext(ctx_, cur_llvm_fn_, "entry");
+  LLVMPositionBuilderAtEnd(builder_, entry);
+  std::vector<LLVMValueRef> fargs;
+  for (size_t i = 1; i < sf.params.size(); ++i) fargs.push_back(LLVMGetParam(cur_llvm_fn_, static_cast<unsigned>(i)));
+  LLVMValueRef target = fn_vals_.at(sf.thunk_target_sym);
+  LLVMTypeRef tfty = fn_types_.at(sf.thunk_target_sym);
+  const bool is_void = sema_.types[sf.ret_type_id].kind == sem_type_kind::unit;
+  LLVMValueRef rv = LLVMBuildCall2(builder_, tfty, target, fargs.empty() ? nullptr : fargs.data(),
+                                   static_cast<unsigned>(fargs.size()), is_void ? "" : "thunk.ret");
+  if (is_void) {
+    LLVMBuildRetVoid(builder_);
+  } else {
+    LLVMBuildRet(builder_, rv);
+  }
+}
+
+compile_output emit_llvm_taobj(const sema_result &sema, const compile_options &opts, const mir::module &mir) {
   llvm_emitter em(sema, opts, mir);
   return em.emit();
 }

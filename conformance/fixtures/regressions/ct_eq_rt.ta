@@ -95,3 +95,56 @@ test "conversions" {
   assert(u16(i8(-1)) == to_u16(i8(-1)))
   assert(kc_i128 == add_i128(i128(i64(-4611686018427387904)), i128(i64(-4611686018427387904))))
 }
+
+// const fn bodies with parameters, loops, nested and recursive calls, and arrays; each has a
+// run-time twin with the same body.
+const fn c_sum_sq(n : u8) : u8 { s : mut u8 = 0
+  for i := u8(0)..=n { s += i * i }
+  return s }
+fn r_sum_sq(n : u8) : u8 { s : mut u8 = 0
+  for i := u8(0)..=n { s += i * i }
+  return s }
+const fn c_fib(n : i64) : i64 { if n < 2 { return n }
+  return c_fib(n - 1) + c_fib(n - 2) }
+fn r_fib(n : i64) : i64 { if n < 2 { return n }
+  return r_fib(n - 1) + r_fib(n - 2) }
+const fn c_mix(a : i32, b : i32) : i32 { return c_step(a, b) * c_step(b, a) }
+const fn c_step(a : i32, b : i32) : i32 { x : mut i32 = a
+  while x < b { x = x * 3 + 1 }
+  return x - (b >> 1) }
+fn r_mix(a : i32, b : i32) : i32 { return r_step(a, b) * r_step(b, a) }
+fn r_step(a : i32, b : i32) : i32 { x : mut i32 = a
+  while x < b { x = x * 3 + 1 }
+  return x - (b >> 1) }
+const fn c_table(k : u16) : array(u16, 6) { t : mut array(u16, 6) = {}
+  for i := usize(1)..t.len { t[i] = u16(i) * k + t[i - 1] }
+  return t }
+fn r_table(k : u16) : array(u16, 6) { t : mut array(u16, 6) = {}
+  for i := usize(1)..t.len { t[i] = u16(i) * k + t[i - 1] }
+  return t }
+const fn c_total(t : array(u16, 6)) : u32 { s : mut u32 = 0
+  for i := usize(0)..t.len { s += u32(t[i]) }
+  return s }
+const fn c_total_of(k : u16) : u32 { return c_total(c_table(k)) }
+const fn c_float(x : f32) : f32 { return x * f32(3) + f32(0.1) }
+fn r_float(x : f32) : f32 { return x * f32(3) + f32(0.1) }
+
+kc_sum_sq : const u8 = c_sum_sq(9)
+kc_fib : const i64 = c_fib(20)
+kc_mix : const i32 = c_mix(2, 1000)
+kc_table : const array(u16, 6) = c_table(20000)
+kc_total : const u32 = c_total_of(20000)
+kc_float : const f32 = c_float(0.7)
+
+test "const fn bodies" {
+  assert(kc_sum_sq == r_sum_sq(u8(9)))
+  assert(kc_fib == r_fib(i64(20)))
+  assert(kc_fib == i64(6765))
+  assert(kc_mix == r_mix(i32(2), i32(1000)))
+  t := r_table(u16(20000))
+  for i := usize(0)..t.len { assert(kc_table[i] == t[i]) }
+  assert(kc_float == r_float(f32(0.7)))
+  s : mut u32 = 0
+  for i := usize(0)..t.len { s += u32(t[i]) }
+  assert(kc_total == s)
+}

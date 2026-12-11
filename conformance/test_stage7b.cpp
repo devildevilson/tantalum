@@ -54,7 +54,7 @@ void test_negative_stage7b_rules() {
       "  x := 10\n"
       "  return x\n"
       "}\n",
-      "cannot return reference/borrow to local variable", __LINE__);
+      "cannot return a borrow of local", __LINE__);
 
   // 2. Dangling variant(ref T, void) return of local rejected
   expect_compile_fail(
@@ -63,7 +63,7 @@ void test_negative_stage7b_rules() {
       "  x := 10\n"
       "  return x\n"
       "}\n",
-      "cannot return reference/borrow to local variable", __LINE__);
+      "cannot return a borrow of local", __LINE__);
 
   // 3. Dangling view(T) / view(mut T) return of local array rejected
   expect_compile_fail(
@@ -72,7 +72,7 @@ void test_negative_stage7b_rules() {
       "  arr : array(i32, 4) = {}\n"
       "  return arr.view()\n"
       "}\n",
-      "cannot return reference/borrow to local variable", __LINE__);
+      "cannot return a borrow of local", __LINE__);
 
   expect_compile_fail(
       "module s7b_n3b\n"
@@ -80,7 +80,7 @@ void test_negative_stage7b_rules() {
       "  arr : mut array(i32, 4) = {}\n"
       "  return arr.view_mut()\n"
       "}\n",
-      "cannot return reference/borrow to local variable", __LINE__);
+      "cannot return a borrow of local", __LINE__);
 
   // 4. Inner-scope borrow escaping into outer-scope variable rejected
   expect_compile_fail(
@@ -105,7 +105,7 @@ void test_negative_stage7b_rules() {
       "  x = 2\n"
       "  return r\n"
       "}\n",
-      "cannot mutably access 'x' while borrowed by 'r'", __LINE__);
+      "cannot write 'x' while borrowed by 'r'", __LINE__);
 
   // 6. Reading variable while mutably borrowed (still used later) rejected
   expect_compile_fail(
@@ -130,7 +130,7 @@ void test_negative_stage7b_rules() {
       "  r2 = 3\n"
       "  return x\n"
       "}\n",
-      "cannot mutably access 'x' while borrowed by 'r1'", __LINE__);
+      "cannot mutably borrow 'x' while mutably borrowed by 'r1'", __LINE__);
 
   // 8. Mutating container while holding ref returned from method rejected
   expect_compile_fail(
@@ -147,7 +147,7 @@ void test_negative_stage7b_rules() {
       "  r = 9\n"
       "  return b.v\n"
       "}\n",
-      "cannot mutably access 'b' while borrowed by 'r'", __LINE__);
+      "cannot mutably borrow 'b' while mutably borrowed by 'r'", __LINE__);
 
   // 9. Iterator invalidation (`for x := c { c.push(...) }`) rejected at compile time
   expect_compile_fail(
@@ -175,7 +175,7 @@ void test_negative_stage7b_rules() {
       "    b.push(x)\n"
       "  }\n"
       "}\n",
-      "cannot mutably access 'b' while borrowed by", __LINE__);
+      "cannot mutably borrow 'b' while borrowed by", __LINE__);
 
   // 10. Same-call conflicting mutable borrows (`swap(x, x)` and `swap(p.x, p.x)`) rejected
   expect_compile_fail(

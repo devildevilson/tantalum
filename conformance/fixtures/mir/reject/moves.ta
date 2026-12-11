@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Tantalum Project Contributors
 // SPDX-License-Identifier: Apache-2.0
 //
-// Uses of moved values: sema and the MIR analysis must both reject each `bad_*` function and
-// accept each `ok_*` one.
+// Uses of moved values: the flow analysis must reject each `bad_*` function and accept each
+// `ok_*` one.
 //
 // expect: moved in bad_after_move
 // expect: moved in bad_loop
@@ -20,7 +20,7 @@
 // expect: moved in bad_capture_moved
 // expect: moved in bad_one_branch
 
-module shadow_moves
+module reject_moves
 
 static heap : mut array(u8, 256) = {}
 error oom

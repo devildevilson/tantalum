@@ -34,17 +34,15 @@ fn boxed(_1 : pool [by pointer]) : i32 {
   }
 
   bb4: {
-    _8 = const true : bool
     (*_2).0 = const 5 : i32
     _0 = call point::sum(ref (*_2)) -> bb5
   }
 
   bb5: {
-    switch_int(copy _8) [0 -> bb7] otherwise bb6
+    goto bb6
   }
 
   bb6: {
-    _8 = const false : bool
     drop(_2) -> bb7
   }
 
@@ -92,25 +90,21 @@ fn counted(_1 : pool [by pointer]) : u64 {
   }
 
   bb4: {
-    _8 = const true : bool
     storage_live(_9)
     _9 = shared_clone(copy _2)
-    _10 = const true : bool
     _0 = strong_count(copy _9)
-    switch_int(copy _10) [0 -> bb6] otherwise bb5
+    goto bb5
   }
 
   bb5: {
-    _10 = const false : bool
     drop(_9) -> bb6
   }
 
   bb6: {
-    switch_int(copy _8) [0 -> bb8] otherwise bb7
+    goto bb7
   }
 
   bb7: {
-    _8 = const false : bool
     drop(_2) -> bb8
   }
 

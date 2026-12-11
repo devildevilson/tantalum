@@ -15,13 +15,6 @@ bool llvm_emitter::emit_mir_body(const sem_fn &sf, const mir::body &b) {
 
   cur_fn_ = &sf;
   cur_llvm_fn_ = fn_vals_.at(sf.elf_symbol);
-  cur_einfo_ = nullptr;
-  cur_sinfo_ = nullptr;
-  fn_drop_err_slot_ = nullptr;
-  scopes_.clear();
-  loop_stack_.clear();
-  with_alloc_ptrs_.clear();
-  cur_ctor_field_flags_.clear();
 
   // A local class has the access rights of this member function.
   struct gen {
@@ -291,7 +284,7 @@ bool llvm_emitter::emit_mir_body(const sem_fn &sf, const mir::body &b) {
       }
     }
 
-    // A variant value: zeroed, then its tag and payload, as the AST code generator builds it.
+    // A variant value: zeroed, then its tag and payload.
     LLVMValueRef variant(const rvalue &rv, bool &ok) {
       const auto &vt = type(rv.type_id);
       LLVMValueRef pay = rv.ops.empty() ? nullptr : value(rv.ops[0], ok);

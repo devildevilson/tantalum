@@ -157,6 +157,62 @@ fn temps() : i32 {
   return n
 }
 
+// A temporary with a destructor lives to the end of its full expression: the statement, or one
+// evaluation of a condition.
+class tbox {
+  id : i32
+  a : array(i32, 2) = {3, 4}
+  dtor(this : mut self) { note(this.id) }
+  fn get(this : self) : i32 { return this.id }
+}
+
+interface has_id { fn get_id(this : self) : i32 }
+class tg : has_id {
+  id : i32
+  dtor(this : mut self) { note(this.id) }
+  fn get_id(this : self) : i32 { return this.id }
+}
+
+fn mk_tbox(id : i32) : tbox { return {id} }
+fn mk_pair() : array(tbox, 2) { return {tbox{20}, tbox{21}} }
+fn mk_tup() : {tbox, i32} { return {tbox{30}, 7} }
+fn rt_id(g : runtime has_id) : i32 { return g.get_id() }
+fn fails(f : bool) : variant(i32, error) {
+  if f { return own_err::stop }
+  return 2
+}
+
+fn temp_places() : i32 {
+  x := mk_tbox(1).id + mk_tbox(2).a[1]
+  note(50)
+  y := mk_pair()[1].get()
+  note(51)
+  return x * 100 + y
+}
+
+fn temp_loops() : i32 {
+  s : mut i32 = 0
+  for b := mk_pair() { s += b.id }
+  note(52)
+  for const e := mk_tup() { s += 1 }
+  note(53)
+  i : mut i32 = 0
+  while mk_tbox(40 + i).id < 42 { i += 1 }
+  return s
+}
+
+fn temp_runtime() : i32 {
+  r := rt_id(tg{9})
+  note(54)
+  return r
+}
+
+fn temp_early(f : bool) : variant(i32, error) {
+  v := mk_tbox(60).id + (fails(f) or return)
+  note(55)
+  return v
+}
+
 fn defers(fail_it : bool) : variant(i32, error) {
   g : guard = {1}
   defer note(20)
@@ -251,6 +307,28 @@ test "moves, reassignment and temporaries" {
   reset_log()
   assert(temps() == 5)
   assert(log_pos == 4 && log_buf[0] == 5 && log_buf[1] == 50 && log_buf[2] == 6 && log_buf[3] == 51)
+}
+
+test "temporaries with destructors end with their full expression" {
+  reset_log()
+  assert(temp_places() == 521)
+  // A temporary array drops its elements last first.
+  assert(log_pos == 6)
+  assert(log_buf[0] == 2 && log_buf[1] == 1 && log_buf[2] == 50)
+  assert(log_buf[3] == 21 && log_buf[4] == 20 && log_buf[5] == 51)
+  reset_log()
+  assert(temp_loops() == 43)
+  assert(log_buf[0] == 21 && log_buf[1] == 20 && log_buf[2] == 52 && log_buf[3] == 30 && log_buf[4] == 53)
+  assert(log_buf[5] == 40 && log_buf[6] == 41 && log_buf[7] == 42 && log_pos == 8)
+  reset_log()
+  assert(temp_runtime() == 9)
+  assert(log_pos == 2 && log_buf[0] == 9 && log_buf[1] == 54)
+  reset_log()
+  assert((temp_early(false) or -1) == 62)
+  assert(log_pos == 2 && log_buf[0] == 60 && log_buf[1] == 55)
+  reset_log()
+  assert(temp_early(true) is error)
+  assert(log_pos == 1 && log_buf[0] == 60)
 }
 
 test "custom copy, move and swap" {

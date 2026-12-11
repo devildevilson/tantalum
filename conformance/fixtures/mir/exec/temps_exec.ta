@@ -1,0 +1,85 @@
+// SPDX-FileCopyrightText: 2026 Tantalum Project Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+// Temporaries: an owner or a value with fields read in place is evaluated once and lives to the
+// end of its full expression.
+
+module mir_temps_exec
+
+error temps_err {
+  oom
+}
+
+static heap : mut array(u8, 1024) = {}
+static used : mut usize = 0
+static allocs : mut i32 = 0
+static frees : mut i32 = 0
+static log : mut i32 = 0
+static makes : mut i32 = 0
+
+fn allocate(size : usize, align : usize) : variant(pointer, error) {
+  v := heap.view_mut()
+  base := usize(v.ptr)
+  at := (base + used + (align - 1)) & (usize(0) - align)
+  next := (at - base) + size
+  if next > 1024 {
+    return temps_err::oom
+  }
+  used = next
+  allocs += 1
+  return pointer(at)
+}
+
+fn free(ptr : pointer, size : usize, align : usize) : error {
+  frees += 1
+  return error(0)
+}
+
+class noisy {
+  id : i32
+
+  dtor(this : mut self) {
+    log = log * 10 + this.id
+  }
+}
+
+interface named {
+  fn name(this : self) : i32
+}
+
+class tag : named {
+  id : i32
+
+  fn name(this : self) : i32 {
+    return this.id
+  }
+}
+
+class holder {
+  n : runtime named
+}
+
+static the_tag : tag = {}
+
+fn make_holder() : holder {
+  makes += 1
+  return {the_tag}
+}
+
+fn owner_field() : i32 {
+  v := (unique(noisy, {4}) or return -1).id
+  log = log * 10 + v
+  return log
+}
+
+test "the payload of a temporary owner is read before the owner is dropped" {
+  log = 0
+  assert(owner_field() == 44)
+  assert(allocs == 1 && frees == 1)
+}
+
+test "a receiver reached through a temporary is evaluated once" {
+  makes = 0
+  assert(make_holder().n.name() == 0)
+  assert(makes == 1)
+}

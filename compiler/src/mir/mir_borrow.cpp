@@ -465,10 +465,18 @@ private:
     }
   }
 
-  void escape(const value &v, uint32_t pt, source_loc loc) {
-    for (uint32_t o : v.origins) f_.escape.push_back({o, pt, loc});
-    for (uint32_t o : v.down) f_.escape.push_back({o, pt, loc});
-    for (uint32_t l : v.loans) f_.escape_loan.push_back({l, pt, loc});
+  void escape(const value &v, uint32_t pt, source_loc loc, const std::string &into) {
+    for (uint32_t o : v.origins) f_.escape.push_back({o, pt, loc, into});
+    for (uint32_t o : v.down) f_.escape.push_back({o, pt, loc, into});
+    for (uint32_t l : v.loans) f_.escape_loan.push_back({l, pt, loc, into});
+  }
+
+  std::string describe_target(const place &dst) const {
+    switch (dst.base) {
+      case base_kind::static_var: return "static '" + sema_.static_vars[dst.index].source_name + "'";
+      case base_kind::local: return "the memory of the caller";
+      default: return "memory outside the function";
+    }
   }
 
   void store_through(uint32_t ptr, const value &v, uint32_t pt) {
@@ -482,13 +490,13 @@ private:
     if (v.empty()) return;
     if (!may_hold_loans(sema_, place_type(b_, sema_, dst))) return;
     if (dst.base != base_kind::local) {
-      escape(v, pt, loc);
+      escape(v, pt, loc, describe_target(dst));
       return;
     }
     if (pi_.through_capture(dst)) {
-      for (uint32_t o : v.origins) f_.capture_store.push_back({o, pt, loc});
-      for (uint32_t o : v.down) f_.capture_store.push_back({o, pt, loc});
-      for (uint32_t l : v.loans) f_.capture_store_loan.push_back({l, pt, loc});
+      for (uint32_t o : v.origins) f_.capture_store.push_back({o, pt, loc, {}});
+      for (uint32_t o : v.down) f_.capture_store.push_back({o, pt, loc, {}});
+      for (uint32_t l : v.loans) f_.capture_store_loan.push_back({l, pt, loc, {}});
       return;
     }
     if (pi_.through_ptr(dst)) {
@@ -498,7 +506,7 @@ private:
       return;
     }
     if (b_.locals[dst.index].is_ref_param) {
-      escape(v, pt, loc); // the caller's memory
+      escape(v, pt, loc, describe_target(dst)); // the caller's memory
       return;
     }
     int32_t o = origin(dst.index);
@@ -842,7 +850,7 @@ private:
       case terminator_kind::return_: {
         used(return_local, pt);
         int32_t o = origin(return_local);
-        if (o >= 0) f_.escape.push_back({static_cast<uint32_t>(o), pt, t.loc});
+        if (o >= 0) f_.escape.push_back({static_cast<uint32_t>(o), pt, t.loc, "the result"});
         break;
       }
       default:
@@ -881,7 +889,7 @@ const char *kind_name(loan_kind k) {
 class solver {
 public:
   solver(const sema_result &sema, const body &b, const borrow_facts &f)
-      : b_(b), f_(f), pi_(sema, b), no_(f.n_origins), nl_(static_cast<uint32_t>(f.loans.size())), np_(f.n_points) {}
+      : sema_(sema), b_(b), f_(f), pi_(sema, b), no_(f.n_origins), nl_(static_cast<uint32_t>(f.loans.size())), np_(f.n_points) {}
 
   std::vector<flow_finding> run() {
     if (nl_ == 0 || np_ == 0) return {};
@@ -893,6 +901,7 @@ public:
   }
 
 private:
+  const sema_result &sema_;
   const body &b_;
   const borrow_facts &f_;
   place_info pi_;
@@ -1047,21 +1056,42 @@ private:
     out_.push_back(std::move(f));
   }
 
-  void check_escape_loan(uint32_t l, uint32_t p, source_loc loc) {
-    const auto &ln = f_.loans[l];
-    if (!ln.local || ln.kind == loan_kind::tag || ln.kind == loan_kind::caller) return;
-    const bool temp = internal_loan(l);
-    report(flow_check::borrow_escape, p, l, loc.line > 1 || loc.col > 1 ? loc : ln.loc,
-           (temp ? "a borrow of a temporary" : "a borrow of local '" + loan_name(l) + "'") + std::string(" (taken at ") +
-               at(ln.loc) + ") outlives it",
-           true);
+  std::string what_borrowed(uint32_t l) const {
+    return internal_loan(l) ? "a borrow of a temporary" : "a borrow of local '" + loan_name(l) + "'";
   }
 
-  void check_escape(const bitset &st, uint32_t o, uint32_t p, source_loc loc) {
+  void check_escape_loan(uint32_t l, uint32_t p, source_loc loc, const std::string &into) {
+    const auto &ln = f_.loans[l];
+    if (!ln.local || ln.kind == loan_kind::tag || ln.kind == loan_kind::caller) return;
+    std::string msg;
+    if (into == "the result") {
+      msg = "cannot return " + what_borrowed(l) + " (taken at " + at(ln.loc) + ")";
+    } else {
+      msg = what_borrowed(l) + " (taken at " + at(ln.loc) + ") outlives it";
+      if (!into.empty()) msg += ": it is stored in " + into;
+    }
+    report(flow_check::borrow_escape, p, l, loc.line > 1 || loc.col > 1 ? loc : ln.loc, std::move(msg), true);
+  }
+
+  void check_escape(const bitset &st, uint32_t o, uint32_t p, source_loc loc, const std::string &into) {
     for (uint32_t l = 0; l < nl_; ++l) {
-      if (st.test(bit(o, l))) check_escape_loan(l, p, loc);
+      if (st.test(bit(o, l))) check_escape_loan(l, p, loc, into);
     }
   }
+
+  // A named variable that holds the loan at `p` (for diagnostics), or "".
+  std::string holder(const bitset &st, uint32_t l, const bitset &live) const {
+    for (uint32_t o = 0; o < f_.n_local_origins; ++o) {
+      if (f_.origin_named[o] && live.test(o) && st.test(bit(o, l))) return f_.origin_names[o];
+    }
+    return "";
+  }
+
+  bool held_by_result(const bitset &st, uint32_t l) const {
+    const int32_t o = origin_of_local_[return_local];
+    return o >= 0 && st.test(bit(static_cast<uint32_t>(o), l));
+  }
+
 
   bool live_loan(const bitset &st, uint32_t l, const bitset &live) const {
     for (uint32_t o = 0; o < no_; ++o) {
@@ -1074,25 +1104,40 @@ private:
     for (const invalidation *inv : inval_[p]) {
       if (!live_loan(st, inv->loan, inv->after ? live_out_[p] : live_in_[p])) continue;
       const auto &ln = f_.loans[inv->loan];
+      const bitset &live = inv->after ? live_out_[p] : live_in_[p];
+      const std::string by = holder(st, inv->loan, live);
       if (inv->access == access_kind::storage_dead || inv->access == access_kind::drop) {
-        report(flow_check::borrow_escape, p, inv->loan, inv->loc,
-               "'" + loan_name(inv->loan) + "' does not live long enough: it is borrowed at " + at(ln.loc) +
-                   " and the borrow is used later");
+        if (ln.kind == loan_kind::lease) {
+          report(flow_check::borrow_escape, p, inv->loan, inv->loc,
+                 "'" + loan_name(inv->loan) + "' does not live long enough: " +
+                     (by.empty() ? std::string("an owner") : "'" + by + "'") + " allocated by it (at " + at(ln.loc) +
+                     ") would outlive the allocator");
+        } else if (held_by_result(st, inv->loan)) {
+          report(flow_check::borrow_escape, p, inv->loan, inv->loc,
+                 "cannot return " + what_borrowed(inv->loan) + " (taken at " + at(ln.loc) + ")", true);
+        } else {
+          report(flow_check::borrow_escape, p, inv->loan, inv->loc,
+                 "'" + loan_name(inv->loan) + "' does not live long enough: it is borrowed at " + at(ln.loc) +
+                     (by.empty() ? std::string(" and the borrow is used later") : " by '" + by + "', used later"));
+        }
       } else if (ln.kind == loan_kind::tag) {
         report(flow_check::borrow_conflict, p, inv->loan, inv->loc,
                std::string("cannot ") + access_verb(inv->access) + " '" + loan_name(inv->loan) +
                    "' while it is narrowed (its alternative is read at " + at(ln.loc) + ")");
+      } else if (ln.kind == loan_kind::lease) {
+        report(flow_check::borrow_conflict, p, inv->loan, inv->loc,
+               std::string("cannot ") + access_verb(inv->access) + " allocator '" + loan_name(inv->loan) + "' while " +
+                   (by.empty() ? std::string("an owner") : "'" + by + "'") + " allocated by it is alive (allocated at " +
+                   at(ln.loc) + ")");
       } else {
         report(flow_check::borrow_conflict, p, inv->loan, inv->loc,
                std::string("cannot ") + access_verb(inv->access) + " '" + loan_name(inv->loan) + "' while " +
-                   (ln.kind == loan_kind::lease
-                        ? "an owner allocated by it is alive (allocated at " + at(ln.loc) + ")"
-                        : std::string(ln.kind == loan_kind::shared ? "borrowed" : "mutably borrowed") + " (borrowed at " +
-                              at(ln.loc) + ")"));
+                   (ln.kind == loan_kind::shared ? "borrowed" : "mutably borrowed") +
+                   (by.empty() ? std::string() : " by '" + by + "'") + " (borrowed at " + at(ln.loc) + ")");
       }
     }
-    for (const auto *e : escape_[p]) check_escape(st, e->origin, p, e->loc);
-    for (const auto *e : escape_loan_[p]) check_escape_loan(e->loan, p, e->loc);
+    for (const auto *e : escape_[p]) check_escape(st, e->origin, p, e->loc, e->into);
+    for (const auto *e : escape_loan_[p]) check_escape_loan(e->loan, p, e->loc, e->into);
     auto capture = [&](uint32_t l, source_loc loc) {
       const auto &ln = f_.loans[l];
       if (ln.kind == loan_kind::tag || ln.kind == loan_kind::caller || ln.kind == loan_kind::lease) return;
@@ -1130,7 +1175,7 @@ private:
               if (!pi_.loans_overlap(f_.loans[x], f_.loans[y])) continue;
               uint32_t m = excl(x) ? x : y;
               report(flow_check::borrow_conflict, p, m, c->loc,
-                     "conflicting borrows of '" + loan_name(m) + "' in the same call (a mutable one at " +
+                     "conflicting mutable borrow of '" + loan_name(m) + "' with another borrow of it in the same call (at " +
                          at(f_.loans[m].loc) + ")");
             }
           }
@@ -1194,7 +1239,7 @@ private:
             for (uint32_t m : moved) add.push_back({static_cast<uint32_t>(target), m});
           }
         } else if (!ln.local && rep && !lexical_) {
-          for (uint32_t m : moved) check_escape_loan(m, p, source_loc{});
+          for (uint32_t m : moved) check_escape_loan(m, p, source_loc{}, "the memory of the caller");
         }
       }
     };
