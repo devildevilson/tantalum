@@ -141,9 +141,11 @@ private:
   LLVMTypeRef abi_ret_llvm_type(const abi_slot_desc &rabi);
   LLVMValueRef uncoerce_abi_ret(LLVMValueRef raw_ret, uint32_t ret_tid, const abi_slot_desc &rabi);
   fn_abi_desc compute_fn_abi(const sem_fn &sf);
+  LLVMTypeRef abi_function_type(const fn_abi_desc &abi);
   LLVMValueRef load_incoming_param(const abi_slot_desc &pd, uint32_t tid, const std::string &name);
-  LLVMValueRef emit_direct_abi_call(const std::string &sym, const std::vector<LLVMValueRef> &args, uint32_t ret_tid,
-                                    LLVMValueRef sret_dest = nullptr);
+  LLVMValueRef emit_abi_call(LLVMValueRef callee, LLVMTypeRef fty, const fn_abi_desc &cabi,
+                             const std::vector<LLVMValueRef> &args, uint32_t ret_tid,
+                             LLVMValueRef sret_dest = nullptr);
   bool returned_by_sret(uint32_t tid) const;
   void add_sret_call_attrs(LLVMValueRef call, uint32_t ret_tid);
   uint32_t copy_size(uint32_t tid) const;

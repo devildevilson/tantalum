@@ -681,22 +681,8 @@ bool llvm_emitter::emit_mir_body(const sem_fn &sf, const mir::body &b) {
               if (!ok) return false;
             }
           }
-          if (em.fn_abis_.at(callee.elf_symbol).ret.mode == abi_slot_desc::mode_t::indirect_sret) {
-            bool direct = false;
-            LLVMValueRef to = sret_target(t.dest, callee.ret_type_id, direct);
-            em.emit_direct_abi_call(callee.elf_symbol, args, callee.ret_type_id, to);
-            if (!finish_sret(t.dest, to, callee.ret_type_id, direct)) return false;
-            LLVMBuildBr(B, bbs[t.target]);
-            return true;
-          }
-          LLVMValueRef rv = em.emit_direct_abi_call(callee.elf_symbol, args, callee.ret_type_id);
-          if (!is_void(callee.ret_type_id)) {
-            LLVMValueRef ptr = place_ptr(t.dest);
-            if (!ptr) return false;
-            store_value(rv, ptr, callee.ret_type_id);
-          }
-          LLVMBuildBr(B, bbs[t.target]);
-          return true;
+          return abi_call(t, em.fn_vals_.at(callee.elf_symbol), em.fn_types_.at(callee.elf_symbol),
+                          em.fn_abis_.at(callee.elf_symbol), args, callee.ret_type_id);
         }
         case terminator_kind::return_: {
           uint32_t rtid = b.locals[return_local].type_id;
@@ -740,48 +726,45 @@ bool llvm_emitter::emit_mir_body(const sem_fn &sf, const mir::body &b) {
       return nullptr;
     }
 
-    // A raw `fn_ptr` call with the standard return ABI; arguments flagged in `type_args` are
-    // passed by address.
+    bool abi_call(const mir::terminator &t, LLVMValueRef callee, LLVMTypeRef fty, const fn_abi_desc &abi,
+                  const std::vector<LLVMValueRef> &args, uint32_t ret_tid) {
+      if (abi.ret.mode == abi_slot_desc::mode_t::indirect_sret) {
+        bool direct = false;
+        LLVMValueRef to = sret_target(t.dest, ret_tid, direct);
+        em.emit_abi_call(callee, fty, abi, args, ret_tid, to);
+        if (!finish_sret(t.dest, to, ret_tid, direct)) return false;
+      } else {
+        LLVMValueRef rv = em.emit_abi_call(callee, fty, abi, args, ret_tid);
+        if (!is_void(ret_tid)) {
+          LLVMValueRef dst = place_ptr(t.dest);
+          if (!dst) return false;
+          store_value(rv, dst, ret_tid);
+        }
+      }
+      LLVMBuildBr(bld(), bbs[t.target]);
+      return true;
+    }
+
     bool fn_ptr_call(const mir::terminator &t) {
       bool ok = true;
       LLVMValueRef fp = value(t.callee, ok);
       if (!ok) return false;
       const auto &fpt = type(operand_type(b, em.sema_, t.callee));
-      std::vector<LLVMTypeRef> ptypes;
+      sem_fn signature;
+      signature.export_abi = "C";
+      signature.ret_type_id = fpt.fn_ptr_ret;
       std::vector<LLVMValueRef> args;
       for (size_t i = 0; i < t.args.size(); ++i) {
-        const bool by_ptr = t.type_args[i] != 0;
-        ptypes.push_back(by_ptr ? em.ptr_type() : lty(fpt.fn_ptr_params[i]));
-        LLVMValueRef a = by_ptr ? place_ptr(t.args[i].p) : value(t.args[i], ok);
-        if (!ok || !a) return false;
-        args.push_back(a);
+        sem_param param;
+        param.type_id = fpt.fn_ptr_params[i];
+        param.is_mut = t.type_args[i] != 0;
+        signature.params.push_back(param);
+        LLVMValueRef arg = param.is_mut ? place_ptr(t.args[i].p) : value(t.args[i], ok);
+        if (!ok || !arg) return false;
+        args.push_back(arg);
       }
-      abi_slot_desc rabi = em.compute_std_ret_abi(fpt.fn_ptr_ret);
-      if (rabi.mode == abi_slot_desc::mode_t::indirect_sret) {
-        bool direct = false;
-        LLVMValueRef to = sret_target(t.dest, fpt.fn_ptr_ret, direct);
-        ptypes.insert(ptypes.begin(), em.ptr_type());
-        args.insert(args.begin(), to);
-        LLVMTypeRef fty = LLVMFunctionType(LLVMVoidTypeInContext(em.ctx_), ptypes.data(),
-                                           static_cast<unsigned>(ptypes.size()), 0);
-        LLVMValueRef c = LLVMBuildCall2(bld(), fty, fp, args.data(), static_cast<unsigned>(args.size()), "");
-        em.add_sret_call_attrs(c, fpt.fn_ptr_ret);
-        if (!finish_sret(t.dest, to, fpt.fn_ptr_ret, direct)) return false;
-        LLVMBuildBr(bld(), bbs[t.target]);
-        return true;
-      }
-      LLVMTypeRef fty = LLVMFunctionType(em.abi_ret_llvm_type(rabi), ptypes.empty() ? nullptr : ptypes.data(),
-                                         static_cast<unsigned>(ptypes.size()), 0);
-      LLVMValueRef rv = LLVMBuildCall2(bld(), fty, fp, args.empty() ? nullptr : args.data(),
-                                       static_cast<unsigned>(args.size()), "");
-      rv = em.uncoerce_abi_ret(rv, fpt.fn_ptr_ret, rabi);
-      if (!is_void(fpt.fn_ptr_ret)) {
-        LLVMValueRef dp = place_ptr(t.dest);
-        if (!dp) return false;
-        store_value(rv, dp, fpt.fn_ptr_ret);
-      }
-      LLVMBuildBr(bld(), bbs[t.target]);
-      return true;
+      const auto abi = em.compute_fn_abi(signature);
+      return abi_call(t, fp, em.abi_function_type(abi), abi, args, signature.ret_type_id);
     }
 
     bool virtual_call(const mir::terminator &t) {

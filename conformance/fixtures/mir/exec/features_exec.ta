@@ -178,8 +178,10 @@ unsafe fn bits_of(x : f32) : u32 {
   return b.u
 }
 
-fn twice(a : i32, b : i32) : i32 {
-  return (a + b) * 2
+export callbacks abi(C) {
+  fn twice(a : i32, b : i32) : i32 {
+    return (a + b) * 2
+  }
 }
 
 fn via_fn_ptr(x : i32) : i32 {

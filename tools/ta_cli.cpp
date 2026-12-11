@@ -23,6 +23,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <charconv>
 #include <cstdio>
 #include <cstring>
@@ -31,10 +32,12 @@
 #include <fstream>
 #include <iostream>
 #include <map>
+#include <memory>
 #include <sstream>
 #include <string>
 #include <string_view>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <vector>
 
 namespace {
@@ -202,6 +205,7 @@ void print_usage() {
         << "                 [--import-exp <lib>::<blk>=<file.taexp>]... [--import-mod <mod>=<file.ta>]...\n"
         << "                 [-I <dir>]... [--dep <lib_id>]... [--emit-llvm] [--emit-mir] [--target <triplet>]\n"
         << "  ta test        <in.ta> [-I <dir>]... [--import-mod <mod>=<file.ta>]...\n"
+        << "  ta run         <local.tadyn> <export-block> <function> <i32>  (child process, abi(C) i32 -> i32)\n"
         << "  ta inspect     <file.taexp | file.taobj | file.talib | file.tadyn | file.tatrust | file.tapkg>\n"
         << "  ta verify      <file.taexp | file.taobj | file.talib | file.tadyn | file.tatrust | file.tapkg>\n"
         << "                 [--key <pub.takey> | --pubkey <64-hex>]\n"
@@ -210,6 +214,134 @@ void print_usage() {
         << "                 defaults: --now = current time (0 disables expiry), --role publisher;\n"
         << "                 with --key/--root an unsigned or unverified file fails\n"
         << "  ta --version | --help\n";
+}
+
+bool parse_context_arg(std::string_view text, int32_t &value) {
+    const auto end = text.data() + text.size();
+    const auto [ptr, ec] = std::from_chars(text.data(), end, value);
+    return ec == std::errc{} && ptr == end;
+}
+
+int cmd_context_worker(int argc, char **argv) {
+    int32_t arg = 0;
+    int32_t result_fd = -1;
+    if (argc != 7 || !parse_context_arg(argv[5], arg) ||
+        !parse_context_arg(argv[6], result_fd) || result_fd < 0) return 2;
+    if (fcntl(result_fd, F_SETFD, FD_CLOEXEC) != 0) return 2;
+
+    std::unique_ptr<ta_error_registry_t, decltype(&ta_error_registry_destroy)>
+        errors(ta_error_registry_create(), ta_error_registry_destroy);
+    if (!errors) {
+        std::cerr << "error: cannot allocate the context error registry\n";
+        return 2;
+    }
+    auto close_image = [](ta_lib_handle_t *handle) { ta_lib_close(handle, nullptr); };
+    ta_lib_read_opts_t opts{};
+    opts.error_registry = errors.get();
+    ta_lib_handle_t *prepared = nullptr;
+    ta_status_t st = ta_lib_prepare_file(argv[2], &opts, &prepared);
+    if (st != TA_OK) {
+        std::cerr << "error: cannot prepare context: " << ta_status_str(st) << '\n';
+        return 2;
+    }
+    std::unique_ptr<ta_lib_handle_t, decltype(close_image)> handle(prepared, close_image);
+    const auto *contract = ta_lib_get_export_contract(handle.get(), argv[3]);
+    const bool compatible_block = contract &&
+        std::string_view(contract->header.abi_profile) == TA_ABI_PROFILE_C &&
+        std::string_view(contract->header.target_cc) == TA_CC_SYSV_AMD64;
+    const ta_export_fn_info_t *entry = nullptr;
+    uint32_t entry_idx = 0;
+    if (compatible_block) {
+        for (; entry_idx < contract->header.fn_count; ++entry_idx) {
+            if (pool_sv(contract->strings, contract->fns[entry_idx].name_str) == argv[4]) {
+                entry = &contract->fns[entry_idx];
+                break;
+            }
+        }
+    }
+    if (!entry || (entry->flags & TA_FN_FLAG_UNSAFE_BOUNDARY) ||
+        (entry->calling_conv_str != 0 &&
+         pool_sv(contract->strings, entry->calling_conv_str) != TA_CC_SYSV_AMD64) ||
+        entry->ret_type_id != TA_TYPE_I32 || entry->param_count != 1 ||
+        entry->params[0].type_id != TA_TYPE_I32 || entry->params[0].pass_mode != TA_PASS_BORROW ||
+        !ta_lib_get_binding_fn(handle.get(), argv[3], entry_idx)) {
+        std::cerr << "error: context entry must be an embedded safe abi(C) function of type (i32) -> i32\n";
+        std::cerr << "       use ta compile --emit-exp and ta link --export-exp to embed the typed contract\n";
+        return 2;
+    }
+
+    uint32_t init_error = 0;
+    st = ta_lib_activate(handle.get(), &init_error);
+    if (st != TA_OK) {
+        std::cerr << "error: cannot activate context: " << ta_status_str(st) << " (" << init_error << ")\n";
+        return 2;
+    }
+    using entry_fn_t = int32_t (*)(int32_t);
+    auto fn = reinterpret_cast<entry_fn_t>(ta_lib_get_fn(handle.get(), argv[3], entry_idx));
+    const int32_t value = fn(arg);
+    uint32_t fini_error = 0;
+    st = ta_lib_close(handle.release(), &fini_error);
+    if (st != TA_OK || fini_error != 0) {
+        std::cerr << "error: cannot close context (" << ta_status_str(st) << ", " << fini_error << ")\n";
+        return 2;
+    }
+    ssize_t written;
+    do {
+        written = write(result_fd, &value, sizeof(value));
+    } while (written < 0 && errno == EINTR);
+    return written == static_cast<ssize_t>(sizeof(value)) ? 0 : 2;
+}
+
+int cmd_run(int argc, char **argv) {
+    int32_t arg = 0;
+    if (argc != 6 || !parse_context_arg(argv[5], arg)) {
+        std::cerr << "usage: ta run <local.tadyn> <export-block> <function> <i32>\n";
+        return 2;
+    }
+    int result_pipe[2];
+    if (pipe2(result_pipe, O_CLOEXEC | O_NONBLOCK) != 0) {
+        std::perror("error: context result pipe");
+        return 2;
+    }
+    auto fd_arg = std::to_string(result_pipe[1]);
+    char worker[] = "--context-worker";
+    char *const child_args[] = {argv[0], worker, argv[2], argv[3], argv[4], argv[5], fd_arg.data(), nullptr};
+    const pid_t pid = fork();
+    if (pid == 0) {
+        close(result_pipe[0]);
+        if (fcntl(result_pipe[1], F_SETFD, 0) == 0) execv("/proc/self/exe", child_args);
+        _exit(127);
+    }
+    if (pid < 0) {
+        std::perror("error: start context worker");
+        close(result_pipe[0]);
+        close(result_pipe[1]);
+        return 2;
+    }
+    close(result_pipe[1]);
+    int status = 0;
+    pid_t waited;
+    do {
+        waited = waitpid(pid, &status, 0);
+    } while (waited < 0 && errno == EINTR);
+
+    int32_t value = 0;
+    ssize_t received;
+    do {
+        received = read(result_pipe[0], &value, sizeof(value));
+    } while (received < 0 && errno == EINTR);
+    close(result_pipe[0]);
+    if (waited == pid && WIFSIGNALED(status)) {
+        std::cerr << "context terminated by signal " << WTERMSIG(status) << '\n';
+        return 1;
+    }
+    if (waited != pid || !WIFEXITED(status) || WEXITSTATUS(status) != 0 ||
+        received != static_cast<ssize_t>(sizeof(value))) {
+        std::cerr << "error: context worker did not return a result\n";
+        return 2;
+    }
+    std::cout << value << '\n';
+    return 0;
 }
 
 int cmd_keygen(int argc, char **argv) {
@@ -1522,6 +1654,8 @@ int main(int argc, char **argv) {
     if (cmd == "obj-pack")    return ta_tools::cmd_obj_pack(argc, argv);
     if (cmd == "lib-pack")    return ta_tools::cmd_lib_pack(argc, argv);
     if (cmd == "link")        return ta_tools::cmd_link(argc, argv);
+    if (cmd == "run")         return cmd_run(argc, argv);
+    if (cmd == "--context-worker") return cmd_context_worker(argc, argv);
 #ifdef TA_HAS_COMPILER
     if (cmd == "compile")     return cmd_compile(argc, argv);
     if (cmd == "test")        return cmd_test(argc, argv);

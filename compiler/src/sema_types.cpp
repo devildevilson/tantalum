@@ -1912,40 +1912,45 @@ uint32_t analyzer::resolve_type(const type_expr *te, const std::string &self_cla
 }
 
 
-bool analyzer::check_type_exportable(uint32_t tid, const std::string &ctx_name, std::set<uint32_t> &seen) {
+bool analyzer::check_type_exportable(uint32_t tid, const std::string &ctx_name, bool is_c_abi,
+                                     std::set<uint32_t> &seen) {
   if (seen.count(tid)) return true;
   seen.insert(tid);
   const auto &t = res_.types[tid];
+  if (t.kind == sem_type_kind::fn_ptr_t && !is_c_abi) {
+    fail({}, "cannot export '" + ctx_name + "' with fn_ptr outside abi(C)");
+    return false;
+  }
   if (t.kind == sem_type_kind::class_t && t.abi_profile == "native") {
     fail({}, "cannot export '" + ctx_name + "' using class '" + t.name + "' with abi(native)");
     return false;
   }
   if (t.kind == sem_type_kind::view_t || t.kind == sem_type_kind::array_t ||
-      t.kind == sem_type_kind::unique_t || t.kind == sem_type_kind::shared_t) {
-    return check_type_exportable(t.elem_type_id, ctx_name, seen);
+      t.kind == sem_type_kind::unique_t || t.kind == sem_type_kind::shared_t || t.kind == sem_type_kind::ref_t) {
+    return check_type_exportable(t.elem_type_id, ctx_name, is_c_abi, seen);
   }
   if (t.kind == sem_type_kind::variant_t) {
     for (uint32_t atid : t.variant_alts) {
-      if (!check_type_exportable(atid, ctx_name, seen)) return false;
+      if (!check_type_exportable(atid, ctx_name, is_c_abi, seen)) return false;
     }
     return true;
   }
   if (t.kind == sem_type_kind::runtime_iface_t) {
     const auto &ifc = res_.ifaces[t.runtime_iface_idx];
     for (const auto &f : ifc.fields) {
-      if (!check_type_exportable(f.type_id, ctx_name, seen)) return false;
+      if (!check_type_exportable(f.type_id, ctx_name, is_c_abi, seen)) return false;
     }
     for (const auto &m : ifc.methods) {
-      if (!check_type_exportable(m.ret_type, ctx_name, seen)) return false;
+      if (!check_type_exportable(m.ret_type, ctx_name, is_c_abi, seen)) return false;
       for (uint32_t pt : m.param_types) {
-        if (!check_type_exportable(pt, ctx_name, seen)) return false;
+        if (!check_type_exportable(pt, ctx_name, is_c_abi, seen)) return false;
       }
     }
     return true;
   }
-  if (t.kind == sem_type_kind::class_t || t.kind == sem_type_kind::tuple_t) {
+  if (t.kind == sem_type_kind::class_t || t.kind == sem_type_kind::tuple_t || t.kind == sem_type_kind::union_t) {
     for (const auto &f : t.fields) {
-      if (!check_type_exportable(f.type_id, ctx_name, seen)) return false;
+      if (!check_type_exportable(f.type_id, ctx_name, is_c_abi, seen)) return false;
     }
   }
   return true;
@@ -1968,9 +1973,10 @@ bool analyzer::verify_export_abis() {
       return false;
     }
     std::set<uint32_t> seen;
-    if (!check_type_exportable(sf.ret_type_id, sf.source_name, seen)) return false;
+    const bool is_c_abi = sf.export_abi == "C";
+    if (!check_type_exportable(sf.ret_type_id, sf.source_name, is_c_abi, seen)) return false;
     for (const auto &p : sf.params) {
-      if (!check_type_exportable(p.type_id, sf.source_name, seen)) return false;
+      if (!check_type_exportable(p.type_id, sf.source_name, is_c_abi, seen)) return false;
     }
   }
   return true;

@@ -891,7 +891,7 @@ expr_info analyzer::check_callable_invoke(const expr *e, const expr *callee_e) {
       }
       if (pmut && !check_lvalue_mutable(e->elems[i].get())) return ei;
       sem_param tmp_p{"", pt, pmut, false, false, false, nullptr};
-      bool by_ptr = param_passed_by_ptr(tmp_p, res_.types[pt], false);
+      bool by_ptr = param_passed_by_ptr(tmp_p, res_.types[pt], false, true);
       if (!by_ptr && !prepare_assignment_coercion(e->elems[i].get(), ai.type_id, pt)) return ei;
       ei.runtime_arg_indices.push_back(static_cast<uint32_t>(i));
       ei.runtime_arg_is_mut.push_back(by_ptr);

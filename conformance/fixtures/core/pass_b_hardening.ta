@@ -360,8 +360,10 @@ class u8_then_variant {
   v : variant(array(u8, 9), u8)
 }
 
-fn fn_ptr_target(a : i32) : i32 {
-  return a + 10
+export callbacks abi(C) {
+  fn fn_ptr_target(a : i32) : i32 {
+    return a + 10
+  }
 }
 
 fn call_ref_fn_ptr(fp : ref fn_ptr(i32) : i32, x : i32) : i32 {

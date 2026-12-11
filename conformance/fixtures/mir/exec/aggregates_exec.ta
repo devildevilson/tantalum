@@ -6,7 +6,7 @@
 
 module mir_aggregates_exec
 
-class big {
+class big abi(C) {
   a : array(i64, 6) = {}
   n : i32 = 0
 }
@@ -100,10 +100,16 @@ class big_maker {
   }
 }
 
+export callbacks abi(C) {
+  fn echo_big(value : big) : big {
+    return value
+  }
+}
+
 fn via_fn_ptr(k : i32) : big {
-  p : fn_ptr(i32) : big = make_big
+  p : fn_ptr(big) : big = echo_big
   unsafe {
-    return p(k)
+    return p(make_big(k))
   }
 }
 

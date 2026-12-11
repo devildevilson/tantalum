@@ -90,12 +90,14 @@ unsafe fn peek_bits(b : float_bits) : u32 {
   return b.u
 }
 
-fn add_i32(a : i32, b : i32) : i32 {
-  return a + b
-}
+export callbacks abi(C) {
+  fn add_i32(a : i32, b : i32) : i32 {
+    return a + b
+  }
 
-fn mul_i32(a : i32, b : i32) : i32 {
-  return a * b
+  fn mul_i32(a : i32, b : i32) : i32 {
+    return a * b
+  }
 }
 
 // =========================================================================

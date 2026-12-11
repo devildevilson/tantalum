@@ -508,7 +508,7 @@ private:
                                         const std::string &name,
                                         const std::string &scope_filter = "");
   bool load_source_module_import(const import_decl &imp);
-  bool check_type_exportable(uint32_t tid, const std::string &ctx_name, std::set<uint32_t> &seen);
+  bool check_type_exportable(uint32_t tid, const std::string &ctx_name, bool is_c_abi, std::set<uint32_t> &seen);
   bool verify_export_abis();
   bool flatten_interface(const std::string &name, std::set<std::string> &visiting);
   static bool is_numeric_iface_name(const std::string &n);

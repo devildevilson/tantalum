@@ -52,3 +52,8 @@ big_24_t __ta_m_c_abi_prov__e_v1__prov_rotate_big(big_24_t v) {
   out.c = v.b + 3;
   return out;
 }
+
+int32_t __ta_m_c_abi_prov__e_v1__prov_trap_if_zero(int32_t value) {
+  if (value == 0) __builtin_trap();
+  return value;
+}

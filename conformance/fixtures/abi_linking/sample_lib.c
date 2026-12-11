@@ -39,8 +39,21 @@ uint32_t sample_init(void) {
 
 __attribute__((visibility("default")))
 uint32_t sample_fini(void) {
+    if (!g_initialized) return 1u;
     g_initialized = 0;
     return 0;
+}
+
+__attribute__((visibility("default")))
+uint32_t sample_failing_init(void) {
+    return 81u;
+}
+
+/* A second artifact uses slot zero to bind the counter of a shared dependency. */
+__attribute__((visibility("default")))
+uint64_t sample_tick_with_dependency(void) {
+    uint64_t (*dep_tick)(void) = (uint64_t (*)(void))(uintptr_t)g_import_slots[0];
+    return (++g_counter) * 1000u + dep_tick();
 }
 
 __attribute__((visibility("default")))

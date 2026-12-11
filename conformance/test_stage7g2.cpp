@@ -118,7 +118,7 @@ void test_negative_stage7g2_rules() {
   // 10. Calling raw fn_ptr outside unsafe rejected
   expect_compile_fail(
       "module s7g2_n10\n"
-      "fn id(x : i32) : i32 { return x }\n"
+      "export callbacks abi(C) { fn id(x : i32) : i32 { return x } }\n"
       "fn bad() : i32 {\n"
       "  p : fn_ptr(i32) : i32 = id\n"
       "  return p(5)\n"

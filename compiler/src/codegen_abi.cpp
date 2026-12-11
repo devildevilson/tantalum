@@ -651,6 +651,17 @@ llvm_emitter::fn_abi_desc llvm_emitter::compute_fn_abi(const sem_fn &sf) {
   return desc;
 }
 
+LLVMTypeRef llvm_emitter::abi_function_type(const fn_abi_desc &abi) {
+  std::vector<LLVMTypeRef> params;
+  if (abi.ret.mode == abi_slot_desc::mode_t::indirect_sret) params.push_back(ptr_type());
+  for (const auto &param : abi.params) {
+    if (param.mode == abi_slot_desc::mode_t::ignore) continue;
+    params.push_back(param.ty0);
+    if (param.mode == abi_slot_desc::mode_t::coerced_pair) params.push_back(param.ty1);
+  }
+  return LLVMFunctionType(abi_ret_llvm_type(abi.ret), params.data(), static_cast<unsigned>(params.size()), 0);
+}
+
 
 void llvm_emitter::emit_abi_ret(LLVMValueRef val, uint32_t ret_tid) {
   const auto &rabi = fn_abis_.at(cur_fn_->elf_symbol).ret;
@@ -705,15 +716,13 @@ void llvm_emitter::add_sret_call_attrs(LLVMValueRef call, uint32_t ret_tid) {
 }
 
 
-// Direct call of `sym` with source-level argument values (a `by_ptr` parameter gets a pointer),
+// Call with source-level argument values (a `by_ptr` parameter gets a pointer),
 // lowered to the callee's ABI (sret, byval, coerced registers). Returns the result as a value of
 // `ret_tid` (the raw `void` call for a unit result); with `sret_dest`, a callee returning through a
 // hidden pointer writes the result there and nullptr is returned.
-LLVMValueRef llvm_emitter::emit_direct_abi_call(const std::string &sym, const std::vector<LLVMValueRef> &args,
-                                                uint32_t ret_tid, LLVMValueRef sret_dest) {
-  LLVMValueRef callee = fn_vals_.at(sym);
-  LLVMTypeRef fty = fn_types_.at(sym);
-  const auto &cabi = fn_abis_.at(sym);
+LLVMValueRef llvm_emitter::emit_abi_call(LLVMValueRef callee, LLVMTypeRef fty, const fn_abi_desc &cabi,
+                                        const std::vector<LLVMValueRef> &args, uint32_t ret_tid,
+                                        LLVMValueRef sret_dest) {
   std::vector<LLVMValueRef> lowered_args;
   std::vector<std::pair<unsigned, uint32_t>> byval_sites;
   LLVMValueRef sret_slot = nullptr;

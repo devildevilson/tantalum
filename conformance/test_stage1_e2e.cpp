@@ -206,8 +206,22 @@ void run_stage1_e2e(const std::string &ta_cli, const std::string &sample_so) {
     ta_lib_handle_t *inst_b = nullptr;
     uint32_t init_err = 0;
 
-    CHECK_EQ(ta_lib_open(tadyn_path.c_str(), &ropts_a, &inst_a, &init_err), TA_OK);
+    ta_lib_handle_t *abandoned = nullptr;
+    CHECK_EQ(ta_lib_prepare_file(tadyn_path.c_str(), &ropts_a, &abandoned), TA_OK);
+    CHECK_TRUE(ta_lib_get_fn_by_name(abandoned, "v1", "sample_inc_and_get") == nullptr);
+    uint32_t abandoned_fini = 999;
+    CHECK_EQ(ta_lib_close(abandoned, &abandoned_fini), TA_OK);
+    CHECK_EQ(abandoned_fini, 0u);
+
+    CHECK_EQ(ta_lib_prepare_file(tadyn_path.c_str(), &ropts_a, &inst_a), TA_OK);
+    CHECK_TRUE(ta_lib_get_fn(inst_a, "v1", 0) == nullptr);
+    CHECK_TRUE(ta_lib_get_fn_by_name(inst_a, "v1", "sample_inc_and_get") == nullptr);
+    void *binding = ta_lib_get_binding_fn(inst_a, "v1", 0);
+    CHECK_TRUE(binding != nullptr);
+    CHECK_EQ(ta_lib_activate(inst_a, &init_err), TA_OK);
     CHECK_EQ(init_err, 0u);
+    CHECK_TRUE(ta_lib_get_fn(inst_a, "v1", 0) == binding);
+    CHECK_EQ(ta_lib_activate(inst_a, &init_err), TA_ERR_INVALID_STATE);
     CHECK_EQ(ta_lib_open(tadyn_path.c_str(), &ropts_b, &inst_b, &init_err), TA_OK);
     CHECK_EQ(init_err, 0u);
 
@@ -265,6 +279,58 @@ void run_stage1_e2e(const std::string &ta_cli, const std::string &sample_so) {
     CHECK_TRUE(ierr_key != nullptr);
     std::string expected_int_prefix = "int:" + hex_str(ta_lib_payload_hash(inst_a), TA_HASH_SIZE) + ":internal::bad_state";
     CHECK_TRUE(std::string(ierr_key) == expected_int_prefix);
+
+    /* Prepare A1 and A2 against a single B, then activate B before exposing either caller. */
+    std::vector<uint8_t> dependency_exp;
+    CHECK_TRUE(read_file(taexp_path, dependency_exp));
+    uint8_t dependency_hash[TA_HASH_SIZE]{};
+    ta_sha256(dependency_exp.data(), dependency_exp.size(), dependency_hash);
+    std::string consumer_path = (tmp_dir / "consumer.tadyn").string();
+    std::string pack_consumer =
+        "\"" + ta_cli + "\" pack --in \"" + sample_so + "\" --out \"" + consumer_path + "\"" +
+        " --id org.tantalum.consumer --embed-export --fn sample_tick_with_dependency" +
+        " --init sample_init --fini sample_fini" +
+        " --import dep:v1:" + hex_str(dependency_hash, TA_HASH_SIZE) + ":1:sample_inc_and_get:0" +
+        " --sec \"" + sec_key_path + "\"";
+    CHECK_EQ(std::system(pack_consumer.c_str()), 0);
+    ta_lib_handle_t *dependency = nullptr;
+    CHECK_EQ(ta_lib_prepare_file(tadyn_path.c_str(), &ropts_a, &dependency), TA_OK);
+    const void *dep_functions[] = {nullptr, ta_lib_get_binding_fn(dependency, "v1", 1)};
+    CHECK_TRUE(dep_functions[1] != nullptr);
+    ta_import_provider_t dep_provider{"dep", "v1", dependency_hash, dep_functions, 2, nullptr, nullptr, 0};
+    ta_lib_read_opts_t consumer_opts{&vopts_ok, reg, &dep_provider, 1, 0};
+    ta_lib_handle_t *consumer_a = nullptr;
+    ta_lib_handle_t *consumer_b = nullptr;
+    CHECK_EQ(ta_lib_prepare_file(consumer_path.c_str(), &consumer_opts, &consumer_a), TA_OK);
+    CHECK_EQ(ta_lib_prepare_file(consumer_path.c_str(), &consumer_opts, &consumer_b), TA_OK);
+    CHECK_EQ(ta_lib_activate(dependency, nullptr), TA_OK);
+    CHECK_TRUE(ta_lib_get_fn_by_name(dependency, "v1", "sample_inc_and_get") == dep_functions[1]);
+    CHECK_EQ(ta_lib_activate(consumer_a, nullptr), TA_OK);
+    CHECK_EQ(ta_lib_activate(consumer_b, nullptr), TA_OK);
+    auto tick_a = reinterpret_cast<inc_fn_t>(ta_lib_get_fn_by_name(consumer_a, "v1", "sample_tick_with_dependency"));
+    auto tick_b = reinterpret_cast<inc_fn_t>(ta_lib_get_fn_by_name(consumer_b, "v1", "sample_tick_with_dependency"));
+    CHECK_TRUE(tick_a && tick_b);
+    CHECK_EQ(tick_a(), 101101u);
+    CHECK_EQ(tick_b(), 101102u);
+    CHECK_EQ(ta_lib_close(consumer_a, nullptr), TA_OK);
+    CHECK_EQ(tick_b(), 102103u);
+    CHECK_EQ(ta_lib_close(consumer_b, nullptr), TA_OK);
+    CHECK_EQ(ta_lib_close(dependency, nullptr), TA_OK);
+
+    std::string fail_init_path = (tmp_dir / "fail_init.tadyn").string();
+    std::string pack_fail_init =
+        "\"" + ta_cli + "\" pack --in \"" + sample_so + "\" --out \"" + fail_init_path + "\"" +
+        " --id org.tantalum.fail-init --embed-export --fn sample_inc_and_get" +
+        " --init sample_failing_init --fini sample_fini --sec \"" + sec_key_path + "\"";
+    CHECK_EQ(std::system(pack_fail_init.c_str()), 0);
+    ta_lib_handle_t *failed_init = nullptr;
+    CHECK_EQ(ta_lib_prepare_file(fail_init_path.c_str(), &ropts_a, &failed_init), TA_OK);
+    CHECK_EQ(ta_lib_activate(failed_init, &init_err), TA_ERR_INIT_FAILED);
+    CHECK_EQ(init_err, 81u);
+    CHECK_TRUE(ta_lib_get_fn(failed_init, "v1", 0) == nullptr);
+    CHECK_EQ(ta_lib_activate(failed_init, nullptr), TA_ERR_INVALID_STATE);
+    CHECK_EQ(ta_lib_close(failed_init, &abandoned_fini), TA_OK);
+    CHECK_EQ(abandoned_fini, 0u);
 
     /* 5. Security fail-closed checks on loader (unauthorized key & tampered bytes) */
     {

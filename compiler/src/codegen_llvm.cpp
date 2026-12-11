@@ -793,27 +793,7 @@ void llvm_emitter::declare_functions() {
   for (const auto &sf : sema_.functions) {
     if ((sf.is_extern && !sf.is_used) || sf.is_const_fn) continue;
     fn_abi_desc abi = compute_fn_abi(sf);
-    std::vector<LLVMTypeRef> ptypes;
-    if (abi.ret.mode == abi_slot_desc::mode_t::indirect_sret) {
-      ptypes.push_back(ptr_type());
-    }
-    for (const auto &pd : abi.params) {
-      if (pd.mode == abi_slot_desc::mode_t::ignore) continue;
-      ptypes.push_back(pd.ty0);
-      if (pd.mode == abi_slot_desc::mode_t::coerced_pair) ptypes.push_back(pd.ty1);
-    }
-    LLVMTypeRef ret_ty = nullptr;
-    if (abi.ret.mode == abi_slot_desc::mode_t::indirect_sret) {
-      ret_ty = LLVMVoidTypeInContext(ctx_);
-    } else if (abi.ret.mode == abi_slot_desc::mode_t::coerced_pair) {
-      LLVMTypeRef pair_t[2] = {abi.ret.ty0, abi.ret.ty1};
-      ret_ty = LLVMStructTypeInContext(ctx_, pair_t, 2, 0);
-    } else {
-      ret_ty = abi.ret.ty0;
-    }
-    LLVMTypeRef fty = LLVMFunctionType(ret_ty,
-                                       ptypes.empty() ? nullptr : ptypes.data(),
-                                       static_cast<unsigned>(ptypes.size()), 0);
+    LLVMTypeRef fty = abi_function_type(abi);
     LLVMValueRef fn = LLVMAddFunction(mod_, sf.elf_symbol.c_str(), fty);
     if (abi.ret.mode == abi_slot_desc::mode_t::indirect_sret && sret_kind != 0) {
       LLVMAddAttributeAtIndex(fn, 1, LLVMCreateTypeAttribute(ctx_, sret_kind, llvm_types_[sf.ret_type_id]));

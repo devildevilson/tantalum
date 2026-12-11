@@ -419,7 +419,7 @@ expr_info analyzer::check_expr(const expr *e, uint32_t expected_tid) {
           }
         }
       }
-      // Function-as-value: either raw `fn_ptr(P...) : R` address-of OR zero-sized functor `__fn_type__<sym>`
+      // Function-as-value: a C ABI address or a zero-sized Tantalum functor.
       {
         auto fit = fn_overloads_.find(e->text);
         if (fit != fn_overloads_.end() && !fit->second.empty()) {
@@ -428,6 +428,7 @@ expr_info analyzer::check_expr(const expr *e, uint32_t expected_tid) {
             size_t chosen = SIZE_MAX;
             for (size_t fidx : fit->second) {
               const auto &sf = res_.functions[fidx];
+              if (sf.export_abi != "C" || sf.is_const_fn || !sf.owner_class.empty()) continue;
               if (sf.params.size() != fpt.fn_ptr_params.size() || sf.ret_type_id != fpt.fn_ptr_ret) continue;
               bool ok_sig = true;
               for (size_t pi = 0; pi < sf.params.size(); ++pi) {
@@ -444,7 +445,7 @@ expr_info analyzer::check_expr(const expr *e, uint32_t expected_tid) {
               }
             }
             if (chosen == SIZE_MAX) {
-              fail(e->loc, "function '" + e->text + "' signature does not match " + fpt.name);
+              fail(e->loc, "no matching abi(C) function '" + e->text + "' for " + fpt.name);
               return ei;
             }
             res_.functions[chosen].is_used = true;

@@ -535,7 +535,8 @@ typedef enum ta_status_e {
     TA_ERR_TRUST_EXPIRED = 33,
     TA_ERR_PKG_FORMAT = 34,
     TA_ERR_PKG_FORBIDDEN_FILE = 35,
-    TA_ERR_PKG_COMPRESS = 36
+    TA_ERR_PKG_COMPRESS = 36,
+    TA_ERR_INVALID_STATE = 37
 } ta_status_t;
 
 #ifdef __cplusplus

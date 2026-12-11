@@ -162,12 +162,14 @@ void test_bidirectional_c_abi(const std::string &ta_bin,
         "  fn prov_scale_pair_f(p : pair_f32, k : f32) : pair_f32 { return p }\n"
         "  fn prov_bump_mixed(m : mixed_16) : mixed_16 { return m }\n"
         "  fn prov_rotate_big(v : big_24) : big_24 { return v }\n"
+        "  fn prov_trap_if_zero(n : i32) : i32 { return n }\n"
         "}\n");
     fs::path caller_ta = tmp / "c_abi_caller.ta";
     write_text(caller_ta,
         "module c_abi_caller\n"
         "import mod c_abi_prov as cp\n"
         "export v1 abi(C) {\n"
+        "  fn c_context(n : i32) : i32 { return cp::v1::prov_trap_if_zero(n) }\n"
         "  fn verify_c_calls() : i32 {\n"
         "    p := cp::v1::prov_swap_pair({3, 4})\n"
         "    if p.a != 14 || p.b != 23 { return -1 }\n"
@@ -183,6 +185,7 @@ void test_bidirectional_c_abi(const std::string &ta_bin,
 
     fs::path c_taobj = tmp / ("c_prov_" + tag + ".taobj");
     fs::path caller_taobj = tmp / ("c_caller_" + tag + ".taobj");
+    fs::path caller_exp = tmp / ("c_caller_" + tag + ".taexp");
     fs::path bidir_dyn = tmp / ("c_bidir_" + tag + ".tadyn");
 
     std::string cmd_pack = "\"" + ta_bin + "\" obj-pack --in \"" + c_prov_obj.string() +
@@ -190,12 +193,18 @@ void test_bidirectional_c_abi(const std::string &ta_bin,
     CHECK_EQ(std::system(cmd_pack.c_str()), 0);
     std::string cmd_cc = "\"" + ta_bin + "\" compile " + opt + " \"" + caller_ta.string() +
                          "\" --import-mod c_abi_prov=\"" + prov_ta.string() +
-                         "\" -o \"" + caller_taobj.string() + "\"";
+                         "\" -o \"" + caller_taobj.string() + "\" --emit-exp v1=\"" + caller_exp.string() + "\"";
     CHECK_EQ(std::system(cmd_cc.c_str()), 0);
     std::string cmd_cl = "\"" + ta_bin + "\" link --in \"" + c_taobj.string() +
                          "\" --in \"" + caller_taobj.string() +
+                         "\" --export-exp \"" + caller_exp.string() +
                          "\" --out \"" + bidir_dyn.string() + "\" --id ta.test.c_bidir_" + tag;
     CHECK_EQ(std::system(cmd_cl.c_str()), 0);
+    const auto child = "\"" + ta_bin + "\" run \"" + bidir_dyn.string() + "\" v1 c_context ";
+    CHECK_EQ(std::system((child + "7").c_str()), 0);
+    const int status = std::system((child + "0").c_str());
+    CHECK_TRUE(WIFEXITED(status));
+    CHECK_EQ(WEXITSTATUS(status), 1);
 
     ta_lib_handle_t *bh = nullptr;
     uint32_t berr = 0;
@@ -225,6 +234,8 @@ void test_taexp_extended_roundtrip(const std::string &ta_bin, const fs::path &tm
       "  unsafe fn peek_u32(r : raw_bits) : u32 { return r.u }\n"
       "  fn sum_arr(a : array(i32, 3)) : i32 { return a[0] + a[1] + a[2] }\n"
       "  fn bump_ref(r : ref mut i32) : void { r += 5 }\n"
+      "}\n"
+      "export callbacks abi(C) {\n"
       "  fn apply_fp(fp : fn_ptr(i32) : i32, x : i32) : i32 {\n"
       "    unsafe { return fp(x) }\n"
       "  }\n"
@@ -232,12 +243,15 @@ void test_taexp_extended_roundtrip(const std::string &ta_bin, const fs::path &tm
 
   fs::path prov_obj = tmp / "ext_exp_prov.taobj";
   fs::path prov_exp = tmp / "ext_exp_prov.taexp";
+  fs::path callback_exp = tmp / "ext_exp_callbacks.taexp";
   std::string cmd_p = "\"" + ta_bin + "\" compile \"" + prov_ta.string() +
                       "\" -o \"" + prov_obj.string() +
-                      "\" --emit-exp v1=\"" + prov_exp.string() + "\"";
+                      "\" --emit-exp v1=\"" + prov_exp.string() + "\"" +
+                      " --emit-exp callbacks=\"" + callback_exp.string() + "\"";
   CHECK_EQ(std::system(cmd_p.c_str()), 0);
   std::string cmd_v = "\"" + ta_bin + "\" verify \"" + prov_exp.string() + "\"";
   CHECK_EQ(std::system(cmd_v.c_str()), 0);
+  CHECK_EQ(std::system(("\"" + ta_bin + "\" verify \"" + callback_exp.string() + "\"").c_str()), 0);
 
   // Read .taexp bytes for direct compile_source negative & positive checks
   std::ifstream ef(prov_exp, std::ios::binary);
@@ -247,6 +261,10 @@ void test_taexp_extended_roundtrip(const std::string &ta_bin, const fs::path &tm
 
   ta_comp::compile_options copts;
   copts.library_exports.push_back({"ext_prov", "v1", exp_bytes});
+  std::ifstream cf(callback_exp, std::ios::binary);
+  std::vector<uint8_t> callback_bytes((std::istreambuf_iterator<char>(cf)), std::istreambuf_iterator<char>());
+  CHECK_TRUE(!callback_bytes.empty());
+  copts.library_exports.push_back({"ext_prov", "callbacks", callback_bytes});
 
   // Positive: imported pure fn allowed inside pure fn, imported unsafe fn inside unsafe,
   // plus array, ref mut, union, fn_ptr all round-trip cleanly!
@@ -254,14 +272,15 @@ void test_taexp_extended_roundtrip(const std::string &ta_bin, const fs::path &tm
     auto ok_res = ta_comp::compile_source(
         "module ext_cli_ok\n"
         "import ext_prov::v1 as p\n"
-        "fn dbl(x : i32) : i32 { return x * 2 }\n"
+        "import ext_prov::callbacks as callbacks\n"
+        "export targets abi(C) { fn dbl(x : i32) : i32 { return x * 2 } }\n"
         "pure fn use_pure(x : i32) : i32 { return p::add_pure(x, 1) }\n"
         "fn use_all() : i32 {\n"
         "  a : array(i32, 3) = {1, 2, 3}\n"
         "  s := p::sum_arr(a)\n"
         "  v : mut i32 = s\n"
         "  p::bump_ref(v)\n"
-        "  r := p::apply_fp(dbl, v)\n"
+        "  r := callbacks::apply_fp(dbl, v)\n"
         "  u : p::raw_bits = {u := u32(7)}\n"
         "  bits : mut u32 = 0\n"
         "  unsafe { bits = p::peek_u32(u) }\n"
@@ -313,12 +332,29 @@ void expect_traps_in_child(void (*fn)(), const char *label) {
   }
 }
 
+extern "C" void abort_in_c() {
+  std::abort();
+}
+
 void test_runtime_traps(const std::string &ta_bin, const fs::path &tmp) {
+  fs::path dep_ta = tmp / "trap_dep.ta";
+  fs::path dep_obj = tmp / "trap_dep.taobj";
+  write_text(dep_ta,
+      "module trap_dep\n"
+      "export v1 abi(std) { fn divide(a : i32, b : i32) : i32 { return a / b } }\n");
+  CHECK_EQ(std::system(("\"" + ta_bin + "\" compile -O2 \"" + dep_ta.string() +
+                        "\" -o \"" + dep_obj.string() + "\"").c_str()), 0);
+
   fs::path trap_ta = tmp / "traps.ta";
   write_text(trap_ta,
       "module traps_mod\n"
+      "import mod trap_dep as dep\n"
       "export v1 abi(C) {\n"
       "  fn div_i32(a : i32, b : i32) : i32 { return a / b }\n"
+      "  fn entry(n : i32) : i32 { return 42 / n }\n"
+      "  fn entry_dep(n : i32) : i32 { return dep::v1::divide(42, n) }\n"
+      "  fn div_dep(a : i32, b : i32) : i32 { return dep::v1::divide(a, b) }\n"
+      "  fn invoke_c(p : fn_ptr() : void) : void { unsafe { p() } }\n"
       "  fn shl_i32(a : i32, b : i32) : i32 { return a << b }\n"
       "  fn div_i128_z(a : i64, b : i64) : i64 { return i64(i128(a) / i128(b)) }\n"
       "  fn rem_u128_z(a : u64, b : u64) : u64 { return u64(u128(a) % u128(b)) }\n"
@@ -329,11 +365,36 @@ void test_runtime_traps(const std::string &ta_bin, const fs::path &tmp) {
       "  }\n"
       "}\n");
   fs::path trap_obj = tmp / "traps.taobj";
+  fs::path trap_exp = tmp / "traps.taexp";
   fs::path trap_dyn = tmp / "traps.tadyn";
   CHECK_EQ(std::system(("\"" + ta_bin + "\" compile -O2 \"" + trap_ta.string() +
-                        "\" -o \"" + trap_obj.string() + "\"").c_str()), 0);
+                        "\" --import-mod trap_dep=\"" + dep_ta.string() +
+                        "\" -o \"" + trap_obj.string() + "\" --emit-exp v1=\"" + trap_exp.string() + "\"").c_str()), 0);
   CHECK_EQ(std::system(("\"" + ta_bin + "\" link --in \"" + trap_obj.string() +
-                        "\" --out \"" + trap_dyn.string() + "\" --id ta.test.traps").c_str()), 0);
+                        "\" --in \"" + dep_obj.string() + "\" --export-from traps_mod" +
+                        " --export-exp \"" + trap_exp.string() + "\"" +
+                        " --out \"" + trap_dyn.string() + "\" --id ta.test.traps").c_str()), 0);
+
+  const auto run = "\"" + ta_bin + "\" run \"" + trap_dyn.string() + "\" v1 ";
+  auto result_file = tmp / "context.stdout";
+  CHECK_EQ(std::system((run + "entry 6 > \"" + result_file.string() + "\"").c_str()), 0);
+  std::ifstream result_stream(result_file);
+  std::string result;
+  CHECK_TRUE(static_cast<bool>(std::getline(result_stream, result)));
+  CHECK_EQ(result, std::string("7"));
+  auto error_file = tmp / "context.stderr";
+  const int trap_status = std::system((run + "entry 0 2> \"" + error_file.string() + "\"").c_str());
+  CHECK_TRUE(WIFEXITED(trap_status));
+  CHECK_EQ(WEXITSTATUS(trap_status), 1);
+  std::ifstream error_stream(error_file);
+  CHECK_TRUE(static_cast<bool>(std::getline(error_stream, result)));
+  CHECK_TRUE(result.starts_with("context terminated by signal "));
+  const int dep_status = std::system((run + "entry_dep 0").c_str());
+  CHECK_TRUE(WIFEXITED(dep_status));
+  CHECK_EQ(WEXITSTATUS(dep_status), 1);
+  const int bad_entry_status = std::system((run + "div_i32 1").c_str());
+  CHECK_TRUE(WIFEXITED(bad_entry_status));
+  CHECK_EQ(WEXITSTATUS(bad_entry_status), 2);
 
   ta_lib_handle_t *h = nullptr;
   uint32_t init_err = 0;
@@ -341,19 +402,23 @@ void test_runtime_traps(const std::string &ta_bin, const fs::path &tmp) {
   if (!h) return;
 
   static int32_t (*s_div_i32)(int32_t, int32_t) = nullptr;
+  static int32_t (*s_div_dep)(int32_t, int32_t) = nullptr;
+  static void (*s_invoke_c)(void (*)()) = nullptr;
   static int32_t (*s_shl_i32)(int32_t, int32_t) = nullptr;
   static int64_t (*s_div_i128)(int64_t, int64_t) = nullptr;
   static uint64_t (*s_rem_u128)(uint64_t, uint64_t) = nullptr;
   static int32_t (*s_oob)(size_t) = nullptr;
 
   s_div_i32  = reinterpret_cast<int32_t (*)(int32_t, int32_t)>(ta_lib_get_fn_by_name(h, "v1", "div_i32"));
+  s_div_dep  = reinterpret_cast<int32_t (*)(int32_t, int32_t)>(ta_lib_get_fn_by_name(h, "v1", "div_dep"));
+  s_invoke_c = reinterpret_cast<void (*)(void (*)())>(ta_lib_get_fn_by_name(h, "v1", "invoke_c"));
   s_shl_i32  = reinterpret_cast<int32_t (*)(int32_t, int32_t)>(ta_lib_get_fn_by_name(h, "v1", "shl_i32"));
   s_div_i128 = reinterpret_cast<int64_t (*)(int64_t, int64_t)>(ta_lib_get_fn_by_name(h, "v1", "div_i128_z"));
   s_rem_u128 = reinterpret_cast<uint64_t (*)(uint64_t, uint64_t)>(ta_lib_get_fn_by_name(h, "v1", "rem_u128_z"));
   s_oob      = reinterpret_cast<int32_t (*)(size_t)>(ta_lib_get_fn_by_name(h, "v1", "oob_view"));
-  CHECK_TRUE(s_div_i32 && s_shl_i32 && s_div_i128 && s_rem_u128 && s_oob);
+  CHECK_TRUE(s_div_i32 && s_div_dep && s_invoke_c && s_shl_i32 && s_div_i128 && s_rem_u128 && s_oob);
 
-  if (s_div_i32 && s_shl_i32 && s_div_i128 && s_rem_u128 && s_oob) {
+  if (s_div_i32 && s_div_dep && s_invoke_c && s_shl_i32 && s_div_i128 && s_rem_u128 && s_oob) {
     // Sanity non-trapping calls first
     CHECK_EQ(s_div_i32(42, 6), 7);
     CHECK_EQ(s_shl_i32(1, 5), 32);
@@ -362,11 +427,14 @@ void test_runtime_traps(const std::string &ta_bin, const fs::path &tmp) {
     CHECK_EQ(s_oob(2), 30);
 
     expect_traps_in_child([]() { volatile int32_t r = s_div_i32(10, 0); (void)r; }, "i32 / 0");
+    expect_traps_in_child([]() { volatile int32_t r = s_div_dep(10, 0); (void)r; }, "abi(std) dependency");
+    expect_traps_in_child([]() { s_invoke_c(abort_in_c); }, "abi(C) abort");
     expect_traps_in_child([]() { volatile int32_t r = s_div_i32(-2147483647 - 1, -1); (void)r; }, "INT_MIN / -1");
     expect_traps_in_child([]() { volatile int32_t r = s_shl_i32(1, 32); (void)r; }, "i32 << 32");
     expect_traps_in_child([]() { volatile int64_t r = s_div_i128(10, 0); (void)r; }, "i128 / 0");
     expect_traps_in_child([]() { volatile uint64_t r = s_rem_u128(10, 0); (void)r; }, "u128 % 0");
     expect_traps_in_child([]() { volatile int32_t r = s_oob(5); (void)r; }, "view OOB [5]");
+    CHECK_EQ(s_div_dep(42, 6), 7);
   }
 
   uint32_t fini_err = 0;
@@ -567,9 +635,18 @@ void test_negative_pass_b_rules() {
   // 23. `fn_ptr` binding to function with `copy` param rejected
   expect_compile_fail(
       "module pb_un9\n"
-      "fn take_copy(x : copy i32) : i32 { return x }\n"
+      "export callbacks abi(C) { fn take_copy(x : copy i32) : i32 { return x } }\n"
       "fn bad() : fn_ptr(i32) : i32 { return take_copy }\n",
-      "signature does not match", __LINE__);
+      "no matching abi(C) function", __LINE__);
+  expect_compile_fail(
+      "module pb_std_pointer\n"
+      "fn target(x : i32) : i32 { return x }\n"
+      "fn bad() : fn_ptr(i32) : i32 { return target }\n",
+      "no matching abi(C) function", __LINE__);
+  expect_compile_fail(
+      "module pb_std_pointer_export\n"
+      "export v1 abi(std) { fn bad(p : fn_ptr(i32) : i32) : void {} }\n",
+      "with fn_ptr outside abi(C)", __LINE__);
 
   // --- Multi-file diagnostics ---
   // 24. Error in extra_sources reports exact file name and line!
