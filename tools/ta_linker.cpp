@@ -4,6 +4,7 @@
  */
 
 #include "ta_linker.hpp"
+#include "ta_exe_start.hpp"
 #include "ta_packer.hpp"
 
 #include "ta/format_v0.h"
@@ -110,8 +111,8 @@ bool is_safe_elf_sym(const std::string &s) {
     return true;
 }
 
-fs::path make_scratch_dir(const char *tag) {
-    fs::path tmpl_path = fs::temp_directory_path() / ("ta_" + std::string(tag) + "_XXXXXX");
+fs::path make_scratch_dir(const char *tag, const fs::path &parent = fs::temp_directory_path()) {
+    fs::path tmpl_path = parent / ("ta_" + std::string(tag) + "_XXXXXX");
     std::string tmpl = tmpl_path.string();
     std::vector<char> buf(tmpl.begin(), tmpl.end());
     buf.push_back('\0');
@@ -334,6 +335,141 @@ bool load_and_verify_obj(const std::string &path,
 
     ta_obj_verify_result_free(&vres);
     return load_contracts(out);
+}
+
+bool write_exe_start(const fs::path &path, const std::vector<OwnedLinkIdReq> &errors) {
+    std::ofstream out(path);
+    out << exe_start_asm
+        << ".set .Lerror_status, " << TA_EXE_ERROR_STATUS << '\n'
+        << ".set .Lerror_count, " << errors.size() << '\n';
+    std::vector<std::string> messages{"error: unknown program error\n"};
+    for (const auto &error : errors) {
+        messages.push_back("error: " + error.entity_key + "\n");
+    }
+    // Emit bytes rather than interpolating object metadata into assembler strings.
+    for (size_t id = 0; id < messages.size(); ++id) {
+        out << ".Lmessage_" << id << ":\n";
+        for (unsigned char byte : messages[id]) {
+            out << ".byte " << static_cast<unsigned>(byte) << '\n';
+        }
+    }
+    out << ".p2align 3\n.Lerrors:\n";
+    for (size_t id = 0; id < messages.size(); ++id) {
+        out << ".quad .Lmessage_" << id << ", " << messages[id].size() << '\n';
+    }
+    out.close();
+    return static_cast<bool>(out);
+}
+
+int cmd_link_exe(int argc, char **argv) {
+    std::string input, output;
+    for (int i = 3; i < argc; ++i) {
+        const std::string_view arg = argv[i];
+        if (arg == "--in" && input.empty() && i + 1 < argc) input = argv[++i];
+        else if (arg == "--out" && output.empty() && i + 1 < argc) output = argv[++i];
+        else {
+            std::cerr << "error: unexpected or repeated argument in link --exe: " << arg << '\n';
+            return 1;
+        }
+    }
+    if (input.empty() || output.empty()) {
+        std::cerr << "error: link --exe requires one --in and an --out\n";
+        return 1;
+    }
+
+    LoadedObj obj;
+    if (!load_and_verify_obj(input, nullptr, obj)) return 1;
+    if (obj.kind != TA_OBJ_KIND_TAOBJ || obj.target_triplet != "linux-x86_64-v1") {
+        std::cerr << "error: link --exe requires a linux-x86_64-v1 .taobj\n";
+        return 1;
+    }
+    uint64_t address = 0, size = 0;
+    if (!elf_find_symbol_rva(obj.raw, TA_EXE_ENTRY_V0, address)) {
+        std::cerr << "error: executable entry is missing; compile the main module with ta compile --exe\n";
+        return 1;
+    }
+    if (!obj.imports.empty() || !obj.dep_libs.empty() ||
+        find_elf_section_addr_size(obj.raw, TA_SEC_RT_HOOKS, address, size) ||
+        find_elf_section_addr_size(obj.raw, TA_SEC_IMPORT_SLOTS, address, size)) {
+        std::cerr << "error: link --exe supports one object without runtime imports or hooks\n";
+        return 1;
+    }
+
+    // The compiler records each declared error as a request for a four-byte slot.
+    for (size_t index = 0; index < obj.link_ids.size(); ++index) {
+        const auto &entry = obj.link_ids[index];
+        if ((entry.domain_key != "__ta_err_int" && entry.domain_key != "__ta_err_own") ||
+            entry.is_domain_count || entry.target_offset != 0 || entry.entity_key.empty()) {
+            std::cerr << "error: link --exe supports only error slot requests\n";
+            return 1;
+        }
+        std::string error;
+        if (!elf_assign_error_slot(obj.raw, entry.target_sym, static_cast<uint32_t>(index + 1), error)) {
+            std::cerr << "error: " << error << '\n';
+            return 1;
+        }
+    }
+    size = 0;
+    find_elf_section_addr_size(obj.raw, TA_SEC_ERROR_SLOTS, address, size);
+    if (size != obj.link_ids.size() * sizeof(uint32_t)) {
+        std::cerr << "error: executable error slots do not match the object metadata\n";
+        return 1;
+    }
+
+    std::error_code ec;
+    const auto destination = fs::absolute(output, ec);
+    if (ec) {
+        std::cerr << "error: cannot resolve executable output path: " << ec.message() << '\n';
+        return 1;
+    }
+    struct Scratch {
+        fs::path path;
+        ~Scratch() {
+            if (path.empty()) return;
+            std::error_code ignored;
+            fs::remove_all(path, ignored);
+        }
+    } scratch{make_scratch_dir("exe", destination.parent_path())};
+    if (scratch.path.empty()) return 1;
+
+    const auto source = scratch.path / "start.s";
+    const auto start = (scratch.path / "start.o").string();
+    const auto raw = (scratch.path / "raw.o").string();
+    const auto program = (scratch.path / "program.o").string();
+    const auto linked = (scratch.path / "executable").string();
+    if (!write_exe_start(source, obj.link_ids) || !write_bytes(raw, obj.raw.data(), obj.raw.size())) {
+        std::cerr << "error: cannot write executable link inputs\n";
+        return 1;
+    }
+    std::vector<std::string> objcopy{
+        "objcopy", "--remove-section=" TA_SEC_OBJ, "--remove-section=" TA_SEC_SIG,
+        "--remove-section=" TA_SEC_CONTRACT_PFX "*"
+    };
+    if (size != 0) {
+        objcopy.push_back("--set-section-flags=" TA_SEC_ERROR_SLOTS "=alloc,load,readonly,data,contents");
+    }
+    objcopy.push_back(raw);
+    objcopy.push_back(program);
+    if (run_exec(objcopy) != 0) {
+        std::cerr << "error: objcopy failed preparing executable input\n";
+        return 1;
+    }
+    if (run_exec({"as", "--64", "-o", start, source.string()}) != 0) {
+        std::cerr << "error: as failed assembling the executable bootstrap\n";
+        return 1;
+    }
+    if (run_exec({"ld", "-m", "elf_x86_64", "-static", "-no-pie", "-nostdlib", "--fatal-warnings",
+                  "-z", "noexecstack", "-z", "separate-code", "--build-id=none",
+                  "-e", "_start", "-o", linked, start, program}) != 0) {
+        std::cerr << "error: ld failed linking the executable\n";
+        return 1;
+    }
+    fs::rename(linked, destination, ec);
+    if (ec) {
+        std::cerr << "error: cannot publish executable: " << ec.message() << '\n';
+        return 1;
+    }
+    return 0;
 }
 
 } // namespace
@@ -796,6 +932,8 @@ int cmd_lib_pack(int argc, char **argv) {
  * ============================================================================ */
 
 int cmd_link(int argc, char **argv) {
+    if (argc > 2 && std::string_view(argv[2]) == "--exe") return cmd_link_exe(argc, argv);
+
     std::vector<std::string> inputs;
     std::string out_path, lib_id, sec_path, init_sym, fini_sym;
     std::string version_tag = "0.1.0";

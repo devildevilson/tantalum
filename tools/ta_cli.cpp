@@ -201,7 +201,8 @@ void print_usage() {
         << "  ta link        --in <a.taobj|b.talib>... --out <out.tadyn> --id <library_id> [options]\n"
         << "                 [--provider-exp <prov>=<file.taexp>:<obj_id>:<block>]...\n"
         << "                 [--bind <scope>:<alias>=<prov>]... [--export-exp <file.taexp>]\n"
-        << "  ta compile     <in.ta> -o <out.taobj> [--emit-exp <blk>=<out.taexp>]...\n"
+        << "  ta link --exe  --in <entry.taobj> --out <executable>\n"
+        << "  ta compile     [--exe] <in.ta> -o <out.taobj> [--emit-exp <blk>=<out.taexp>]...\n"
         << "                 [--import-exp <lib>::<blk>=<file.taexp>]... [--import-mod <mod>=<file.ta>]...\n"
         << "                 [-I <dir>]... [--dep <lib_id>]... [--emit-llvm] [--emit-mir] [--target <triplet>]\n"
         << "  ta test        <in.ta> [-I <dir>]... [--import-mod <mod>=<file.ta>]...\n"
@@ -1331,6 +1332,7 @@ int cmd_compile(int argc, char **argv) {
     for (int i = 2; i < argc; ++i) {
         std::string_view arg = argv[i];
         if ((arg == "-o" || arg == "--out") && i + 1 < argc) out_path = argv[++i];
+        else if (arg == "--exe") opts.emit_exe_entry = true;
         else if (arg == "--emit-llvm") opts.emit_llvm_ir = true;
         else if (arg == "--emit-mir") opts.emit_mir = true;
         else if (arg == "-O0" || arg == "-O1" || arg == "-O2" || arg == "-O3" ||

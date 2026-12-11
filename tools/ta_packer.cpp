@@ -5,6 +5,8 @@
 
 #include "ta_packer.hpp"
 
+#include "ta/format_v0.h"
+
 #include <elf.h>
 #include <cstring>
 
@@ -74,11 +76,9 @@ bool elf_find_symbol_rva(const std::vector<uint8_t> &elf_bytes,
     return found;
 }
 
-bool elf_patch_symbol_u64(std::vector<uint8_t> &elf_bytes,
-                          const std::string &sym_name,
-                          uint64_t offset,
-                          uint64_t value,
-                          std::string &out_err) {
+static bool elf_patch_symbol(std::vector<uint8_t> &elf_bytes, const std::string &sym_name,
+                             uint64_t offset, uint64_t value, size_t width,
+                             bool error_slot, std::string &out_err) {
     if (elf_bytes.size() < sizeof(Elf64_Ehdr)) {
         out_err = "ELF too small";
         return false;
@@ -135,22 +135,40 @@ bool elf_patch_symbol_u64(std::vector<uint8_t> &elf_bytes,
                 out_err = "link-time ID target symbol '" + sym_name + "' cannot be in SHT_NOBITS (.bss); place in .data/.rodata";
                 return false;
             }
-            if (ehdr.e_type == ET_DYN && sym.st_value < sec_sh.sh_addr) {
+            if (ehdr.e_type != ET_REL && sym.st_value < sec_sh.sh_addr) {
                 out_err = "symbol address below section start for '" + sym_name + "'";
                 return false;
             }
-            uint64_t sec_rel = (ehdr.e_type == ET_DYN) ? (sym.st_value - sec_sh.sh_addr) : sym.st_value;
-            if (offset > UINT64_MAX - sec_rel || sec_rel + offset > UINT64_MAX - 8 ||
-                sec_rel + offset + 8 > sec_sh.sh_size) {
+            uint64_t sec_rel = ehdr.e_type == ET_REL ? sym.st_value : sym.st_value - sec_sh.sh_addr;
+            if (offset > UINT64_MAX - sec_rel ||
+                !in_bounds(sec_rel + offset, width, sec_sh.sh_size)) {
                 out_err = "link-time ID target offset out of section bounds for '" + sym_name + "'";
                 return false;
             }
-            uint64_t file_off = sec_sh.sh_offset + sec_rel + offset;
-            if (!in_bounds(file_off, 8, elf_bytes.size())) {
+            if (!in_bounds(sec_sh.sh_offset, sec_sh.sh_size, elf_bytes.size())) {
                 out_err = "link-time ID file offset out of bounds";
                 return false;
             }
-            for (int b = 0; b < 8; ++b) {
+            uint64_t file_off = sec_sh.sh_offset + sec_rel + offset;
+            if (error_slot) {
+                const auto invalid_slot = [&] {
+                    if (sym.st_size != width || sec_rel % width != 0 || ehdr.e_shstrndx >= ehdr.e_shnum) return true;
+                    Elf64_Shdr names{};
+                    std::memcpy(&names, elf_bytes.data() + ehdr.e_shoff + ehdr.e_shstrndx * sizeof(names), sizeof(names));
+                    constexpr char section_name[] = TA_SEC_ERROR_SLOTS;
+                    if (!in_bounds(names.sh_offset, names.sh_size, elf_bytes.size()) ||
+                        !in_bounds(sec_sh.sh_name, sizeof(section_name), names.sh_size) ||
+                        std::memcmp(elf_bytes.data() + names.sh_offset + sec_sh.sh_name, section_name,
+                                    sizeof(section_name)) != 0) return true;
+                    const uint64_t zero = 0;
+                    return std::memcmp(elf_bytes.data() + file_off, &zero, width) != 0;
+                };
+                if (invalid_slot()) {
+                    out_err = "expected an unassigned error slot for '" + sym_name + "'";
+                    return false;
+                }
+            }
+            for (size_t b = 0; b < width; ++b) {
                 elf_bytes[static_cast<size_t>(file_off) + b] = static_cast<uint8_t>((value >> (b * 8)) & 0xFFu);
             }
             return true;
@@ -159,6 +177,20 @@ bool elf_patch_symbol_u64(std::vector<uint8_t> &elf_bytes,
 
     out_err = "link-time ID target symbol not found: " + sym_name;
     return false;
+}
+
+bool elf_patch_symbol_u64(std::vector<uint8_t> &elf_bytes, const std::string &sym_name,
+                          uint64_t offset, uint64_t value, std::string &out_err) {
+    return elf_patch_symbol(elf_bytes, sym_name, offset, value, sizeof(value), false, out_err);
+}
+
+bool elf_assign_error_slot(std::vector<uint8_t> &elf_bytes, const std::string &sym_name,
+                           uint32_t value, std::string &out_err) {
+    if (value == 0) {
+        out_err = "error slot ID must be nonzero";
+        return false;
+    }
+    return elf_patch_symbol(elf_bytes, sym_name, 0, value, sizeof(value), true, out_err);
 }
 
 bool elf_upsert_sections(const std::vector<uint8_t> &in_elf,

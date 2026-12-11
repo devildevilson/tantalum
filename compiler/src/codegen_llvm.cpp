@@ -88,6 +88,40 @@ compile_output llvm_emitter::emit() {
   compile_output out;
   out.module_name = sema_.module_name;
 
+  const sem_fn *program_main = nullptr;
+  if (opts_.emit_exe_entry) {
+    for (const auto &fn : sema_.functions) {
+      if (fn.source_name != "main" || !fn.export_block.empty() || !fn.body ||
+          fn.is_extern || fn.is_const_fn || fn.is_fn_thunk) {
+        continue;
+      }
+      if (program_main) {
+        out.error = "error: --exe requires a single module-level main";
+        return out;
+      }
+      program_main = &fn;
+    }
+    auto valid_signature = [&] {
+      if (!program_main || program_main->is_unsafe || program_main->params.size() != 1) return false;
+      const auto &param = program_main->params.front();
+      const auto &types = sema_.types;
+      const auto &outer = types[param.type_id];
+      if (param.is_copy || param.is_move || param.is_this ||
+          outer.kind != sem_type_kind::view_t || outer.is_mut_view) return false;
+      const auto &inner = types[outer.elem_type_id];
+      if (inner.kind != sem_type_kind::view_t || inner.is_mut_view ||
+          types[inner.elem_type_id].kind != sem_type_kind::u8) return false;
+      const auto &result = types[program_main->ret_type_id];
+      return result.kind == sem_type_kind::variant_t && result.variant_alts.size() == 2 &&
+             types[result.variant_alts[0]].kind == sem_type_kind::i32 &&
+             types[result.variant_alts[1]].kind == sem_type_kind::error_t;
+    };
+    if (!valid_signature()) {
+      out.error = "error: --exe requires fn main(args : view(view(u8))) : variant(i32, error)";
+      return out;
+    }
+  }
+
   static bool targets_inited = false;
   if (!targets_inited) {
     LLVMInitializeX86TargetInfo();
@@ -139,6 +173,7 @@ compile_output llvm_emitter::emit() {
       out.tests.push_back({sf.elf_symbol, sf.test_title});
     }
   }
+  if (program_main) emit_exe_entry(*program_main);
 
   char *ver_err = nullptr;
   if (LLVMVerifyModule(mod_, LLVMReturnStatusAction, &ver_err) != 0) {
@@ -817,6 +852,30 @@ LLVMValueRef llvm_emitter::emit_variant_extract_payload(LLVMValueRef var_ptr, ui
   if (sema_.types[alt_tid].kind == sem_type_kind::unit) return nullptr;
   LLVMValueRef pptr = emit_variant_payload_ptr(var_ptr, vtid);
   return LLVMBuildLoad2(builder_, llvm_types_[alt_tid], pptr, "v.val");
+}
+
+
+void llvm_emitter::emit_exe_entry(const sem_fn &main) {
+  LLVMTypeRef i32 = LLVMInt32TypeInContext(ctx_);
+  LLVMTypeRef params[] = {ptr_type(), LLVMInt64TypeInContext(ctx_), ptr_type()};
+  LLVMTypeRef entry_type = LLVMFunctionType(i32, params, 3, 0);
+  LLVMValueRef entry = LLVMAddFunction(mod_, TA_EXE_ENTRY_V0, entry_type);
+  LLVMSetVisibility(entry, LLVMHiddenVisibility);
+  cur_llvm_fn_ = entry;
+  cur_fn_ = nullptr;
+  LLVMPositionBuilderAtEnd(builder_, LLVMAppendBasicBlockInContext(ctx_, entry, "entry"));
+
+  LLVMValueRef args = make_view_value(LLVMGetParam(entry, 0), LLVMGetParam(entry, 1));
+  const auto &symbol = main.elf_symbol;
+  const uint32_t ret_tid = main.ret_type_id;
+  LLVMValueRef result = emit_abi_call(fn_vals_.at(symbol), fn_types_.at(symbol),
+                                      fn_abis_.at(symbol), {args}, ret_tid);
+  LLVMValueRef storage = create_entry_alloca(ret_tid, "main.result");
+  LLVMBuildStore(builder_, result, storage);
+  // Both alternatives carry 32 bits. Bootstrap interprets the payload using the separate tag.
+  LLVMValueRef payload = emit_variant_extract_payload(storage, ret_tid, sema_.types[ret_tid].variant_alts[0]);
+  LLVMBuildStore(builder_, payload, LLVMGetParam(entry, 2));
+  LLVMBuildRet(builder_, emit_variant_read_tag(storage, ret_tid));
 }
 
 

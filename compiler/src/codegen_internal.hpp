@@ -153,6 +153,7 @@ private:
   // Copies a `tid` value from `src` to `dst` (`copy_size` bytes).
   void emit_copy_bytes(LLVMValueRef dst, LLVMValueRef src, uint32_t tid, bool may_overlap);
   void declare_functions();
+  void emit_exe_entry(const sem_fn &main);
   void emit_witness_tables();
   bool build_exported_taexps(std::vector<emitted_export_block> &out_exps, std::string &out_err);
   LLVMValueRef create_entry_alloca_type(LLVMTypeRef ty, const std::string &name);

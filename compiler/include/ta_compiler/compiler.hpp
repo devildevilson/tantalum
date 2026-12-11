@@ -42,6 +42,7 @@ struct compile_options {
   std::vector<std::string> define_files; // --define-file path.tavl
   // Additional `.ta` files belonging to the same multi-file module: (filename, source)
   std::vector<std::pair<std::string, std::string>> extra_sources;
+  bool emit_exe_entry = false; // check main and emit the private static executable adapter
 };
 
 struct compiled_test_entry {

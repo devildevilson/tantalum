@@ -389,6 +389,17 @@ if(TA_BUILD_TOOLS)
           $<TARGET_OBJECTS:c_abi_provider_obj>
       )
 
+      foreach(case launch outcomes)
+        add_test(
+          NAME conformance_taexe_${case}
+          COMMAND ${CMAKE_COMMAND}
+            "-DTA=$<TARGET_FILE:ta>"
+            "-DWORK=${CMAKE_CURRENT_BINARY_DIR}/taexe_${case}"
+            "-DCASE=${case}"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/test_taexe.cmake"
+        )
+      endforeach()
+
       # Security and memory-safety regressions (sema UAF, keygen, pkg-pack, verify defaults)
       # Compiler correctness regressions (missing return, ...)
       add_executable(test_compiler_regressions

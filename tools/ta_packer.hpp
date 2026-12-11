@@ -43,6 +43,10 @@ bool elf_patch_symbol_u64(std::vector<uint8_t> &elf_bytes,
                           uint64_t value,
                           std::string &out_err);
 
+// Assigns a nonzero ID to a zero-initialized u32 symbol in .ta.error_slots.
+bool elf_assign_error_slot(std::vector<uint8_t> &elf_bytes, const std::string &sym_name,
+                           uint32_t value, std::string &out_err);
+
 /*
  * Appends or replaces named non-PT_LOAD sections in an ELF64 ET_DYN or ET_REL
  * image without modifying any existing PT_LOAD offsets or virtual addresses.

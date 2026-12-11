@@ -40,6 +40,11 @@ extern "C" {
 #define TA_SEC_OBJ        ".ta.obj"
 #define TA_COMPILER_ID_SIZE 32u
 
+/* Private SysV handoff from the static executable bootstrap.
+ * (arg_views, argc, &u32_payload) -> u32 tag; 0 = exit code, 1 = error ID. */
+#define TA_EXE_ENTRY_V0     "__ta_exe_entry_v0"
+#define TA_EXE_ERROR_STATUS 0x10u
+
 /* Standard ELF64 section names */
 #define TA_SEC_MANIFEST     ".ta.manifest"
 #define TA_SEC_EXPORT_PFX   ".ta.export."
