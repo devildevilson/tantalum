@@ -142,7 +142,13 @@ private:
   LLVMValueRef uncoerce_abi_ret(LLVMValueRef raw_ret, uint32_t ret_tid, const abi_slot_desc &rabi);
   fn_abi_desc compute_fn_abi(const sem_fn &sf);
   LLVMValueRef load_incoming_param(const abi_slot_desc &pd, uint32_t tid, const std::string &name);
-  LLVMValueRef emit_direct_abi_call(const std::string &sym, const std::vector<LLVMValueRef> &args, uint32_t ret_tid);
+  LLVMValueRef emit_direct_abi_call(const std::string &sym, const std::vector<LLVMValueRef> &args, uint32_t ret_tid,
+                                    LLVMValueRef sret_dest = nullptr);
+  bool returned_by_sret(uint32_t tid) const;
+  void add_sret_call_attrs(LLVMValueRef call, uint32_t ret_tid);
+  uint32_t copy_size(uint32_t tid) const;
+  // Copies a `tid` value from `src` to `dst` (`copy_size` bytes).
+  void emit_copy_bytes(LLVMValueRef dst, LLVMValueRef src, uint32_t tid, bool may_overlap);
   void declare_functions();
   void emit_witness_tables();
   bool build_exported_taexps(std::vector<emitted_export_block> &out_exps, std::string &out_err);
@@ -159,6 +165,8 @@ private:
                                                const std::string &free_sym,
                                                uint32_t elem_tid);
   void emit_drop_in_place(LLVMValueRef ptr, uint32_t tid, LLVMValueRef err_slot);
+  // Returns `val` by the current function's return ABI (one returning through a hidden pointer has
+  // already written its result there).
   void emit_abi_ret(LLVMValueRef val, uint32_t ret_tid);
   // `unique(T, init)` / `shared(T, init)`: allocates, stores `init` (dropped into `drop_err_slot`
   // when the allocation fails) and returns the `variant(owner, error)` value.
@@ -186,8 +194,10 @@ private:
   LLVMValueRef make_runtime_value(LLVMValueRef src, uint32_t actual_tid, uint32_t target_tid);
   // Method `method` of interface `iface` through a witness; `args` follow the receiver, those of
   // parameters passed by pointer as addresses.
+  // A result returned through a hidden pointer goes to `sret_dest` (nullptr is returned).
   LLVMValueRef emit_virtual_call(LLVMValueRef data, LLVMValueRef wit, uint32_t iface, uint32_t method,
-                                 const std::vector<LLVMValueRef> &args, const std::vector<bool> &by_ptr);
+                                 const std::vector<LLVMValueRef> &args, const std::vector<bool> &by_ptr,
+                                 LLVMValueRef sret_dest);
   // Address of field `field_index` of interface data through a witness.
   LLVMValueRef runtime_field_ptr(LLVMValueRef data, LLVMValueRef wit, uint32_t field_index);
   bool type_has_custom_swap(uint32_t tid, int depth = 0) const;

@@ -3,6 +3,8 @@
 
 #include "codegen_internal.hpp"
 
+#include <functional>
+
 namespace ta_comp {
 
 LLVMValueRef llvm_emitter::get_trap_fn() {
@@ -49,30 +51,66 @@ void llvm_emitter::emit_freestanding_mem_builtins() {
     return fn;
   };
 
+  // The loops below run unoptimized (they are added after the optimization passes), so they keep
+  // their counters in phi nodes and move 8 bytes at a time, then the remaining bytes one by one.
+  LLVMValueRef c0 = LLVMConstInt(i64_ty, 0, 0);
+  LLVMValueRef c1 = LLVMConstInt(i64_ty, 1, 0);
+  LLVMValueRef c3 = LLVMConstInt(i64_ty, 3, 0);
+  auto add_phi = [&](LLVMValueRef phi, LLVMValueRef v, LLVMBasicBlockRef from) { LLVMAddIncoming(phi, &v, &from, 1); };
+  auto load_at = [&](LLVMTypeRef ty, LLVMValueRef base, LLVMValueRef idx) {
+    LLVMValueRef p = LLVMBuildGEP2(builder_, ty, base, &idx, 1, "");
+    LLVMValueRef v = LLVMBuildLoad2(builder_, ty, p, "");
+    LLVMSetAlignment(v, 1);
+    return v;
+  };
+  auto store_at = [&](LLVMTypeRef ty, LLVMValueRef v, LLVMValueRef base, LLVMValueRef idx) {
+    LLVMValueRef p = LLVMBuildGEP2(builder_, ty, base, &idx, 1, "");
+    LLVMSetAlignment(LLVMBuildStore(builder_, v, p), 1);
+  };
+  // Forward loops over words [0, len / 8) and bytes [len & ~7, len): `word(i)` and `byte(k)` emit
+  // one step at the current position.
+  auto forward = [&](LLVMValueRef fn, LLVMBasicBlockRef from, LLVMValueRef len, LLVMBasicBlockRef done,
+                     const std::function<void(LLVMValueRef)> &word, const std::function<void(LLVMValueRef)> &byte) {
+    LLVMBasicBlockRef wc = LLVMAppendBasicBlockInContext(ctx_, fn, "w.c");
+    LLVMBasicBlockRef wb = LLVMAppendBasicBlockInContext(ctx_, fn, "w.b");
+    LLVMBasicBlockRef bc = LLVMAppendBasicBlockInContext(ctx_, fn, "b.c");
+    LLVMBasicBlockRef bb = LLVMAppendBasicBlockInContext(ctx_, fn, "b.b");
+    LLVMValueRef nw = LLVMBuildLShr(builder_, len, c3, "nw");
+    LLVMValueRef k0 = LLVMBuildShl(builder_, nw, c3, "k0");
+    LLVMBuildBr(builder_, wc);
+    LLVMPositionBuilderAtEnd(builder_, wc);
+    LLVMValueRef i = LLVMBuildPhi(builder_, i64_ty, "i");
+    add_phi(i, c0, from);
+    LLVMBuildCondBr(builder_, LLVMBuildICmp(builder_, LLVMIntULT, i, nw, ""), wb, bc);
+    LLVMPositionBuilderAtEnd(builder_, wb);
+    word(i);
+    add_phi(i, LLVMBuildAdd(builder_, i, c1, ""), wb);
+    LLVMBuildBr(builder_, wc);
+    LLVMPositionBuilderAtEnd(builder_, bc);
+    LLVMValueRef k = LLVMBuildPhi(builder_, i64_ty, "k");
+    add_phi(k, k0, wc);
+    LLVMBuildCondBr(builder_, LLVMBuildICmp(builder_, LLVMIntULT, k, len, ""), bb, done);
+    LLVMPositionBuilderAtEnd(builder_, bb);
+    byte(k);
+    add_phi(k, LLVMBuildAdd(builder_, k, c1, ""), bb);
+    LLVMBuildBr(builder_, bc);
+  };
+
   // 1. ptr @memset(ptr %dst, i32 %val, i64 %len)
   {
     LLVMTypeRef ps[3] = {pty, i32_ty, i64_ty};
     LLVMValueRef fn = setup_fn("memset", LLVMFunctionType(pty, ps, 3, 0));
     if (fn) {
       LLVMBasicBlockRef entry = LLVMAppendBasicBlockInContext(ctx_, fn, "entry");
-      LLVMBasicBlockRef cond = LLVMAppendBasicBlockInContext(ctx_, fn, "cond");
-      LLVMBasicBlockRef body = LLVMAppendBasicBlockInContext(ctx_, fn, "body");
       LLVMBasicBlockRef done = LLVMAppendBasicBlockInContext(ctx_, fn, "done");
       LLVMPositionBuilderAtEnd(builder_, entry);
       LLVMValueRef dst = LLVMGetParam(fn, 0);
       LLVMValueRef bval = LLVMBuildTrunc(builder_, LLVMGetParam(fn, 1), i8_ty, "b");
-      LLVMValueRef len = LLVMGetParam(fn, 2);
-      LLVMValueRef idx_slot = LLVMBuildAlloca(builder_, i64_ty, "i");
-      LLVMBuildStore(builder_, LLVMConstInt(i64_ty, 0, 0), idx_slot);
-      LLVMBuildBr(builder_, cond);
-      LLVMPositionBuilderAtEnd(builder_, cond);
-      LLVMValueRef i = LLVMBuildLoad2(builder_, i64_ty, idx_slot, "iv");
-      LLVMBuildCondBr(builder_, LLVMBuildICmp(builder_, LLVMIntULT, i, len, "c"), body, done);
-      LLVMPositionBuilderAtEnd(builder_, body);
-      LLVMValueRef p = LLVMBuildGEP2(builder_, i8_ty, dst, &i, 1, "p");
-      LLVMBuildStore(builder_, bval, p);
-      LLVMBuildStore(builder_, LLVMBuildAdd(builder_, i, LLVMConstInt(i64_ty, 1, 0), "ni"), idx_slot);
-      LLVMBuildBr(builder_, cond);
+      LLVMValueRef wval = LLVMBuildMul(builder_, LLVMBuildZExt(builder_, bval, i64_ty, ""),
+                                       LLVMConstInt(i64_ty, 0x0101010101010101ull, 0), "w");
+      forward(fn, entry, LLVMGetParam(fn, 2), done,
+              [&](LLVMValueRef i) { store_at(i64_ty, wval, dst, i); },
+              [&](LLVMValueRef k) { store_at(i8_ty, bval, dst, k); });
       LLVMPositionBuilderAtEnd(builder_, done);
       LLVMBuildRet(builder_, dst);
     }
@@ -84,72 +122,66 @@ void llvm_emitter::emit_freestanding_mem_builtins() {
     LLVMValueRef fn = setup_fn("memcpy", LLVMFunctionType(pty, ps, 3, 0));
     if (fn) {
       LLVMBasicBlockRef entry = LLVMAppendBasicBlockInContext(ctx_, fn, "entry");
-      LLVMBasicBlockRef cond = LLVMAppendBasicBlockInContext(ctx_, fn, "cond");
-      LLVMBasicBlockRef body = LLVMAppendBasicBlockInContext(ctx_, fn, "body");
       LLVMBasicBlockRef done = LLVMAppendBasicBlockInContext(ctx_, fn, "done");
       LLVMPositionBuilderAtEnd(builder_, entry);
       LLVMValueRef dst = LLVMGetParam(fn, 0);
       LLVMValueRef src = LLVMGetParam(fn, 1);
-      LLVMValueRef len = LLVMGetParam(fn, 2);
-      LLVMValueRef idx_slot = LLVMBuildAlloca(builder_, i64_ty, "i");
-      LLVMBuildStore(builder_, LLVMConstInt(i64_ty, 0, 0), idx_slot);
-      LLVMBuildBr(builder_, cond);
-      LLVMPositionBuilderAtEnd(builder_, cond);
-      LLVMValueRef i = LLVMBuildLoad2(builder_, i64_ty, idx_slot, "iv");
-      LLVMBuildCondBr(builder_, LLVMBuildICmp(builder_, LLVMIntULT, i, len, "c"), body, done);
-      LLVMPositionBuilderAtEnd(builder_, body);
-      LLVMValueRef sp = LLVMBuildGEP2(builder_, i8_ty, src, &i, 1, "sp");
-      LLVMValueRef dp = LLVMBuildGEP2(builder_, i8_ty, dst, &i, 1, "dp");
-      LLVMBuildStore(builder_, LLVMBuildLoad2(builder_, i8_ty, sp, "v"), dp);
-      LLVMBuildStore(builder_, LLVMBuildAdd(builder_, i, LLVMConstInt(i64_ty, 1, 0), "ni"), idx_slot);
-      LLVMBuildBr(builder_, cond);
+      forward(fn, entry, LLVMGetParam(fn, 2), done,
+              [&](LLVMValueRef i) { store_at(i64_ty, load_at(i64_ty, src, i), dst, i); },
+              [&](LLVMValueRef k) { store_at(i8_ty, load_at(i8_ty, src, k), dst, k); });
       LLVMPositionBuilderAtEnd(builder_, done);
       LLVMBuildRet(builder_, dst);
     }
   }
 
-  // 3. ptr @memmove(ptr %dst, ptr %src, i64 %len)
+  // 3. ptr @memmove(ptr %dst, ptr %src, i64 %len): forward when the destination starts first,
+  // otherwise from the end (the tail bytes, then the words). Each word is read before it is
+  // written, so overlapping parts already copied are never read again.
   {
     LLVMTypeRef ps[3] = {pty, pty, i64_ty};
     LLVMValueRef fn = setup_fn("memmove", LLVMFunctionType(pty, ps, 3, 0));
     if (fn) {
       LLVMBasicBlockRef entry = LLVMAppendBasicBlockInContext(ctx_, fn, "entry");
-      LLVMBasicBlockRef fwd_c = LLVMAppendBasicBlockInContext(ctx_, fn, "fwd.c");
-      LLVMBasicBlockRef fwd_b = LLVMAppendBasicBlockInContext(ctx_, fn, "fwd.b");
-      LLVMBasicBlockRef bwd_c = LLVMAppendBasicBlockInContext(ctx_, fn, "bwd.c");
-      LLVMBasicBlockRef bwd_b = LLVMAppendBasicBlockInContext(ctx_, fn, "bwd.b");
+      LLVMBasicBlockRef fwd = LLVMAppendBasicBlockInContext(ctx_, fn, "fwd");
+      LLVMBasicBlockRef bc = LLVMAppendBasicBlockInContext(ctx_, fn, "bwd.b.c");
+      LLVMBasicBlockRef bb = LLVMAppendBasicBlockInContext(ctx_, fn, "bwd.b.b");
+      LLVMBasicBlockRef wc = LLVMAppendBasicBlockInContext(ctx_, fn, "bwd.w.c");
+      LLVMBasicBlockRef wb = LLVMAppendBasicBlockInContext(ctx_, fn, "bwd.w.b");
       LLVMBasicBlockRef done = LLVMAppendBasicBlockInContext(ctx_, fn, "done");
       LLVMPositionBuilderAtEnd(builder_, entry);
       LLVMValueRef dst = LLVMGetParam(fn, 0);
       LLVMValueRef src = LLVMGetParam(fn, 1);
       LLVMValueRef len = LLVMGetParam(fn, 2);
-      LLVMValueRef idx_slot = LLVMBuildAlloca(builder_, i64_ty, "i");
       LLVMValueRef di = LLVMBuildPtrToInt(builder_, dst, i64_ty, "di");
       LLVMValueRef si = LLVMBuildPtrToInt(builder_, src, i64_ty, "si");
-      LLVMValueRef is_bwd = LLVMBuildICmp(builder_, LLVMIntUGT, di, si, "bwd");
-      LLVMBuildStore(builder_, LLVMBuildSelect(builder_, is_bwd, len, LLVMConstInt(i64_ty, 0, 0), "init"), idx_slot);
-      LLVMBuildCondBr(builder_, is_bwd, bwd_c, fwd_c);
+      LLVMValueRef nw = LLVMBuildLShr(builder_, len, c3, "nw");
+      LLVMValueRef k0 = LLVMBuildShl(builder_, nw, c3, "k0");
+      LLVMBuildCondBr(builder_, LLVMBuildICmp(builder_, LLVMIntUGT, di, si, "bwd"), bc, fwd);
 
-      LLVMPositionBuilderAtEnd(builder_, fwd_c);
-      LLVMValueRef fi = LLVMBuildLoad2(builder_, i64_ty, idx_slot, "fi");
-      LLVMBuildCondBr(builder_, LLVMBuildICmp(builder_, LLVMIntULT, fi, len, "fc"), fwd_b, done);
-      LLVMPositionBuilderAtEnd(builder_, fwd_b);
-      LLVMValueRef fsp = LLVMBuildGEP2(builder_, i8_ty, src, &fi, 1, "fsp");
-      LLVMValueRef fdp = LLVMBuildGEP2(builder_, i8_ty, dst, &fi, 1, "fdp");
-      LLVMBuildStore(builder_, LLVMBuildLoad2(builder_, i8_ty, fsp, "fv"), fdp);
-      LLVMBuildStore(builder_, LLVMBuildAdd(builder_, fi, LLVMConstInt(i64_ty, 1, 0), "nfi"), idx_slot);
-      LLVMBuildBr(builder_, fwd_c);
+      LLVMPositionBuilderAtEnd(builder_, fwd);
+      forward(fn, fwd, len, done,
+              [&](LLVMValueRef i) { store_at(i64_ty, load_at(i64_ty, src, i), dst, i); },
+              [&](LLVMValueRef k) { store_at(i8_ty, load_at(i8_ty, src, k), dst, k); });
 
-      LLVMPositionBuilderAtEnd(builder_, bwd_c);
-      LLVMValueRef bi = LLVMBuildLoad2(builder_, i64_ty, idx_slot, "bi");
-      LLVMBuildCondBr(builder_, LLVMBuildICmp(builder_, LLVMIntUGT, bi, LLVMConstInt(i64_ty, 0, 0), "bc"), bwd_b, done);
-      LLVMPositionBuilderAtEnd(builder_, bwd_b);
-      LLVMValueRef nbi = LLVMBuildSub(builder_, bi, LLVMConstInt(i64_ty, 1, 0), "nbi");
-      LLVMValueRef bsp = LLVMBuildGEP2(builder_, i8_ty, src, &nbi, 1, "bsp");
-      LLVMValueRef bdp = LLVMBuildGEP2(builder_, i8_ty, dst, &nbi, 1, "bdp");
-      LLVMBuildStore(builder_, LLVMBuildLoad2(builder_, i8_ty, bsp, "bv"), bdp);
-      LLVMBuildStore(builder_, nbi, idx_slot);
-      LLVMBuildBr(builder_, bwd_c);
+      LLVMPositionBuilderAtEnd(builder_, bc);
+      LLVMValueRef k = LLVMBuildPhi(builder_, i64_ty, "k");
+      add_phi(k, len, entry);
+      LLVMBuildCondBr(builder_, LLVMBuildICmp(builder_, LLVMIntUGT, k, k0, ""), bb, wc);
+      LLVMPositionBuilderAtEnd(builder_, bb);
+      LLVMValueRef kp = LLVMBuildSub(builder_, k, c1, "");
+      store_at(i8_ty, load_at(i8_ty, src, kp), dst, kp);
+      add_phi(k, kp, bb);
+      LLVMBuildBr(builder_, bc);
+
+      LLVMPositionBuilderAtEnd(builder_, wc);
+      LLVMValueRef i = LLVMBuildPhi(builder_, i64_ty, "i");
+      add_phi(i, nw, bc);
+      LLVMBuildCondBr(builder_, LLVMBuildICmp(builder_, LLVMIntNE, i, c0, ""), wb, done);
+      LLVMPositionBuilderAtEnd(builder_, wb);
+      LLVMValueRef ip = LLVMBuildSub(builder_, i, c1, "");
+      store_at(i64_ty, load_at(i64_ty, src, ip), dst, ip);
+      add_phi(i, ip, wb);
+      LLVMBuildBr(builder_, wc);
 
       LLVMPositionBuilderAtEnd(builder_, done);
       LLVMBuildRet(builder_, dst);
@@ -492,11 +524,52 @@ llvm_emitter::abi_slot_desc llvm_emitter::classify_c_aggregate(uint32_t tid, boo
 }
 
 
+// An aggregate too large for two registers: the standard ABI returns it through a hidden pointer
+// to the caller's slot, so neither side copies it as one LLVM value.
+bool llvm_emitter::returned_by_sret(uint32_t tid) const {
+  const auto &t = sema_.types[tid];
+  if (t.size <= 16u) return false;
+  return t.kind == sem_type_kind::class_t || t.kind == sem_type_kind::tuple_t ||
+         t.kind == sem_type_kind::union_t || t.kind == sem_type_kind::variant_t ||
+         t.kind == sem_type_kind::array_t;
+}
+
+
+// Bytes a copy of a `tid` value writes: a class stops at the end of its last field, since a derived
+// object may keep its own fields in the tail padding of its base.
+uint32_t llvm_emitter::copy_size(uint32_t tid) const {
+  const auto &t = sema_.types[tid];
+  if (t.kind != sem_type_kind::class_t) return t.size;
+  uint32_t end = 0;
+  for (const auto &f : t.fields) {
+    uint32_t fsz = f.is_ref_capture ? 8u : sema_.types[f.type_id].size;
+    if (f.offset + fsz > end) end = f.offset + fsz;
+  }
+  return end;
+}
+
+
+void llvm_emitter::emit_copy_bytes(LLVMValueRef dst, LLVMValueRef src, uint32_t tid, bool may_overlap) {
+  const uint32_t n = copy_size(tid);
+  if (n == 0) return;
+  const unsigned al = sema_.types[tid].align ? sema_.types[tid].align : 1u;
+  LLVMValueRef len = LLVMConstInt(LLVMInt64TypeInContext(ctx_), n, 0);
+  if (may_overlap) {
+    LLVMBuildMemMove(builder_, dst, al, src, al, len);
+  } else {
+    LLVMBuildMemCpy(builder_, dst, al, src, al, len);
+  }
+}
+
+
 llvm_emitter::abi_slot_desc llvm_emitter::compute_std_ret_abi(uint32_t ret_tid) {
   abi_slot_desc d;
   d.orig_tid = ret_tid;
   const auto &rt = sema_.types[ret_tid];
-  if (rt.kind == sem_type_kind::variant_t && rt.size >= 1u && rt.size <= 8u &&
+  if (returned_by_sret(ret_tid)) {
+    d.mode = abi_slot_desc::mode_t::indirect_sret;
+    d.ty0 = ptr_type();
+  } else if (rt.kind == sem_type_kind::variant_t && rt.size >= 1u && rt.size <= 8u &&
       llvm_types_[ret_tid] != LLVMIntTypeInContext(ctx_, rt.size * 8u)) {
     d.mode = abi_slot_desc::mode_t::coerced_single;
     d.ty0 = LLVMIntTypeInContext(ctx_, rt.size * 8u);
@@ -590,8 +663,6 @@ void llvm_emitter::emit_abi_ret(LLVMValueRef val, uint32_t ret_tid) {
     return;
   }
   if (rabi.mode == abi_slot_desc::mode_t::indirect_sret) {
-    LLVMValueRef sret_p = LLVMGetParam(cur_llvm_fn_, 0);
-    LLVMBuildStore(builder_, val, sret_p);
     LLVMBuildRetVoid(builder_);
     return;
   }
@@ -621,11 +692,25 @@ void llvm_emitter::emit_abi_ret(LLVMValueRef val, uint32_t ret_tid) {
 }
 
 
+// The `sret` attribute of a call's hidden result pointer (its first argument).
+void llvm_emitter::add_sret_call_attrs(LLVMValueRef call, uint32_t ret_tid) {
+  unsigned sret_kind = LLVMGetEnumAttributeKindForName("sret", 4);
+  unsigned align_kind = LLVMGetEnumAttributeKindForName("align", 5);
+  if (sret_kind == 0) return;
+  LLVMAddCallSiteAttribute(call, 1, LLVMCreateTypeAttribute(ctx_, sret_kind, llvm_types_[ret_tid]));
+  if (align_kind != 0) {
+    uint32_t al = sema_.types[ret_tid].align ? sema_.types[ret_tid].align : 1u;
+    LLVMAddCallSiteAttribute(call, 1, LLVMCreateEnumAttribute(ctx_, align_kind, al));
+  }
+}
+
+
 // Direct call of `sym` with source-level argument values (a `by_ptr` parameter gets a pointer),
 // lowered to the callee's ABI (sret, byval, coerced registers). Returns the result as a value of
-// `ret_tid` (the raw `void` call for a unit result).
+// `ret_tid` (the raw `void` call for a unit result); with `sret_dest`, a callee returning through a
+// hidden pointer writes the result there and nullptr is returned.
 LLVMValueRef llvm_emitter::emit_direct_abi_call(const std::string &sym, const std::vector<LLVMValueRef> &args,
-                                                uint32_t ret_tid) {
+                                                uint32_t ret_tid, LLVMValueRef sret_dest) {
   LLVMValueRef callee = fn_vals_.at(sym);
   LLVMTypeRef fty = fn_types_.at(sym);
   const auto &cabi = fn_abis_.at(sym);
@@ -633,7 +718,7 @@ LLVMValueRef llvm_emitter::emit_direct_abi_call(const std::string &sym, const st
   std::vector<std::pair<unsigned, uint32_t>> byval_sites;
   LLVMValueRef sret_slot = nullptr;
   if (cabi.ret.mode == abi_slot_desc::mode_t::indirect_sret) {
-    sret_slot = create_entry_alloca(ret_tid, "sret.tmp");
+    sret_slot = sret_dest ? sret_dest : create_entry_alloca(ret_tid, "sret.tmp");
     lowered_args.push_back(sret_slot);
   }
   for (size_t pi = 0; pi < args.size(); ++pi) {
@@ -674,16 +759,9 @@ LLVMValueRef llvm_emitter::emit_direct_abi_call(const std::string &sym, const st
   LLVMValueRef raw_ret = LLVMBuildCall2(builder_, fty, callee,
                                         lowered_args.empty() ? nullptr : lowered_args.data(),
                                         static_cast<unsigned>(lowered_args.size()), res_name);
-  unsigned sret_kind  = LLVMGetEnumAttributeKindForName("sret", 4);
   unsigned byval_kind = LLVMGetEnumAttributeKindForName("byval", 5);
   unsigned align_kind = LLVMGetEnumAttributeKindForName("align", 5);
-  if (sret_slot && sret_kind != 0) {
-    LLVMAddCallSiteAttribute(raw_ret, 1, LLVMCreateTypeAttribute(ctx_, sret_kind, llvm_types_[ret_tid]));
-    if (align_kind != 0) {
-      uint32_t al = sema_.types[ret_tid].align ? sema_.types[ret_tid].align : 1u;
-      LLVMAddCallSiteAttribute(raw_ret, 1, LLVMCreateEnumAttribute(ctx_, align_kind, al));
-    }
-  }
+  if (sret_slot) add_sret_call_attrs(raw_ret, ret_tid);
   for (const auto &[cidx, btid] : byval_sites) {
     if (byval_kind != 0) {
       LLVMAddCallSiteAttribute(raw_ret, cidx, LLVMCreateTypeAttribute(ctx_, byval_kind, llvm_types_[btid]));
@@ -694,7 +772,9 @@ LLVMValueRef llvm_emitter::emit_direct_abi_call(const std::string &sym, const st
     }
   }
   LLVMValueRef call_ret = raw_ret;
-  if (sret_slot) {
+  if (sret_dest) {
+    call_ret = nullptr; // the result is already in place
+  } else if (sret_slot) {
     call_ret = LLVMBuildLoad2(builder_, llvm_types_[ret_tid], sret_slot, "sret.ld");
   } else if (cabi.ret.mode == abi_slot_desc::mode_t::coerced_single ||
              cabi.ret.mode == abi_slot_desc::mode_t::coerced_pair) {

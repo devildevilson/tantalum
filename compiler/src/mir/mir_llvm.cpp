@@ -23,6 +23,10 @@ bool llvm_emitter::emit_mir_body(const sem_fn &sf, const mir::body &b) {
     const body &b;
     std::vector<LLVMValueRef> slots;
     std::vector<LLVMBasicBlockRef> bbs;
+    // Locals whose address is taken somewhere in the body (a borrow, a view, an argument): a call
+    // never writes its result straight into them, since the callee might see them through it.
+    std::vector<bool> addr_taken;
+    bool sret_return = false; // `_0` is the caller's slot passed as a hidden pointer
 
     bool fail(const std::string &msg) {
       em.err_ = "MIR backend: " + sf.source_name + ": " + msg;
@@ -141,6 +145,130 @@ bool llvm_emitter::emit_mir_body(const sem_fn &sf, const mir::body &b) {
         return;
       }
       LLVMBuildStore(bld(), v, ptr);
+    }
+
+    bool big(uint32_t tid) const { return em.returned_by_sret(tid); }
+
+    static bool through_union(const place &p) {
+      for (const auto &pe : p.proj) {
+        if (pe.kind == proj_kind::union_field) return true;
+      }
+      return false;
+    }
+
+    void note_addr(const place &p) {
+      if (p.base == base_kind::local) addr_taken[p.index] = true;
+    }
+
+    void find_taken_addresses() {
+      addr_taken.assign(b.locals.size(), false);
+      for (const auto &blk : b.blocks) {
+        for (const auto &st : blk.stmts) {
+          if (st.kind != statement_kind::assign) continue;
+          const auto &rv = st.rv;
+          switch (rv.kind) {
+            case rvalue_kind::ref:
+            case rvalue_kind::make_view: note_addr(rv.p); break;
+            case rvalue_kind::make_runtime:
+              if (rv.ops[0].kind != operand_kind::constant) note_addr(rv.ops[0].p);
+              break;
+            case rvalue_kind::aggregate: {
+              const auto &at = type(rv.type_id);
+              if (at.kind != sem_type_kind::class_t) break;
+              for (size_t i = 0; i < rv.ops.size() && i < at.fields.size(); ++i) {
+                if (at.fields[i].is_ref_capture) note_addr(rv.ops[i].p);
+              }
+              break;
+            }
+            default: break;
+          }
+        }
+        const auto &t = blk.term;
+        if (t.kind != terminator_kind::call) continue;
+        for (const auto &a : t.args) {
+          if (a.kind != operand_kind::constant) note_addr(a.p);
+        }
+      }
+    }
+
+    // Where a call returning through a hidden pointer writes its result: the destination itself
+    // when it is a local no one else can see, otherwise a temporary copied there afterwards.
+    LLVMValueRef sret_target(const place &dest, uint32_t tid, bool &direct) {
+      direct = dest.proj.empty() && dest.base == base_kind::local && !addr_taken[dest.index] &&
+               !b.locals[dest.index].is_ref_param && slots[dest.index];
+      if (direct) return slots[dest.index];
+      return em.create_entry_alloca(tid, "sret.tmp");
+    }
+
+    bool finish_sret(const place &dest, LLVMValueRef tmp, uint32_t tid, bool direct) {
+      if (direct) return true;
+      LLVMValueRef dp = place_ptr(dest);
+      if (!dp) return false;
+      em.emit_copy_bytes(dp, tmp, tid, false);
+      return true;
+    }
+
+    // A large aggregate is written into its destination part by part, which is right only when
+    // no operand reads the destination: a local no one else can see, not named by an operand.
+    bool builds_in_place(const mir::statement &st) const {
+      const place &d = st.dst;
+      if (d.base != base_kind::local || addr_taken[d.index] || b.locals[d.index].is_ref_param) return false;
+      for (const auto &o : st.rv.ops) {
+        if (o.kind != operand_kind::constant && o.p.base == base_kind::local && o.p.index == d.index) return false;
+      }
+      const auto ak = st.rv.ak;
+      return ak == aggregate_kind::tuple || ak == aggregate_kind::class_ || ak == aggregate_kind::lambda ||
+             ak == aggregate_kind::array || ak == aggregate_kind::variant;
+    }
+
+    // Writes operand `o` of type `tid` to `ptr`: a large one as bytes.
+    bool put(const operand &o, uint32_t tid, LLVMValueRef ptr) {
+      if (is_void(tid)) return true;
+      if (o.kind != operand_kind::constant && big(tid)) {
+        LLVMValueRef src = place_ptr(o.p);
+        if (!src) return false;
+        em.emit_copy_bytes(ptr, src, tid, false);
+        return true;
+      }
+      bool ok = true;
+      LLVMValueRef v = value(o, ok);
+      if (!ok) return false;
+      store_value(v, ptr, tid);
+      return true;
+    }
+
+    bool aggregate_in_place(const rvalue &rv, const place &dst) {
+      LLVMValueRef dp = place_ptr(dst);
+      if (!dp) return false;
+      const auto &at = type(rv.type_id);
+      LLVMBuilderRef B = bld();
+      if (rv.ak == aggregate_kind::variant) {
+        // Zeroed, then the tag and the payload, as `variant` builds it.
+        LLVMBuildMemSet(B, dp, LLVMConstInt(LLVMInt8TypeInContext(em.ctx_), 0, 0),
+                        LLVMConstInt(LLVMInt64TypeInContext(em.ctx_), at.size, 0), at.align ? at.align : 1u);
+        if (at.variant_tag_bytes > 0) {
+          LLVMBuildStore(B, LLVMConstInt(em.variant_tag_llvm_type(at.variant_tag_bytes), rv.aux, 0), dp);
+        }
+        if (rv.ops.empty()) return true;
+        return put(rv.ops[0], operand_type(b, em.sema_, rv.ops[0]), em.emit_variant_payload_ptr(dp, rv.type_id));
+      }
+      for (unsigned i = 0; i < rv.ops.size(); ++i) {
+        LLVMValueRef fp = nullptr;
+        if (at.kind == sem_type_kind::array_t) {
+          LLVMValueRef idx = LLVMConstInt(LLVMInt64TypeInContext(em.ctx_), i, 0);
+          fp = LLVMBuildGEP2(B, lty(at.elem_type_id), dp, &idx, 1, "");
+        } else {
+          fp = LLVMBuildStructGEP2(B, lty(rv.type_id), dp, i, "");
+        }
+        if (at.kind == sem_type_kind::class_t && at.fields[i].is_ref_capture) {
+          LLVMValueRef addr = place_ptr(rv.ops[i].p); // a reference capture stores the address
+          if (!addr) return false;
+          LLVMBuildStore(B, addr, fp);
+          continue;
+        }
+        if (!put(rv.ops[i], operand_type(b, em.sema_, rv.ops[i]), fp)) return false;
+      }
+      return true;
     }
 
     // nullptr also for a unit value (it has no representation)
@@ -476,6 +604,18 @@ bool llvm_emitter::emit_mir_body(const sem_fn &sf, const mir::body &b) {
     bool statement(const mir::statement &st) {
       switch (st.kind) {
         case statement_kind::assign: {
+          // A large aggregate is copied as bytes, not loaded as one LLVM value.
+          if (st.rv.kind == rvalue_kind::use && st.rv.ops[0].kind != operand_kind::constant && big(st.rv.type_id)) {
+            LLVMValueRef src = place_ptr(st.rv.ops[0].p);
+            LLVMValueRef dst = src ? place_ptr(st.dst) : nullptr;
+            if (!dst) return false;
+            em.emit_copy_bytes(dst, src, st.rv.type_id, through_union(st.rv.ops[0].p) || through_union(st.dst));
+            return true;
+          }
+          if (st.rv.kind == rvalue_kind::aggregate && big(st.rv.type_id) && !st.rv.ops.empty() &&
+              builds_in_place(st)) {
+            return aggregate_in_place(st.rv, st.dst);
+          }
           bool ok = true;
           LLVMValueRef v = rvalue_value(st.rv, ok);
           if (!ok) return false;
@@ -541,6 +681,14 @@ bool llvm_emitter::emit_mir_body(const sem_fn &sf, const mir::body &b) {
               if (!ok) return false;
             }
           }
+          if (em.fn_abis_.at(callee.elf_symbol).ret.mode == abi_slot_desc::mode_t::indirect_sret) {
+            bool direct = false;
+            LLVMValueRef to = sret_target(t.dest, callee.ret_type_id, direct);
+            em.emit_direct_abi_call(callee.elf_symbol, args, callee.ret_type_id, to);
+            if (!finish_sret(t.dest, to, callee.ret_type_id, direct)) return false;
+            LLVMBuildBr(B, bbs[t.target]);
+            return true;
+          }
           LLVMValueRef rv = em.emit_direct_abi_call(callee.elf_symbol, args, callee.ret_type_id);
           if (!is_void(callee.ret_type_id)) {
             LLVMValueRef ptr = place_ptr(t.dest);
@@ -552,7 +700,7 @@ bool llvm_emitter::emit_mir_body(const sem_fn &sf, const mir::body &b) {
         }
         case terminator_kind::return_: {
           uint32_t rtid = b.locals[return_local].type_id;
-          if (is_void(rtid)) {
+          if (is_void(rtid) || sret_return) {
             em.emit_abi_ret(nullptr, rtid);
           } else {
             LLVMValueRef v = LLVMBuildLoad2(B, lty(rtid), slots[return_local], "ret");
@@ -609,6 +757,19 @@ bool llvm_emitter::emit_mir_body(const sem_fn &sf, const mir::body &b) {
         args.push_back(a);
       }
       abi_slot_desc rabi = em.compute_std_ret_abi(fpt.fn_ptr_ret);
+      if (rabi.mode == abi_slot_desc::mode_t::indirect_sret) {
+        bool direct = false;
+        LLVMValueRef to = sret_target(t.dest, fpt.fn_ptr_ret, direct);
+        ptypes.insert(ptypes.begin(), em.ptr_type());
+        args.insert(args.begin(), to);
+        LLVMTypeRef fty = LLVMFunctionType(LLVMVoidTypeInContext(em.ctx_), ptypes.data(),
+                                           static_cast<unsigned>(ptypes.size()), 0);
+        LLVMValueRef c = LLVMBuildCall2(bld(), fty, fp, args.data(), static_cast<unsigned>(args.size()), "");
+        em.add_sret_call_attrs(c, fpt.fn_ptr_ret);
+        if (!finish_sret(t.dest, to, fpt.fn_ptr_ret, direct)) return false;
+        LLVMBuildBr(bld(), bbs[t.target]);
+        return true;
+      }
       LLVMTypeRef fty = LLVMFunctionType(em.abi_ret_llvm_type(rabi), ptypes.empty() ? nullptr : ptypes.data(),
                                          static_cast<unsigned>(ptypes.size()), 0);
       LLVMValueRef rv = LLVMBuildCall2(bld(), fty, fp, args.empty() ? nullptr : args.data(),
@@ -639,7 +800,15 @@ bool llvm_emitter::emit_mir_body(const sem_fn &sf, const mir::body &b) {
         if (!ok || !a) return false;
         args.push_back(a);
       }
-      LLVMValueRef rv = em.emit_virtual_call(data, wit, t.iface, t.method, args, by_ptr);
+      if (em.returned_by_sret(m.ret_type)) {
+        bool direct = false;
+        LLVMValueRef to = sret_target(t.dest, m.ret_type, direct);
+        em.emit_virtual_call(data, wit, t.iface, t.method, args, by_ptr, to);
+        if (!finish_sret(t.dest, to, m.ret_type, direct)) return false;
+        LLVMBuildBr(bld(), bbs[t.target]);
+        return true;
+      }
+      LLVMValueRef rv = em.emit_virtual_call(data, wit, t.iface, t.method, args, by_ptr, nullptr);
       if (!is_void(m.ret_type)) {
         LLVMValueRef dp = place_ptr(t.dest);
         if (!dp) return false;
@@ -695,16 +864,20 @@ bool llvm_emitter::emit_mir_body(const sem_fn &sf, const mir::body &b) {
       LLVMBasicBlockRef entry = LLVMAppendBasicBlockInContext(em.ctx_, em.cur_llvm_fn_, "entry");
       LLVMPositionBuilderAtEnd(bld(), entry);
 
+      const auto &fabi = em.fn_abis_.at(sf.elf_symbol);
+      sret_return = fabi.ret.mode == abi_slot_desc::mode_t::indirect_sret;
       slots.assign(b.locals.size(), nullptr);
+      if (sret_return) slots[return_local] = LLVMGetParam(em.cur_llvm_fn_, 0);
       for (size_t i = 0; i < b.locals.size(); ++i) {
         const auto &ld = b.locals[i];
-        if (is_void(ld.type_id) || ld.is_ref_param) continue;
+        if (is_void(ld.type_id) || ld.is_ref_param || slots[i]) continue;
         std::string name = ld.name.empty() ? "_" + std::to_string(i) : ld.name;
         slots[i] = em.create_entry_alloca(ld.type_id, name);
       }
 
+      find_taken_addresses();
+
       // A parameter passed by pointer has no slot of its own: its place is the caller's object.
-      const auto &fabi = em.fn_abis_.at(sf.elf_symbol);
       for (uint32_t i = 0; i < b.arg_count; ++i) {
         const auto &pd = fabi.params[i];
         const auto &ld = b.locals[i + 1];
@@ -734,7 +907,7 @@ bool llvm_emitter::emit_mir_body(const sem_fn &sf, const mir::body &b) {
     }
   };
 
-  gen g{*this, sf, b, {}, {}};
+  gen g{*this, sf, b, {}, {}, {}, false};
   return g.run();
 }
 

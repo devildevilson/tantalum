@@ -1,0 +1,219 @@
+// SPDX-FileCopyrightText: 2026 Tantalum Project Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+// Large aggregates: returned through every kind of call, copied, and written into places the
+// callee can also see.
+
+module mir_aggregates_exec
+
+class big {
+  a : array(i64, 6) = {}
+  n : i32 = 0
+}
+
+// 37 bytes: the copy ends with bytes that do not fill a word.
+class odd {
+  b : array(u8, 37) = {}
+}
+
+static sink : mut big = {}
+
+fn make_big(k : i32) : big {
+  b : mut big = {}
+  b.n = k
+  for i := usize(0)..b.a.len {
+    b.a[i] = i64(k) * 10 + i64(i)
+  }
+  return b
+}
+
+fn sum(b : big) : i64 {
+  s : mut = i64(b.n)
+  for x := b.a {
+    s += x
+  }
+  return s
+}
+
+fn pass_on(b : big) : big {
+  c := b
+  return c
+}
+
+fn forward(k : i32) : big {
+  return make_big(k)
+}
+
+fn bump(b : big) : big {
+  c : mut = b
+  c.n += 1
+  c.a[0] += 100
+  return c
+}
+
+fn make_odd(seed : u8) : odd {
+  o : mut odd = {}
+  for i := usize(0)..o.b.len {
+    o.b[i] = seed + u8(i)
+  }
+  return o
+}
+
+fn odd_ok(o : odd, seed : u8) : bool {
+  for i := usize(0)..o.b.len {
+    if o.b[i] != seed + u8(i) {
+      return false
+    }
+  }
+  return true
+}
+
+interface maker {
+  fn make(this : self, k : i32) : big
+}
+
+class doubler : maker {
+  f : i32
+
+  fn make(this : self, k : i32) : big {
+    return make_big(k * this.f)
+  }
+}
+
+fn via_runtime(m : runtime maker, k : i32) : big {
+  return m.make(k)
+}
+
+fn via_callable(f : fn(i32) : big, k : i32) : big {
+  return f(k)
+}
+
+fn via_runtime_fn(f : runtime fn(i32) : big, k : i32) : big {
+  return f(k)
+}
+
+class big_maker {
+  add : i32 = 0
+
+  fn operator()(k : i32) : big {
+    return make_big(k + add)
+  }
+}
+
+fn via_fn_ptr(k : i32) : big {
+  p : fn_ptr(i32) : big = make_big
+  unsafe {
+    return p(k)
+  }
+}
+
+error agg_err {
+  negative
+}
+
+fn checked(k : i32) : variant(big, error) {
+  if k < 0 {
+    return agg_err::negative
+  }
+  return make_big(k)
+}
+
+fn checked_sum(k : i32) : i64 {
+  v := checked(k) or return -1
+  return sum(v)
+}
+
+fn pair_of(k : i32) : {big, i32, big} {
+  x := make_big(k)
+  return {x, k, make_big(k + 1)}
+}
+
+fn row(k : i32) : array(big, 3) {
+  x := make_big(k)
+  return {x, make_big(k + 1), x}
+}
+
+class holder {
+  tag : i32 = 0
+  inner : big = {}
+}
+
+class base_t {
+  a : array(i64, 2) = {}
+  c : u8 = 0
+}
+
+// `e` lives in the tail padding of `base_t`.
+class derived_t : base_t {
+  e : u8 = 0
+}
+
+fn set_base(b : ref mut base_t, v : base_t) {
+  b = v
+}
+
+test "large aggregates returned directly, forwarded and copied" {
+  b := make_big(3)
+  assert(b.n == 3 && b.a[5] == 35)
+  assert(sum(b) == 3 + 30 * 6 + 15)
+  c := pass_on(b)
+  assert(sum(c) == sum(b))
+  assert(sum(forward(4)) == sum(make_big(4)))
+  x : mut = make_big(1)
+  x = bump(x)
+  assert(x.n == 2 && x.a[0] == 110 && x.a[1] == 11)
+  x = bump(x)
+  assert(x.n == 3 && x.a[0] == 210)
+}
+
+test "large results written into fields, statics and arrays" {
+  h : mut holder = {}
+  h.inner = make_big(5)
+  h.tag = 1
+  assert(h.inner.n == 5 && h.inner.a[2] == 52 && h.tag == 1)
+  sink = make_big(6)
+  assert(sink.a[4] == 64)
+  sink = bump(sink)
+  assert(sink.n == 7 && sink.a[0] == 160)
+  arr : mut array(big, 2) = {}
+  arr[1] = make_big(8)
+  arr[0] = arr[1]
+  assert(arr[0].a[3] == 83 && arr[1].n == 8)
+}
+
+test "large results through interfaces, callables and fn_ptr" {
+  d : doubler = {2}
+  assert(via_runtime(d, 3).a[1] == 61)
+  assert(via_callable(make_big, 4).a[2] == 42)
+  m : big_maker = {10}
+  assert(via_callable(m, 1).n == 11)
+  assert(m(2).n == 12)
+  k : i32 = 5
+  lam := fn [k](x : i32) : big { return make_big(x + k) }
+  assert(via_callable(lam, 1).a[0] == 60)
+  assert(via_fn_ptr(9).a[5] == 95)
+  assert(via_runtime_fn(make_big, 2).a[1] == 21)
+  assert(via_runtime_fn(m, 2).n == 12)
+  assert(via_runtime_fn(lam, 2).n == 7)
+}
+
+test "large aggregates and variants built in place" {
+  assert(checked_sum(2) == sum(make_big(2)))
+  assert(checked_sum(-1) == -1)
+  t := pair_of(4)
+  assert(t.0.a[0] == 40 && t.1 == 4 && t.2.n == 5)
+  r := row(6)
+  assert(r[0].a[1] == 61 && r[1].n == 7 && r[2].a[5] == 65)
+  h : holder = {9, make_big(9)}
+  assert(h.tag == 9 && h.inner.a[2] == 92)
+}
+
+test "copies of odd sizes and of a base inside a derived object" {
+  o := make_odd(7)
+  p := o
+  assert(odd_ok(p, 7))
+  d : mut derived_t = {}
+  d.e = 42
+  set_base(d, {{1, 2}, 3})
+  assert(d.a[1] == 2 && d.c == 3 && d.e == 42)
+}

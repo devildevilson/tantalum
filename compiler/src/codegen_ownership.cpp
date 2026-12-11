@@ -639,10 +639,19 @@ LLVMValueRef llvm_emitter::make_runtime_value(LLVMValueRef src, uint32_t actual_
 }
 
 LLVMValueRef llvm_emitter::emit_virtual_call(LLVMValueRef dptr, LLVMValueRef wptr, uint32_t iface, uint32_t method,
-                                             const std::vector<LLVMValueRef> &rest, const std::vector<bool> &by_ptr) {
+                                             const std::vector<LLVMValueRef> &rest, const std::vector<bool> &by_ptr,
+                                             LLVMValueRef sret_dest) {
   const auto &meth = sema_.ifaces[iface].methods[method];
+  abi_slot_desc rabi = compute_std_ret_abi(meth.ret_type);
+  const bool sret = rabi.mode == abi_slot_desc::mode_t::indirect_sret;
   std::vector<LLVMValueRef> args;
   std::vector<LLVMTypeRef> ptypes;
+  LLVMValueRef sret_slot = nullptr;
+  if (sret) {
+    sret_slot = sret_dest ? sret_dest : create_entry_alloca(meth.ret_type, "sret.tmp");
+    args.push_back(sret_slot);
+    ptypes.push_back(ptr_type());
+  }
   args.push_back(dptr);
   ptypes.push_back(ptr_type());
   for (size_t k = 0; k < rest.size(); ++k) {
@@ -656,10 +665,14 @@ LLVMValueRef llvm_emitter::emit_virtual_call(LLVMValueRef dptr, LLVMValueRef wpt
   LLVMValueRef m_pos = LLVMBuildAdd(builder_, m_base, LLVMConstInt(i64_ty, 8u * method, 0), "rm.pos");
   LLVMValueRef m_slot = LLVMBuildGEP2(builder_, LLVMInt8TypeInContext(ctx_), wptr, &m_pos, 1, "rm.slot");
   LLVMValueRef fn_ptr = LLVMBuildLoad2(builder_, ptr_type(), m_slot, "rm.fn");
-  abi_slot_desc rabi = compute_std_ret_abi(meth.ret_type);
   LLVMTypeRef fty = LLVMFunctionType(abi_ret_llvm_type(rabi), ptypes.data(), static_cast<unsigned>(ptypes.size()), 0);
-  const char *res_name = (sema_.types[meth.ret_type].kind == sem_type_kind::unit) ? "" : "rcall";
+  const char *res_name = (sret || sema_.types[meth.ret_type].kind == sem_type_kind::unit) ? "" : "rcall";
   LLVMValueRef call_ret = LLVMBuildCall2(builder_, fty, fn_ptr, args.data(), static_cast<unsigned>(args.size()), res_name);
+  if (sret) {
+    add_sret_call_attrs(call_ret, meth.ret_type);
+    if (sret_dest) return nullptr;
+    return LLVMBuildLoad2(builder_, llvm_types_[meth.ret_type], sret_slot, "sret.ld");
+  }
   return uncoerce_abi_ret(call_ret, meth.ret_type, rabi);
 }
 

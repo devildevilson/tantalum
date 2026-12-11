@@ -817,6 +817,9 @@ void llvm_emitter::declare_functions() {
     LLVMValueRef fn = LLVMAddFunction(mod_, sf.elf_symbol.c_str(), fty);
     if (abi.ret.mode == abi_slot_desc::mode_t::indirect_sret && sret_kind != 0) {
       LLVMAddAttributeAtIndex(fn, 1, LLVMCreateTypeAttribute(ctx_, sret_kind, llvm_types_[sf.ret_type_id]));
+      // The caller passes a slot no one else can reach while the call runs.
+      unsigned noalias_kind = LLVMGetEnumAttributeKindForName("noalias", 7);
+      if (noalias_kind != 0) LLVMAddAttributeAtIndex(fn, 1, LLVMCreateEnumAttribute(ctx_, noalias_kind, 0));
       if (align_kind != 0) {
         uint32_t al = sema_.types[sf.ret_type_id].align ? sema_.types[sf.ret_type_id].align : 1u;
         LLVMAddAttributeAtIndex(fn, 1, LLVMCreateEnumAttribute(ctx_, align_kind, al));
@@ -1252,13 +1255,20 @@ void llvm_emitter::emit_fn_thunk(const sem_fn &sf) {
   cur_llvm_fn_ = fn_vals_.at(sf.elf_symbol);
   LLVMBasicBlockRef entry = LLVMAppendBasicBlockInContext(ctx_, cur_llvm_fn_, "entry");
   LLVMPositionBuilderAtEnd(builder_, entry);
+  // A result returned through a hidden pointer: the thunk passes its own on.
+  const bool sret = fn_abis_.at(sf.elf_symbol).ret.mode == abi_slot_desc::mode_t::indirect_sret;
+  const unsigned shift = sret ? 1u : 0u;
   std::vector<LLVMValueRef> fargs;
-  for (size_t i = 1; i < sf.params.size(); ++i) fargs.push_back(LLVMGetParam(cur_llvm_fn_, static_cast<unsigned>(i)));
+  if (sret) fargs.push_back(LLVMGetParam(cur_llvm_fn_, 0));
+  for (size_t i = 1; i < sf.params.size(); ++i) {
+    fargs.push_back(LLVMGetParam(cur_llvm_fn_, static_cast<unsigned>(i) + shift));
+  }
   LLVMValueRef target = fn_vals_.at(sf.thunk_target_sym);
   LLVMTypeRef tfty = fn_types_.at(sf.thunk_target_sym);
-  const bool is_void = sema_.types[sf.ret_type_id].kind == sem_type_kind::unit;
+  const bool is_void = sret || sema_.types[sf.ret_type_id].kind == sem_type_kind::unit;
   LLVMValueRef rv = LLVMBuildCall2(builder_, tfty, target, fargs.empty() ? nullptr : fargs.data(),
                                    static_cast<unsigned>(fargs.size()), is_void ? "" : "thunk.ret");
+  if (sret) add_sret_call_attrs(rv, sf.ret_type_id);
   if (is_void) {
     LLVMBuildRetVoid(builder_);
   } else {
