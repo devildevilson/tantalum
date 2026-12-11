@@ -115,7 +115,7 @@ void test_negative_template_and_view_rules() {
   {
     auto r = ta_comp::compile_source(
         "module bad_iface_constraint\n"
-        "interface getter(T : type) { fn get(this : self) : T }\n"
+        "interface getter(T : type) { fn get() : T }\n"
         "class plain { x : i32 }\n"
         "fn read_it(T : type, g : getter(T)) : T { return g.get() }\n"
         "fn f() : i32 { p : plain = {1}\n return read_it(i32, p) }\n",

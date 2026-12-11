@@ -4,11 +4,11 @@
 module templates_views_demo
 
 interface has_val {
-  fn get_val(this : self) : i32
+  fn get_val() : i32
 }
 
 interface getter(T : type) {
-  fn get(this : self) : T
+  fn get() : T
 }
 
 class point abi(std) {
@@ -25,11 +25,11 @@ class my_box(T : type) : getter(T) {
 }
 
 impl my_box(T : type) {
-  fn get(this : self) : T {
+  fn get() : T {
     return this.val
   }
 
-  fn set(this : mut self, v : T) {
+  mut fn set(v : T) {
     this.val = v
   }
 }
@@ -37,7 +37,7 @@ impl my_box(T : type) {
 class int_holder : has_val {
   v : i32
 
-  fn get_val(this : self) : i32 {
+  fn get_val() : i32 {
     return this.v
   }
 }
@@ -47,22 +47,22 @@ class fixed_buf(T : type, N : const usize) {
 }
 
 impl fixed_buf(T : type, N : const usize) {
-  fn count(this : self) : usize {
+  fn count() : usize {
     return N
   }
 
-  fn at(this : self, i : usize) : T {
+  fn at(i : usize) : T {
     return this.data[i]
   }
 }
 
-// 1. `any` + `if const ... is ...` (dead branches discarded before typecheck!)
+// 1. `any` + `const if ... is ...` (dead branches discarded before typecheck!)
 fn classify(a : any, b : i32) : i32 {
-  if const a is f64 {
+  const if a is f64 {
     return i32(a * 10.0) + b
-  } else if const a is number {
+  } else const if a is number {
     return i32(a + 1) + b
-  } else if const a is has_val {
+  } else const if a is has_val {
     return a.get_val() + b
   } else {
     return b
@@ -82,7 +82,7 @@ fn scale_const(N : const i32, x : i32) : i32 {
 
 // 4. Arbitrary template parameter ordering: `as a` BEFORE `a : any`, `const` & `type` mixed!
 fn mixed_order(b : as a, k : const i32, a : any, T : type, fallback : T) : T {
-  if const T is i32 {
+  const if T is i32 {
     return i32(a + b) * k
   } else {
     return fallback
@@ -90,8 +90,8 @@ fn mixed_order(b : as a, k : const i32, a : any, T : type, fallback : T) : T {
 }
 
 // 5. Generic `mut` swap
-fn swap_vals(T : type, a : mut T, b : mut T) {
-  tmp := a
+fn swap_vals(T : type, a : ref mut T, b : ref mut T) {
+  tmp : T = a
   a = b
   b = tmp
 }
@@ -128,7 +128,7 @@ export v1 {
   }
 }
 
-test "any with if const is type and interface" {
+test "any with const if is type and interface" {
   assert(classify(10, 5) == 16)
   assert(classify(2.5, 5) == 30)
   h : int_holder = {40}

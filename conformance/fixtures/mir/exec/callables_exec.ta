@@ -15,7 +15,7 @@ class arena {
   allocs : i32 = 0
   frees : i32 = 0
 
-  fn allocate(this : mut self, size : usize, align : usize) : variant(pointer, error) {
+  mut fn allocate(size : usize, align : usize) : variant(pointer, error) {
     v := this.buf.view_mut()
     base := usize(v.ptr)
     cur := base + this.offset
@@ -30,7 +30,7 @@ class arena {
     return pointer(aligned)
   }
 
-  fn free(this : mut self, ptr : pointer, size : usize, align : usize) : error {
+  mut fn free(ptr : pointer, size : usize, align : usize) : error {
     this.frees += 1
     return error(0)
   }
@@ -44,7 +44,7 @@ fn apply(f : fn(i32) : i32, x : i32) : i32 {
   return f(x)
 }
 
-fn apply_mut(f : mut fn(i32) : i32, a : i32, b : i32) : i32 {
+fn apply_mut(f : runtime mut fn(i32) : i32, a : i32, b : i32) : i32 {
   _ := f(a)
   return f(b)
 }
@@ -73,7 +73,7 @@ class adder {
 class counter {
   total : mut i32 = 0
 
-  fn operator()(x : i32) : i32 {
+  mut fn operator()(x : i32) : i32 {
     total += x
     return total
   }
@@ -82,26 +82,26 @@ class counter {
 class token {
   id : i32
 
-  dtor(this : mut self) {
+  dtor() {
     drops = drops * 10 + this.id
   }
 }
 
 interface shape {
   tag : i32
-  fn area(this : self) : i32
-  fn grow(this : mut self, k : i32)
+  fn area() : i32
+  mut fn grow(k : i32)
 }
 
 class square : shape {
   side : i32
   tag : i32
 
-  fn area(this : self) : i32 {
+  fn area() : i32 {
     return this.side * this.side
   }
 
-  fn grow(this : mut self, k : i32) {
+  mut fn grow(k : i32) {
     this.side = this.side + k
   }
 }
@@ -111,15 +111,15 @@ class rect : shape {
   h : i32
   tag : i32
 
-  fn area(this : self) : i32 {
+  fn area() : i32 {
     return this.w * this.h
   }
 
-  fn grow(this : mut self, k : i32) {
+  mut fn grow(k : i32) {
     this.w = this.w + k
   }
 
-  dtor(this : mut self) {
+  dtor() {
     drops = drops * 10 + this.tag
   }
 }
@@ -214,7 +214,7 @@ fn interfaces() : i32 {
   return 0
 }
 
-fn owned_interfaces(a : mut arena) : i32 {
+fn owned_interfaces(a : ref mut arena) : i32 {
   drops = 0
   with allocator = a {
     u : mut unique runtime shape = unique(rect, {3, 4, 6}) or return -1

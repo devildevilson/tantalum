@@ -94,29 +94,38 @@ fn replace() : void {
   }
 }
 
-fn copy_it(_1 : counted [by pointer]) : i32 {
-  let _2 : counted  // d
-  let mut _3 : counted
-  let mut _4 : void
-  let mut _5 : bool  // drop flag
+fn copy_it(_1 : counted) : i32 {
+  let mut _2 : bool  // drop flag
+  let _3 : counted  // d
+  let mut _4 : counted
+  let mut _5 : void
+  let mut _6 : bool  // drop flag
 
   bb0: {
-    storage_live(_2)
-    _4 = call counted::__copy(ref mut _3, ref _1) -> bb1
+    storage_live(_3)
+    _5 = call counted::__copy(ref mut _4, ref _1) -> bb1
   }
 
   bb1: {
-    _2 = move _3
-    _0 = copy _2.0
+    _3 = move _4
+    _0 = copy _3.0
     goto bb2
   }
 
   bb2: {
-    drop(_2) -> bb3
+    drop(_3) -> bb3
   }
 
   bb3: {
-    storage_dead(_2)
+    goto bb4
+  }
+
+  bb4: {
+    drop(_1) -> bb5
+  }
+
+  bb5: {
+    storage_dead(_3)
     return
   }
 }

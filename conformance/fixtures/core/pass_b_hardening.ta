@@ -12,7 +12,7 @@ class local_arena {
   allocs : i32 = 0
   frees : i32 = 0
 
-  fn allocate(this : mut self, size : usize, align : usize) : variant(pointer, error) {
+  mut fn allocate(size : usize, align : usize) : variant(pointer, error) {
     v := this.buf.view_mut()
     base := usize(v.ptr)
     cur := base + this.offset
@@ -27,7 +27,7 @@ class local_arena {
     return pointer(aligned)
   }
 
-  fn free(this : mut self, ptr : pointer, size : usize, align : usize) : error {
+  mut fn free(ptr : pointer, size : usize, align : usize) : error {
     this.frees += 1
     return error(0)
   }
@@ -156,14 +156,14 @@ class failing_res {
   }
 }
 
-fn inner_return_drop_err(log : mut i32) : error {
+fn inner_return_drop_err(log : ref mut i32) : error {
   errdefer log = log * 10 + 7
   defer log = log * 10 + 1
   r : failing_res = {arm := true}
   return error(0)
 }
 
-fn shadowed_defer(log : mut i32) : void {
+fn shadowed_defer(log : ref mut i32) : void {
   x : i32 = 4
   defer log = log * 10 + x
   do {
@@ -226,13 +226,13 @@ class late_derived : late_base {
 }
 
 interface named_i {
-  fn name_len(this : self) : i32
+  fn name_len() : i32
 }
 
 class late_base : named_i {
   n : i32 = 5
 
-  fn name_len(this : self) : i32 {
+  fn name_len() : i32 {
     return this.n
   }
 }
@@ -249,7 +249,7 @@ namespace geo {
   }
 
   impl vec2 {
-    fn dot(this : self, o : vec2) : i32 {
+    fn dot(o : vec2) : i32 {
       return this.x * o.x + this.y * o.y
     }
   }
@@ -276,13 +276,13 @@ fn call_unsafe_lambda() : i32 {
 // =========================================================================
 
 interface widget_i {
-  fn val(this : self) : i32
+  fn val() : i32
 }
 
 class widget_ok : widget_i {
   v : i32
 
-  fn val(this : self) : i32 {
+  fn val() : i32 {
     return this.v
   }
 
@@ -294,7 +294,7 @@ class widget_ok : widget_i {
 class widget_fail : widget_i {
   v : i32
 
-  fn val(this : self) : i32 {
+  fn val() : i32 {
     return this.v
   }
 
@@ -303,7 +303,7 @@ class widget_fail : widget_i {
   }
 }
 
-fn test_unique_runtime_ok(a : mut local_arena) : error {
+fn test_unique_runtime_ok(a : ref mut local_arena) : error {
   with allocator = a {
     u : unique runtime widget_i = unique(widget_ok, {v := 55}) or return err
     assert(u.val() == 55)
@@ -311,7 +311,7 @@ fn test_unique_runtime_ok(a : mut local_arena) : error {
   return error(0)
 }
 
-fn test_unique_expr_stmt_no_double_free(a : mut local_arena) : error {
+fn test_unique_expr_stmt_no_double_free(a : ref mut local_arena) : error {
   with allocator = a {
     u2 := unique(widget_ok, {v := 12}) or return err
     u2
@@ -320,7 +320,7 @@ fn test_unique_expr_stmt_no_double_free(a : mut local_arena) : error {
   return error(0)
 }
 
-fn test_unique_fallible_dtor(a : mut local_arena) : error {
+fn test_unique_fallible_dtor(a : ref mut local_arena) : error {
   with allocator = a {
     u : unique widget_fail = unique(widget_fail, {v := 7}) or return err
     assert(u.val() == 7)

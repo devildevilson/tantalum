@@ -40,7 +40,7 @@ sema_result analyzer::run() {
   init_builtin_types();
   init_build_config();
 
-  // 0a. Flatten top-level `if const` declarations against `ta::build`
+  // 0a. Flatten top-level `const if` declarations against `ta::build`
   cur_fn_sym_ = "__top_level__";
   if (!flatten_top_level(ast_)) return std::move(res_);
   cur_fn_sym_.clear();
@@ -632,7 +632,7 @@ bool analyzer::flatten_top_level(const module_ast &m) {
     expr_info ci = check_expr(tic.cond.get(), tid_bool_);
     if (!ok()) return false;
     if (ci.type_id != tid_bool_ || !ci.is_const_bool) {
-      fail(tic.cond->loc, "top-level 'if const' condition must be a compile-time 'bool'");
+      fail(tic.cond->loc, "top-level 'const if' condition must be a compile-time 'bool'");
       return false;
     }
     if (ci.const_bool) {
@@ -695,7 +695,10 @@ bool analyzer::register_single_static(const std::string &qual_name, const std::s
     }
     uint32_t final_tid = (exp_tid != UINT32_MAX) ? exp_tid : ii.type_id;
     const auto &ft = res_.types[final_tid];
+    const bool empty_variant = ii.type_id == tid_unit_ &&
+                               find_variant_alt(final_tid, tid_unit_) >= 0;
     bool valid_const_target =
+        empty_variant ||
         (ii.is_const_int && (is_int_type(ft.kind) || is_char_type(ft.kind) ||
                              ft.kind == sem_type_kind::enum_t || ft.kind == sem_type_kind::flags_t ||
                              ft.kind == sem_type_kind::pointer)) ||
@@ -707,6 +710,7 @@ bool analyzer::register_single_static(const std::string &qual_name, const std::s
       return false;
     }
     sv.type_id = final_tid;
+    sv.zero_init = empty_variant;
     if (ii.is_const_int) { sv.init.is_int = true; sv.init.ival = ii.const_int; }
     else if (ii.is_const_float) { sv.init.is_float = true; sv.init.fval = ii.const_float; }
     else if (ii.is_const_bool) { sv.init.is_bool = true; sv.init.bval = ii.const_bool; }

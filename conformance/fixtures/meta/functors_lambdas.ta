@@ -42,7 +42,7 @@ class scaler from fn(x : i32) : i32 {
 // Mutable stateful functor class
 class accum {
   total : mut i32 = 0
-  fn operator()(x : i32) : i32 {
+  mut fn operator()(x : i32) : i32 {
     total += x
     return total
   }
@@ -79,7 +79,7 @@ fn apply_generic(T : type, f : fn(T) : T, x : T) : T {
   return f(x)
 }
 
-fn run_mut_twice(f : mut fn(i32) : i32, a : i32, b : i32) : i32 {
+fn run_mut_twice(f : runtime mut fn(i32) : i32, a : i32, b : i32) : i32 {
   _ := f(a)
   return f(b)
 }

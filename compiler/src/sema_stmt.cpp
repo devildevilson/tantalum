@@ -94,9 +94,12 @@ bool analyzer::check_function_body(size_t fn_idx) {
         return false;
       }
     }
-    bool is_borrow = param_passed_by_ptr(p, res_.types[p.type_id], res_.functions[fn_idx].is_copy,
-                                         res_.functions[fn_idx].export_abi == "C");
-    if ((p.is_move || p.is_copy) && !check_fn_allows_drop_error(p.type_id, {})) return false;
+    bool is_borrow = param_passed_by_ptr(p, res_.functions[fn_idx]);
+    if (!is_borrow && cur_fn_is_pure_ && res_.types[p.type_id].needs_drop) {
+      fail({}, "pure function cannot own parameter '" + p.name + "' with a destructor");
+      return false;
+    }
+    if (!is_borrow && !check_fn_allows_drop_error(p.type_id, {})) return false;
     scopes_.back()[p.name] = make_var_binding(p.type_id, p.is_mut, is_borrow);
   }
 
@@ -461,8 +464,7 @@ bool analyzer::check_stmt(const stmt *s) {
                        res_.types[pt].name + ", got " + res_.types[ri.type_id].name);
           return false;
         }
-        bool by_ptr = param_passed_by_ptr(sm.params[1], res_.types[pt], false);
-        if (sm.params[1].is_mut && !sm.params[1].is_copy && !check_lvalue_mutable(s->expr2.get())) return false;
+        bool by_ptr = sm.params[1].is_this;
         if (!by_ptr && !prepare_assignment_coercion(s->expr2.get(), ri.type_id, pt)) return false;
         auto &si = res_.fn_stmt_info[cur_fn_sym_][s];
         si.is_op_assign = true;
@@ -594,7 +596,7 @@ bool analyzer::check_stmt(const stmt *s) {
       }
       if (s->is_const_if) {
         if (!ci.is_const_bool) {
-          fail(s->expr1->loc, "'if const' condition must be a compile-time bool constant");
+          fail(s->expr1->loc, "'const if' condition must be a compile-time bool constant");
           return false;
         }
         if (ci.const_bool) {
@@ -946,7 +948,7 @@ bool analyzer::check_stmt(const stmt *s) {
     }
 
     case stmt_kind::for_each: {
-      // Compile-time unrolled `for const x := tup { ... }` (supports meta lists, type-tuples & value-tuples!)
+      // Compile-time unrolled `const for x := tup { ... }` (supports meta lists, type-tuples & value-tuples!)
       if (s->is_const_for) {
         stmt_info finfo;
         std::string parent_sym = cur_fn_sym_;
@@ -960,7 +962,7 @@ bool analyzer::check_stmt(const stmt *s) {
           if (!ok()) return false;
           if (is_mseq) {
             if (s->is_mut) {
-              fail(s->loc, "'for const' over a meta sequence cannot be 'mut'");
+              fail(s->loc, "'const for' over a meta sequence cannot be 'mut'");
               return false;
             }
             std::vector<ct_meta_val> elems;
@@ -989,7 +991,7 @@ bool analyzer::check_stmt(const stmt *s) {
                 elems.push_back({ct_meta_kind::variant_meta, seq_mv.target_tid, SIZE_MAX, k, nullptr});
               }
             } else {
-              fail(s->expr1->loc, "'for const' over meta requires .fields, .methods, .params, or .variants");
+              fail(s->expr1->loc, "'const for' over meta requires .fields, .methods, .params, or .variants");
               return false;
             }
 
@@ -1021,13 +1023,13 @@ bool analyzer::check_stmt(const stmt *s) {
         uint32_t src_tid = 0;
         if (is_type_expr_arg(s->expr1.get())) {
           if (s->is_mut) {
-            fail(s->loc, "'for const' over a type tuple cannot be 'mut'");
+            fail(s->loc, "'const for' over a type tuple cannot be 'mut'");
             return false;
           }
           src_tid = resolve_expr_as_type(s->expr1.get());
           if (!ok()) return false;
           if (res_.types[src_tid].kind != sem_type_kind::tuple_t) {
-            fail(s->expr1->loc, "'for const' over type expression requires a type tuple");
+            fail(s->expr1->loc, "'const for' over type expression requires a type tuple");
             return false;
           }
           is_type_tuple = true;
@@ -1037,7 +1039,7 @@ bool analyzer::check_stmt(const stmt *s) {
           if (!ok()) return false;
           src_tid = si.type_id;
           if (res_.types[src_tid].kind != sem_type_kind::tuple_t) {
-            fail(s->expr1->loc, "'for const' requires a tuple (e.g. vaargs, args, ta::tuple(...), or {a, b, ...})");
+            fail(s->expr1->loc, "'const for' requires a tuple (e.g. vaargs, args, ta::tuple(...), or {a, b, ...})");
             return false;
           }
         }
@@ -1263,7 +1265,8 @@ bool analyzer::check_stmt(const stmt *s) {
       if (!check_lvalue_mutable(s->expr1.get())) return false;
       expr_info ai = check_expr(s->expr1.get(), UINT32_MAX);
       if (!ok()) return false;
-      const auto &at = res_.types[ai.type_id];
+      const uint32_t allocator_tid = strip_ref(ai.type_id);
+      const auto &at = res_.types[allocator_tid];
       if (at.kind != sem_type_kind::class_t) {
         fail(s->expr1->loc, "'with allocator = ...' requires a mutable class instance implementing allocate/free, got " + at.name);
         return false;
@@ -1300,7 +1303,7 @@ bool analyzer::check_stmt(const stmt *s) {
       }
       af.is_used = true;
       ff.is_used = true;
-      res_.fn_stmt_info[cur_fn_sym_][s].var_type_id = ai.type_id;
+      res_.fn_stmt_info[cur_fn_sym_][s].var_type_id = allocator_tid;
       std::string alloc_root, alloc_field;
       bool local_alloc = extract_direct_lvalue_path(s->expr1.get(), alloc_root, alloc_field) &&
                          (alloc_root == "this" || lookup_var(alloc_root) != nullptr);
@@ -1308,7 +1311,7 @@ bool analyzer::check_stmt(const stmt *s) {
         alloc_root = s->expr1->text; // a `ref mut` to an allocator
         local_alloc = true;
       }
-      with_alloc_stack_.push_back({ai.type_id, af.ret_type_id, af.elf_symbol, ff.elf_symbol,
+      with_alloc_stack_.push_back({allocator_tid, af.ret_type_id, af.elf_symbol, ff.elf_symbol,
                                    local_alloc ? alloc_root : std::string{}});
       bool r = check_block(s->body);
       with_alloc_stack_.pop_back();

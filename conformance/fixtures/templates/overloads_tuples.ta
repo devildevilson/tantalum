@@ -68,7 +68,7 @@ class defaulted_box {
 
 interface base_i {
   id : i32
-  fn rank(this : self) : i32 {
+  fn rank() : i32 {
     return this.id
   }
 }
@@ -127,7 +127,7 @@ fn make_zero_of_first(Ts : vatypes) : Ts[0] {
 
 fn sum_field_sizes(T : type) : usize {
   total : mut usize = 0
-  for const F := ta::tuple(T) {
+  const for F := ta::tuple(T) {
     total += ta::sizeof(F)
   }
   return total
@@ -218,12 +218,12 @@ test "for := and for : mut = loops plus freed 'in' identifier" {
   }
   assert(nums[0] == 3 && nums[1] == 5 && nums[2] == 7 && nums[3] == 9)
 
-  // Heterogeneous mutable tuple in-place mutation via `for const x : mut = tup`
+  // Heterogeneous mutable tuple in-place mutation via `const for x : mut = tup`
   ht : mut = {10, 2.5}
-  for const el : mut = ht {
-    if const el is i32 {
+  const for el : mut = ht {
+    const if el is i32 {
       el += 5
-    } else if const el is f64 {
+    } else const if el is f64 {
       el += 1.5
     }
   }
@@ -240,14 +240,14 @@ test "ta:: namespace, ta::sizeof, ta::typeof, ta::tuple, and tuple indexing" {
   assert(ta::alignof(f64) == usize(8))
   assert(ta::alignof(b) == usize(8))
 
-  // ta::typeof(expr) in type position & `if const ... is ...`
+  // ta::typeof(expr) in type position & `const if ... is ...`
   c : ta::typeof(a + 10) = 99
   d : ta::typeof(b) = 1.25
   assert(c == 99 && d == 1.25)
   assert(ta::sizeof(ta::typeof(b)) == usize(8))
 
   is_i32 : mut = false
-  if const ta::typeof(a + 1) is i32 {
+  const if ta::typeof(a + 1) is i32 {
     is_i32 = true
   }
   assert(is_i32)

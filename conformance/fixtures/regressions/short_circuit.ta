@@ -8,7 +8,7 @@ fn at(v : view(i32), i : usize) : i32 {
   return v[i];
 }
 
-fn bump(c : mut i32) : bool {
+fn bump(c : ref mut i32) : bool {
   c += 1;
   return true;
 }

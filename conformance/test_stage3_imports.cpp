@@ -205,12 +205,12 @@ void test_cross_library_and_module_e2e(const std::string &ta_cli,
                         " --import-exp service::v1=\"" + svc_std_exp + "\""
                         " --import-mod helpers=\"" + f_helpers + "\"").c_str()), 0);
 
-  // Inspect client.taobj metadata: must contain exactly 2 ObjImportReq entries matching service.v1.taexp!
+  // Inspect client.taobj metadata: must contain four ObjImportReq entries matching service.v1.taexp!
   std::vector<uint8_t> cobj_bytes;
   CHECK_TRUE(read_bytes(client_obj, cobj_bytes));
   ta_obj_verify_result_t ores{};
   CHECK_EQ(ta_verify_obj_bytes(cobj_bytes.data(), cobj_bytes.size(), nullptr, &ores), TA_OK);
-  CHECK_EQ(ores.meta.header.import_req_count, 2u);
+  CHECK_EQ(ores.meta.header.import_req_count, 4u);
   ta_export_view_t sview{};
   CHECK_EQ(ta_parse_export_block(exp_std_bytes.data(), exp_std_bytes.size(), &sview), TA_OK);
   for (uint32_t i = 0; i < ores.meta.header.import_req_count; ++i) {

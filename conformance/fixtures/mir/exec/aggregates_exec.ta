@@ -69,13 +69,13 @@ fn odd_ok(o : odd, seed : u8) : bool {
 }
 
 interface maker {
-  fn make(this : self, k : i32) : big
+  fn make(k : i32) : big
 }
 
 class doubler : maker {
   f : i32
 
-  fn make(this : self, k : i32) : big {
+  fn make(k : i32) : big {
     return make_big(k * this.f)
   }
 }

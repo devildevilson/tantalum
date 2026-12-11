@@ -456,7 +456,7 @@ void test_negative_pass_b_rules() {
   // 2. Escaping local view into mut view parameter rejected
   expect_compile_fail(
       "module pb_b2\n"
-      "fn leak(out : mut view(i32)) : void {\n"
+      "fn leak(out : ref mut view(i32)) : void {\n"
       "  a : array(i32, 2) = {1, 2}\n"
       "  out = a.view()\n"
       "}\n",
@@ -466,7 +466,7 @@ void test_negative_pass_b_rules() {
   expect_compile_fail(
       "module pb_b3\n"
       "class holder { v : view(i32) }\n"
-      "fn leak_field(h : mut holder) : void {\n"
+      "fn leak_field(h : ref mut holder) : void {\n"
       "  a : array(i32, 2) = {1, 2}\n"
       "  h.v = a.view()\n"
       "}\n",
@@ -566,10 +566,10 @@ void test_negative_pass_b_rules() {
   expect_compile_fail(
       "module pb_u1\n"
       "error e1\n"
-      "interface wi { fn v(this : self) : i32 }\n"
+      "interface wi { fn v() : i32 }\n"
       "class wf : wi {\n"
       "  x : i32 = 1\n"
-      "  fn v(this : self) : i32 { return this.x }\n"
+      "  fn v() : i32 { return this.x }\n"
       "  dtor : error { return e1 }\n"
       "}\n"
       "fn bad(u : move unique wf) : unique runtime wi { return move u }\n",
@@ -607,15 +607,15 @@ void test_negative_pass_b_rules() {
   // 19. Interface `unsafe fn` called outside `unsafe` rejected
   expect_compile_fail(
       "module pb_un5\n"
-      "interface raw_i { unsafe fn poke(this : self) : i32 }\n"
-      "class raw_c : raw_i { unsafe fn poke(this : self) : i32 { return 1 } }\n"
+      "interface raw_i { unsafe fn poke() : i32 }\n"
+      "class raw_c : raw_i { unsafe fn poke() : i32 { return 1 } }\n"
       "fn bad(r : runtime raw_i) : i32 { return r.poke() }\n",
       "unsafe", __LINE__);
 
   // 20. Unsafe operator overload called outside `unsafe` rejected
   expect_compile_fail(
       "module pb_un6\n"
-      "class num { v : i32; unsafe fn operator+(this : self, o : num) : num { return {this.v + o.v} } }\n"
+      "class num { v : i32; unsafe fn operator+(o : num) : num { return {this.v + o.v} } }\n"
       "fn bad(a : num, b : num) : num { return a + b }\n",
       "unsafe", __LINE__);
 
@@ -629,7 +629,7 @@ void test_negative_pass_b_rules() {
   // 22. Duplicate concrete method on same class rejected
   expect_compile_fail(
       "module pb_un8\n"
-      "class dup_c { fn m(this : self) : i32 { return 1 }; fn m(this : self) : i32 { return 2 } }\n",
+      "class dup_c { fn m() : i32 { return 1 }; fn m() : i32 { return 2 } }\n",
       "duplicate method", __LINE__);
 
   // 23. `fn_ptr` binding to function with `copy` param rejected

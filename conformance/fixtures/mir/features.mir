@@ -38,7 +38,7 @@ fn sum_view(_1 : view(i32)) : i32 {
   }
 }
 
-fn count_up(_1 : counter [by pointer]) : i32 {
+fn count_up(_1 : counter) : i32 {
   let mut _2 : i32  // s
   let mut _3 : it_state
   let mut _4 : variant(i32,void)
@@ -292,11 +292,11 @@ fn call_ptr(_1 : fn_ptr(i32):i32, _2 : i32) : i32 {
   }
 }
 
-fn add_v2(_1 : v2 [by pointer], _2 : v2 [by pointer]) : i32 {
+fn add_v2(_1 : v2, _2 : v2) : i32 {
   let mut _3 : v2
 
   bb0: {
-    _3 = call v2::operator+(ref _1, ref _2) -> bb1
+    _3 = call v2::operator+(ref _1, copy _2) -> bb1
   }
 
   bb1: {
@@ -305,7 +305,7 @@ fn add_v2(_1 : v2 [by pointer], _2 : v2 [by pointer]) : i32 {
   }
 }
 
-fn upcast(_1 : derived_t [by pointer]) : i32 {
+fn upcast(_1 : derived_t) : i32 {
 
   bb0: {
     _0 = call base_t::get_id(ref (_1 : base_t)) -> bb1
@@ -380,7 +380,7 @@ fn counter::iter(_1 : counter [by pointer]) : it_state {
   }
 }
 
-fn v2::operator+(_1 : v2 [by pointer], _2 : v2 [by pointer]) : v2 {
+fn v2::operator+(_1 : v2 [by pointer], _2 : v2) : v2 {
   let mut _3 : i32
 
   bb0: {

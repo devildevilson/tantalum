@@ -48,14 +48,14 @@ void test_negative_runtime_iface_rules() {
       "fn free(ptr : pointer, size : usize, align : usize) : error { return error(0) }\n"
       "interface shape {\n"
       "  tag : i32\n"
-      "  fn area(this : self) : i32\n"
-      "  fn scale(this : mut self, f : i32)\n"
+      "  fn area() : i32\n"
+      "  mut fn scale(f : i32)\n"
       "}\n"
       "class circle : shape {\n"
       "  tag : i32\n"
       "  r : i32\n"
-      "  fn area(this : self) : i32 { return 3 * this.r * this.r }\n"
-      "  fn scale(this : mut self, f : i32) { this.r = this.r * f }\n"
+      "  fn area() : i32 { return 3 * this.r * this.r }\n"
+      "  mut fn scale(f : i32) { this.r = this.r * f }\n"
       "}\n"
       "class unrelated { x : i32 }\n";
 
@@ -71,7 +71,7 @@ void test_negative_runtime_iface_rules() {
     CHECK_TRUE(r.error.find("immutable") != std::string::npos);
   }
 
-  // 2. Calling `this : mut self` method through immutable `runtime shape` rejected
+  // 2. Calling a `mut fn` method through immutable `runtime shape` rejected
   {
     auto r = ta_comp::compile_source(
         "module rneg2\n" + prelude +
@@ -119,8 +119,8 @@ void test_negative_runtime_iface_rules() {
         "module rneg6\n" + prelude +
         "class bad_shape : shape {\n"
         "  tag : i32\n"
-        "  fn area(this : self) : i32 { return 0 }\n"
-        "  fn scale(this : mut self, f : i32) {}\n"
+        "  fn area() : i32 { return 0 }\n"
+        "  mut fn scale(f : i32) {}\n"
         "  dtor() : error { return error(0) }\n"
         "}\n"
         "fn f() : variant(unique runtime shape, error) {\n"

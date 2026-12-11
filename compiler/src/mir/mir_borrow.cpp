@@ -93,14 +93,16 @@ struct pending_access {
 struct value {
   std::vector<uint32_t> origins;
   std::vector<uint32_t> down; // through a shared reborrow: mutable loans arrive shared
+  std::vector<uint32_t> allocators;
   std::vector<uint32_t> loans;
 
   void add(const value &o) {
     origins.insert(origins.end(), o.origins.begin(), o.origins.end());
     down.insert(down.end(), o.down.begin(), o.down.end());
+    allocators.insert(allocators.end(), o.allocators.begin(), o.allocators.end());
     loans.insert(loans.end(), o.loans.begin(), o.loans.end());
   }
-  bool empty() const { return origins.empty() && down.empty() && loans.empty(); }
+  bool empty() const { return origins.empty() && down.empty() && allocators.empty() && loans.empty(); }
 };
 
 // Places of a body, normalized.
@@ -415,6 +417,9 @@ private:
       t.twin = id + 1;
       f_.loans.push_back(std::move(t));
       f_.loans[id].twin = id + 1;
+      if (allocator_type(place_type(b_, sema_, p))) {
+        f_.loans[id].lease = new_loan(p, loan_kind::lease, pt, loc);
+      }
     }
     return id;
   }
@@ -516,6 +521,7 @@ private:
       if (from != uo || !dst.is_plain_local()) f_.subset_base.push_back({from, uo, pt});
     }
     for (uint32_t from : v.down) f_.subset_shared.push_back({from, uo, pt});
+    for (uint32_t from : v.allocators) f_.subset_lease.push_back({from, uo, pt});
     for (uint32_t l : v.loans) f_.loan_issued_at.push_back({uo, l, pt});
   }
 
@@ -720,20 +726,16 @@ private:
           uint32_t pty = UINT32_MAX;
           if (fn && i < fn->params.size()) {
             const auto &p = fn->params[i];
-            by_ptr = param_passed_by_ptr(p, sema_.types[p.type_id], fn->is_copy, fn->export_abi == "C");
+            by_ptr = param_passed_by_ptr(p, *fn);
             is_mut = p.is_mut;
             pty = p.type_id;
           } else if (t.ck == callee_kind::virtual_ && t.iface < sema_.ifaces.size() &&
                      t.method < sema_.ifaces[t.iface].methods.size()) {
             const auto &m = sema_.ifaces[t.iface].methods[t.method];
-            if (i < m.param_types.size()) {
-              by_ptr = iface_param_passed_by_ptr(m.param_is_mut[i], m.param_is_copy[i], m.param_is_move[i],
-                                                 sema_.types[m.param_types[i]]);
-              is_mut = m.param_is_mut[i];
-              pty = m.param_types[i];
-            }
+            if (i < m.param_types.size()) pty = m.param_types[i];
           } else if (t.ck == callee_kind::fn_ptr) {
-            by_ptr = i < t.type_args.size() && t.type_args[i] == 1;
+            const auto &fp = sema_.types[operand_type(b_, sema_, t.callee)];
+            if (i < fp.fn_ptr_params.size()) pty = fp.fn_ptr_params[i];
           } else if (swap_intrinsic) {
             by_ptr = true;
             is_mut = true;
@@ -807,7 +809,14 @@ private:
             if (t.args[i].kind == operand_kind::constant) continue;
             const uint32_t aty = place_type(b_, sema_, t.args[i].p);
             if (!by_ptr_arg[i]) {
-              if (!holds_refs(sema_, aty)) all.add(per[i]);
+              const auto &arg_type = sema_.types[aty];
+              if (arg_type.kind == sem_type_kind::ref_t && arg_type.is_mut_ref &&
+                  allocator_type(arg_type.elem_type_id) && t.args[i].p.base == base_kind::local) {
+                int32_t o = origin(t.args[i].p.index);
+                if (o >= 0) all.allocators.push_back(static_cast<uint32_t>(o));
+              } else if (!holds_refs(sema_, aty)) {
+                all.add(per[i]);
+              }
               continue;
             }
             const bool allocator = (t.ck == callee_kind::intrinsic && !swap_intrinsic) || allocator_type(aty);
@@ -911,7 +920,7 @@ private:
   std::vector<bitset> live_in_, live_out_;
   std::vector<bitset> use_, def_;
   std::vector<std::vector<const borrow_facts::issue *>> issue_;
-  std::vector<std::vector<const borrow_facts::subset *>> subset_, subset_shared_;
+  std::vector<std::vector<const borrow_facts::subset *>> subset_, subset_shared_, subset_lease_;
   std::vector<std::vector<const borrow_facts::store *>> store_;
   std::vector<std::vector<const borrow_facts::store_loan *>> store_loan_;
   std::vector<std::vector<const borrow_facts::origin_at *>> escape_;
@@ -938,6 +947,7 @@ private:
     issue_.assign(np_, {});
     subset_.assign(np_, {});
     subset_shared_.assign(np_, {});
+    subset_lease_.assign(np_, {});
     store_.assign(np_, {});
     store_loan_.assign(np_, {});
     escape_.assign(np_, {});
@@ -949,6 +959,7 @@ private:
     for (const auto &x : f_.loan_issued_at) issue_[x.point].push_back(&x);
     for (const auto &x : f_.subset_base) subset_[x.point].push_back(&x);
     for (const auto &x : f_.subset_shared) subset_shared_[x.point].push_back(&x);
+    for (const auto &x : f_.subset_lease) subset_lease_[x.point].push_back(&x);
     for (const auto &x : f_.store_through) store_[x.point].push_back(&x);
     for (const auto &x : f_.store_loan_through) store_loan_[x.point].push_back(&x);
     for (const auto &x : f_.escape) escape_[x.point].push_back(&x);
@@ -1224,6 +1235,12 @@ private:
     for (const auto *x : subset_shared_[p]) {
       for (uint32_t l = 0; l < nl_; ++l) {
         if (st.test(bit(x->from, l))) add.push_back({x->to, f_.loans[l].twin});
+      }
+    }
+    for (const auto *x : subset_lease_[p]) {
+      for (uint32_t l = 0; l < nl_; ++l) {
+        uint32_t lease = f_.loans[l].lease;
+        if (lease != UINT32_MAX && st.test(bit(x->from, l))) add.push_back({x->to, lease});
       }
     }
     // A write through a pointer goes into the locals its mutable loans borrow; into the caller's

@@ -17,11 +17,11 @@ class triangle : geom::shape {
   base : i32
   height : i32
 
-  fn area(this : self) : i32 {
+  fn area() : i32 {
     return (this.base * this.height) / 2
   }
 
-  fn scale(this : mut self, factor : i32) {
+  mut fn scale(factor : i32) {
     this.base = this.base * factor
     this.height = this.height * factor
   }
@@ -30,7 +30,7 @@ class triangle : geom::shape {
 // Single-inheritance child interface extending imported `geom::shape`
 interface labeled_shape : geom::shape {
   label : i32
-  fn get_label(this : self) : i32
+  fn get_label() : i32
 }
 
 class box_labeled : labeled_shape {
@@ -38,15 +38,15 @@ class box_labeled : labeled_shape {
   side : i32
   label : i32
 
-  fn area(this : self) : i32 {
+  fn area() : i32 {
     return this.side * this.side
   }
 
-  fn scale(this : mut self, factor : i32) {
+  mut fn scale(factor : i32) {
     this.side = this.side * factor
   }
 
-  fn get_label(this : self) : i32 {
+  fn get_label() : i32 {
     return this.label
   }
 }
@@ -57,7 +57,7 @@ class local_arena {
   alloc_count : u64
   free_count : u64
 
-  fn allocate(this : mut self, size : usize, align : usize) : variant(pointer, error) {
+  mut fn allocate(size : usize, align : usize) : variant(pointer, error) {
     v := this.buf.view_mut()
     base := usize(v.ptr)
     cur := base + this.offset
@@ -72,7 +72,7 @@ class local_arena {
     return pointer(aligned)
   }
 
-  fn free(this : mut self, ptr : pointer, size : usize, align : usize) : error {
+  mut fn free(ptr : pointer, size : usize, align : usize) : error {
     this.free_count = this.free_count + 1
     return error(0)
   }
@@ -189,7 +189,7 @@ export v1 abi(std) {
   }
 }
 
-fn do_make_in_arena(ar : mut local_arena, b : i32, h : i32) : variant(unique runtime geom::shape, error) {
+fn do_make_in_arena(ar : ref mut local_arena, b : i32, h : i32) : variant(unique runtime geom::shape, error) {
   with allocator = ar {
     u := unique(triangle, {0, 8, b, h})
     if u is unique triangle {

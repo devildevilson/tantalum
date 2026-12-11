@@ -46,13 +46,13 @@ export v1 {
     return s
   }
 
-  fn impure_inc(x : mut i32) {
+  fn impure_inc(x : ref mut i32) {
     x += 1
   }
 }
 
 interface measurable {
-  pure fn score(this : self) : i32
+  pure fn score() : i32
 }
 
 class vec2 : measurable {

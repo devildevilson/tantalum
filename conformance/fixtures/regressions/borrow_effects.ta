@@ -10,10 +10,10 @@ class vholder { v : view(i32) }
 
 class vbox {
   v : view(i32)
-  fn set(this : mut self, w : view(i32)) { this.v = w }
+  mut fn set(w : view(i32)) { this.v = w }
 }
 
-fn setv(h : mut vholder, w : view(i32)) { h.v = w }
+fn setv(h : ref mut vholder, w : view(i32)) { h.v = w }
 
 fn read_store() : i32 {
   arr : array(i32, 3) = {7, 8, 9}
@@ -68,27 +68,27 @@ class res {
 class arena {
   buf : array(u8, 256) = {}
   off : usize = 0
-  fn allocate(this : mut self, size : usize, align : usize) : variant(pointer, error) {
+  mut fn allocate(size : usize, align : usize) : variant(pointer, error) {
     v := this.buf.view_mut()
     base := usize(v.ptr)
     a := (base + this.off + align - 1) & (usize(0) - align)
     this.off = (a - base) + size
     return pointer(a)
   }
-  fn free(this : mut self, ptr : pointer, size : usize, align : usize) : error {
+  mut fn free(ptr : pointer, size : usize, align : usize) : error {
     frees += 1
     return error(0)
   }
 }
 
 // The caller's arena outlives the result.
-fn make_in(a : mut arena, x : i32) : variant(unique res, error) {
+fn make_in(a : ref mut arena, x : i32) : variant(unique res, error) {
   with allocator = a {
     return unique(res, {v := x})
   }
 }
 
-fn forward(a : mut arena) : variant(unique res, error) {
+fn forward(a : ref mut arena) : variant(unique res, error) {
   u := make_in(a, 3)
   return move u
 }

@@ -260,6 +260,7 @@ expr_info analyzer::check_expr(const expr *e, uint32_t expected_tid) {
       }
       auto *vb = lookup_var(e->text);
       if (vb) {
+        if (expected_tid != UINT32_MAX && !check_narrowed_mut_ref(e, expected_tid)) return ei;
         ei.type_id = vb->type_id;
         ei.is_const_int = vb->is_const_int;
         ei.const_int = vb->const_int;
@@ -526,6 +527,10 @@ expr_info analyzer::check_expr(const expr *e, uint32_t expected_tid) {
     case expr_kind::type_ctor: {
       uint32_t target_tid = resolve_type(e->target_type.get(), cur_owner_class_);
       if (!ok()) return ei;
+      if (target_tid == tid_unit_ && e->elems.empty()) {
+        ei.type_id = tid_unit_;
+        return record_expr(e, ei);
+      }
       if (res_.types[target_tid].kind == sem_type_kind::flags_t) {
         if (!e->elems.empty()) {
           fail(e->loc, "flags(E){} only supports empty default construction (use '|' to combine flags)");
@@ -667,6 +672,17 @@ expr_info analyzer::check_expr(const expr *e, uint32_t expected_tid) {
         return record_expr(e, ei);
       }
 
+      if (e->elems.empty() && expected_tid != UINT32_MAX &&
+          res_.types[expected_tid].kind == sem_type_kind::variant_t) {
+        if (find_variant_alt(expected_tid, tid_unit_) < 0) {
+          fail(e->loc, "cannot default-construct a variant without a void alternative; specify an alternative explicitly");
+          return ei;
+        }
+        ei.type_id = tid_unit_;
+        ei.is_tuple_ctor = true;
+        return record_expr(e, ei);
+      }
+
       // Class construction (including direct `variant(C, error) = {...}` for fallible ctor!)
       uint32_t target_cls = UINT32_MAX;
       if (expected_tid != UINT32_MAX && res_.types[expected_tid].kind == sem_type_kind::class_t) {
@@ -691,11 +707,9 @@ expr_info analyzer::check_expr(const expr *e, uint32_t expected_tid) {
           fail(e->loc, "cannot default-construct non-null reference type '" + res_.types[expected_tid].name + "'");
           return ei;
         }
-        if (res_.types[expected_tid].kind == sem_type_kind::variant_t &&
-            find_variant_alt(expected_tid, tid_unit_) >= 0) {
-          ei.type_id = tid_unit_;
-          ei.is_tuple_ctor = true;
-          return record_expr(e, ei);
+        if (!res_.types[expected_tid].can_default_construct) {
+          fail(e->loc, "type '" + res_.types[expected_tid].name + "' has no default constructor");
+          return ei;
         }
         ei.type_id = expected_tid;
         ei.is_tuple_ctor = true;
@@ -1127,8 +1141,7 @@ expr_info analyzer::check_expr(const expr *e, uint32_t expected_tid) {
                          res_.types[pt].name + ", got " + res_.types[ri.type_id].name);
             return ei;
           }
-          bool by_ptr = param_passed_by_ptr(sm.params[1], res_.types[pt], false);
-          if (sm.params[1].is_mut && !sm.params[1].is_copy && !check_lvalue_mutable(e->rhs.get())) return ei;
+          bool by_ptr = sm.params[1].is_this;
           if (!by_ptr && !prepare_assignment_coercion(e->rhs.get(), ri.type_id, pt)) return ei;
           ei.type_id = sm.ret_type_id;
           ei.is_op_overload = true;
@@ -1455,8 +1468,7 @@ expr_info analyzer::check_expr(const expr *e, uint32_t expected_tid) {
                             res_.types[kt].name + ", got " + res_.types[ki.type_id].name);
           return ei;
         }
-        bool by_ptr = param_passed_by_ptr(sm.params[1], res_.types[kt], false);
-        if (sm.params[1].is_mut && !sm.params[1].is_copy && !check_lvalue_mutable(e->rhs.get())) return ei;
+        bool by_ptr = sm.params[1].is_this;
         if (!by_ptr && !prepare_assignment_coercion(e->rhs.get(), ki.type_id, kt)) return ei;
         ei.type_id = sm.ret_type_id;
         ei.is_op_overload = true;
@@ -1741,7 +1753,7 @@ expr_info analyzer::check_expr(const expr *e, uint32_t expected_tid) {
               }
               expr_info oi = check_expr(e->elems[0].get(), UINT32_MAX);
               if (!ok()) return ei;
-              if (oi.type_id != fmv.target_tid) {
+              if (strip_ref(oi.type_id) != fmv.target_tid) {
                 fail(e->elems[0]->loc, "meta field .get(obj) type mismatch: expected " +
                                        ct.name + ", got " + res_.types[oi.type_id].name);
                 return ei;
@@ -1773,7 +1785,7 @@ expr_info analyzer::check_expr(const expr *e, uint32_t expected_tid) {
               if (!check_lvalue_mutable(e->elems[0].get())) return ei;
               expr_info oi = check_expr(e->elems[0].get(), UINT32_MAX);
               if (!ok()) return ei;
-              if (oi.type_id != fmv.target_tid) {
+              if (strip_ref(oi.type_id) != fmv.target_tid) {
                 fail(e->elems[0]->loc, "meta field .set(obj, val) receiver type mismatch: expected " +
                                        ct.name + ", got " + res_.types[oi.type_id].name);
                 return ei;
@@ -1939,22 +1951,15 @@ expr_info analyzer::check_expr(const expr *e, uint32_t expected_tid) {
           }
           for (size_t i = 0; i < e->elems.size(); ++i) {
             uint32_t pt = m.param_types[i];
-            bool pmut = (i < m.param_is_mut.size()) && m.param_is_mut[i];
-            bool pcop = (i < m.param_is_copy.size()) && m.param_is_copy[i];
-            bool pmov = (i < m.param_is_move.size()) && m.param_is_move[i];
             expr_info ai = check_expr(e->elems[i].get(), pt);
             if (!ok()) return ei;
             if (!types_assignable(ai.type_id, pt)) {
               fail(e->elems[i]->loc, "argument type mismatch calling '" + ifc.name + "::" + mname + "'");
               return ei;
             }
-            if (pmut && !pcop && !check_lvalue_mutable(e->elems[i].get())) return ei;
-            bool by_ptr = iface_param_passed_by_ptr(pmut, pcop, pmov, res_.types[pt]);
-            if (!by_ptr) {
-              if (!prepare_assignment_coercion(e->elems[i].get(), ai.type_id, pt)) return ei;
-            }
+            if (!prepare_assignment_coercion(e->elems[i].get(), ai.type_id, pt)) return ei;
             ei.runtime_arg_indices.push_back(static_cast<uint32_t>(i));
-            ei.runtime_arg_is_mut.push_back(by_ptr);
+            ei.runtime_arg_is_mut.push_back(false);
           }
           ei.type_id = m.ret_type;
           ei.is_method_call = true;
@@ -1967,6 +1972,27 @@ expr_info analyzer::check_expr(const expr *e, uint32_t expected_tid) {
         // 1c. Smart pointer built-in methods & auto-deref method calls on `unique T` / `shared T`
         if (ot.kind == sem_type_kind::unique_t || ot.kind == sem_type_kind::shared_t) {
           uint32_t elem_tid = ot.elem_type_id;
+          if (mname == "borrow" || mname == "borrow_mut") {
+            const expr *owner = e->lhs->lhs.get();
+            const bool exclusive = mname == "borrow_mut";
+            if (!e->elems.empty()) {
+              fail(e->loc, "." + mname + "() takes no arguments");
+              return ei;
+            }
+            if (!is_addressable_lvalue(owner)) {
+              fail(e->loc, "cannot borrow the payload of a temporary owner");
+              return ei;
+            }
+            if (exclusive && ot.kind != sem_type_kind::unique_t) {
+              fail(e->loc, ".borrow_mut() requires a unique owner");
+              return ei;
+            }
+            if (exclusive && !check_lvalue_mutable(owner)) return ei;
+            ei.type_id = intern_ref_type(elem_tid, exclusive);
+            ei.builtin = expr_builtin_op::smart_borrow;
+            ei.target_elem_tid = elem_tid;
+            return record_expr(e, ei);
+          }
           if (mname == "get") {
             if (!e->elems.empty()) {
               fail(e->loc, ".get() takes no arguments");
@@ -2046,8 +2072,7 @@ expr_info analyzer::check_expr(const expr *e, uint32_t expected_tid) {
               fail(e->elems[i]->loc, "argument type mismatch calling '" + mkey + "'");
               return ei;
             }
-            if (sm.params[i + 1].is_mut && !sm.params[i + 1].is_copy && !check_lvalue_mutable(e->elems[i].get())) return ei;
-            bool by_ptr = param_passed_by_ptr(sm.params[i + 1], res_.types[pt], sm.is_copy);
+            bool by_ptr = param_passed_by_ptr(sm.params[i + 1], sm);
             if (!by_ptr) {
               if (!prepare_assignment_coercion(e->elems[i].get(), ai.type_id, pt)) return ei;
             }
@@ -2120,27 +2145,26 @@ expr_info analyzer::check_expr(const expr *e, uint32_t expected_tid) {
         std::vector<call_arg_source> call_srcs;
         for (size_t i = 0; i < n_params; ++i) {
           uint32_t pt = sm.params[i + 1].type_id;
-          bool pmut = sm.params[i + 1].is_mut && !sm.params[i + 1].is_copy;
           bool want_rm = (res_.types[pt].kind == sem_type_kind::ref_t && res_.types[pt].is_mut_ref);
-          bool by_ptr = param_passed_by_ptr(sm.params[i + 1], res_.types[pt], sm.is_copy);
+          bool by_ptr = param_passed_by_ptr(sm.params[i + 1], sm);
           bool is_exp_def = (i < eargs.size() && !eargs[i].is_spread &&
                        eargs[i].ast_expr && eargs[i].ast_expr->kind == expr_kind::default_arg_expr);
-    if (is_exp_def) used_default = true;
-    if (i < eargs.size() && !is_exp_def) {
+          if (is_exp_def) used_default = true;
+          if (i < eargs.size() && !is_exp_def) {
             const auto &ea = eargs[i];
             if (ea.is_spread) {
               if (!types_assignable(ea.spread_tid, pt)) {
                 fail(ea.ast_expr->loc, "argument type mismatch calling '" + mkey + "'");
                 return ei;
               }
-              if ((pmut || want_rm) && !check_lvalue_mutable(ea.ast_expr)) return ei;
+              if (!by_ptr && !check_spread_argument(ea, pt)) return ei;
               call_srcs.push_back({call_arg_source::kind_t::spread_field, ea.elem_idx, ea.spread_field,
                                    ea.spread_tid, nullptr, by_ptr});
               ei.runtime_arg_indices.push_back(ea.elem_idx);
               ei.runtime_arg_is_mut.push_back(by_ptr);
             } else {
               bool prev_mlc = in_mut_lvalue_ctx_;
-              if (pmut || want_rm) in_mut_lvalue_ctx_ = true;
+              if (want_rm) in_mut_lvalue_ctx_ = true;
               expr_info ai = check_expr(ea.ast_expr, pt);
               in_mut_lvalue_ctx_ = prev_mlc;
               if (!ok()) return ei;
@@ -2148,12 +2172,11 @@ expr_info analyzer::check_expr(const expr *e, uint32_t expected_tid) {
                 fail(ea.ast_expr->loc, "argument type mismatch calling '" + mkey + "'");
                 return ei;
               }
-              if (pmut && !check_lvalue_mutable(ea.ast_expr)) return ei;
               if (!by_ptr) {
                 if (!prepare_assignment_coercion(ea.ast_expr, ai.type_id, pt)) return ei;
               }
               meffects.push_back({ea.ast_expr, pt,
-                                  pmut || want_rm ||
+                                  want_rm ||
                                       (res_.types[pt].kind == sem_type_kind::view_t && res_.types[pt].is_mut_view)});
               call_srcs.push_back({call_arg_source::kind_t::expr_arg, ea.elem_idx, 0,
                                    ai.type_id, nullptr, by_ptr});

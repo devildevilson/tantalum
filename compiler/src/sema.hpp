@@ -251,6 +251,7 @@ enum class expr_builtin_op {
   make_unique,        // unique(T, init)
   make_shared,        // shared(T, init)
   smart_get,          // u.get() / s.get()
+  smart_borrow,       // u.borrow() / s.borrow() / u.borrow_mut()
   shared_clone,       // s.clone()
   shared_strong_count,// s.strong_count()
   sizeof_op,
@@ -446,7 +447,7 @@ struct stmt_info {
   bool is_op_assign = false;
   std::string op_assign_sym;
   bool op_assign_rhs_by_ptr = false;
-  // `for x in ...` and `for const x in ...`
+  // `for x in ...` and `const for x in ...`
   uint32_t iter_src_tid = 0;
   uint32_t iter_elem_tid = 0;
   bool is_iter_for = false;
@@ -512,23 +513,10 @@ bool is_char_type(sem_type_kind k);
 bool is_float_type(sem_type_kind k);
 bool is_numeric_type(sem_type_kind k);
 
-inline bool param_passed_by_ptr(const sem_param &p, const sem_type &pt, bool fn_is_copy,
-                                bool is_c_abi = false) {
-  if (p.is_this) return true;
-  if (p.is_copy || p.is_move) return false;
-  if (p.is_mut || fn_is_copy) return true;
-  if (is_c_abi) return false; // SysV AMD64 C ABI passes immutable structs by C value
-  if (pt.is_move_only) return true;
-  if (pt.kind == sem_type_kind::class_t && !pt.is_fn_functor) return true;
-  return false;
-}
-
-inline bool iface_param_passed_by_ptr(bool is_mut, bool is_copy, bool is_move, const sem_type &pt) {
-  if (is_copy || is_move) return false;
-  if (is_mut) return true;
-  if (pt.is_move_only) return true;
-  if (pt.kind == sem_type_kind::class_t && !pt.is_fn_functor) return true;
-  return false;
+inline bool param_passed_by_ptr(const sem_param &p, const sem_fn &fn) {
+  // An explicit ref is a pointer-valued parameter. Only receivers and
+  // the source object of a lifecycle hook are represented as indirect places.
+  return p.is_this || ((fn.is_copy || fn.is_move || fn.is_swap) && !p.is_copy && !p.is_move);
 }
 
 sema_result analyze_module(const module_ast &ast, bool include_tests, const sema_context &ctx = {});

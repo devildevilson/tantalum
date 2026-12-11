@@ -16,7 +16,7 @@ class arena {
   allocs : i32 = 0
   frees : i32 = 0
 
-  fn allocate(this : mut self, size : usize, align : usize) : variant(pointer, error) {
+  mut fn allocate(size : usize, align : usize) : variant(pointer, error) {
     v := this.buf.view_mut()
     base := usize(v.ptr)
     cur := base + this.offset
@@ -31,7 +31,7 @@ class arena {
     return pointer(aligned)
   }
 
-  fn free(this : mut self, ptr : pointer, size : usize, align : usize) : error {
+  mut fn free(ptr : pointer, size : usize, align : usize) : error {
     this.frees += 1
     return error(0)
   }
@@ -41,11 +41,11 @@ class point {
   x : i32
   y : i32
 
-  fn sum(this : self) : i32 {
+  fn sum() : i32 {
     return this.x + this.y
   }
 
-  fn scale(this : mut self, k : i32) {
+  mut fn scale(k : i32) {
     this.x = this.x * k
     this.y = this.y * k
   }
@@ -54,16 +54,16 @@ class point {
 class noisy {
   id : i32
 
-  dtor(this : mut self) {
+  dtor() {
     drops = drops * 10 + this.id
   }
 }
 
-fn read_unique(u : unique point) : i32 {
+fn read_unique(u : ref unique point) : i32 {
   return u.x * 10 + u.y
 }
 
-fn make_scaled(a : mut arena, x : i32, y : i32, k : i32) : variant(unique point, error) {
+fn make_scaled(a : ref mut arena, x : i32, y : i32, k : i32) : variant(unique point, error) {
   with allocator = a {
     r : mut = unique(point, {x, y})
     if r is unique point {
@@ -75,7 +75,7 @@ fn make_scaled(a : mut arena, x : i32, y : i32, k : i32) : variant(unique point,
   }
 }
 
-fn uniques(a : mut arena) : i32 {
+fn uniques(a : ref mut arena) : i32 {
   with allocator = a {
     u : mut unique point = unique(point, {3, 4}) or return -1
     if u.sum() != 7 { return -2 }
@@ -91,7 +91,7 @@ fn uniques(a : mut arena) : i32 {
   return 0
 }
 
-fn shareds(a : mut arena) : i32 {
+fn shareds(a : ref mut arena) : i32 {
   with allocator = a {
     s := shared(point, {1, 2}) or return -1
     if s.strong_count() != u64(1) { return -2 }
@@ -104,7 +104,7 @@ fn shareds(a : mut arena) : i32 {
   }
 }
 
-fn drops_payload(a : mut arena) : i32 {
+fn drops_payload(a : ref mut arena) : i32 {
   with allocator = a {
     do {
       u := unique(noisy, {1}) or return -1
@@ -115,7 +115,7 @@ fn drops_payload(a : mut arena) : i32 {
   return drops
 }
 
-fn out_of_memory(a : mut arena) : i32 {
+fn out_of_memory(a : ref mut arena) : i32 {
   a.limit = a.offset
   with allocator = a {
     r := unique(noisy, {7})
@@ -149,4 +149,40 @@ test "payload destructors and out of memory" {
   drops = 0
   assert(out_of_memory(a) == 7)
   assert(a.allocs == 2)
+}
+
+fn borrow_point(u : ref unique point) : ref point {
+  return u.borrow()
+}
+
+fn borrow_from_owners(a : ref mut arena, nested : ref mut arena) : i32 {
+  with allocator = a
+  u : mut unique point = unique(point, {2, 3}) or return -1
+  r : ref point = u.borrow()
+  if r.sum() != 5 || borrow_point(u).sum() != 5 { return -2 }
+
+  w : ref mut point = u.borrow_mut()
+  w.scale(2)
+  if w.sum() != 10 { return -3 }
+
+  do {
+    with allocator = nested
+    s := shared(point, {7, 11}) or return -4
+    optional : variant(ref point, void) = s.borrow()
+    borrowed := optional or return -5
+    if borrowed.sum() != 18 || s.strong_count() != u64(1) { return -6 }
+  }
+
+  v := move u
+  with allocator = nested
+  s := shared(point, {1, 3}) or return -7
+  return v.sum() + s.borrow().sum()
+}
+
+test "explicit borrows and with bindings to the end of the block" {
+  a : mut arena = {}
+  b : mut arena = {}
+  assert(borrow_from_owners(a, b) == 14)
+  assert(a.allocs == 1 && a.frees == 1)
+  assert(b.allocs == 2 && b.frees == 2)
 }

@@ -14,7 +14,7 @@ class pad5 { x : i32 = 0 }
 class pad6 { x : i32 = 0 }
 class pad7 { x : i32 = 0 }
 class fx { k : i32 = 0
-  fn operator()(this : self, n : usize) : usize { return n } }
+  fn operator()(n : usize) : usize { return n } }
 fn f() : usize {
   c : fx = {}
   return c(ta::sizeof({u8, u16, u64, i8}))

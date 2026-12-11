@@ -4,7 +4,7 @@ class cell {
   v : i32
   w : i32 = 1
 
-  fn slot(this : mut self, second : bool) : ref mut i32 {
+  mut fn slot(second : bool) : ref mut i32 {
     if second {
       return this.w;
     }
@@ -29,6 +29,6 @@ fn locals() : i32 {
   return x + rr;
 }
 
-fn write_through_call(c : mut cell) {
+fn write_through_call(c : ref mut cell) {
   c.slot(false) = 5;
 }

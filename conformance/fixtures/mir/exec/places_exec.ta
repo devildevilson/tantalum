@@ -5,16 +5,16 @@ class point {
   x : i32 = 0
   y : i32 = 0
 
-  fn sum(this : self) : i32 {
+  fn sum() : i32 {
     return this.x + y;
   }
 
-  fn shift(this : mut self, d : i32) {
+  mut fn shift(d : i32) {
     this.x += d;
     y = y * 2;
   }
 
-  fn scaled(this : self, k : i32) : {i32, i32} {
+  fn scaled(k : i32) : {i32, i32} {
     return {x * k, this.y * k};
   }
 }
@@ -29,7 +29,7 @@ class base_t {
   v : i64 = 0
   small : u8 = u8(0)
 
-  fn assign_from(this : mut self, o : self) {
+  mut fn assign_from(o : self) {
     this = o;
   }
 }
@@ -38,12 +38,12 @@ class derived_t : base_t {
   extra : u8 = u8(0)
 }
 
-fn moved(p : mut point, d : i32) : i32 {
+fn moved(p : ref mut point, d : i32) : i32 {
   p.shift(d);
   return p.sum();
 }
 
-fn stretch(s : mut segment) {
+fn stretch(s : ref mut segment) {
   s.b.shift(5);
   s.a.x -= 1;
   s.tag += u8(1);
@@ -68,7 +68,7 @@ fn pick(a : array(i32, 4), i : usize) : i32 {
   return a[i];
 }
 
-fn fill(a : mut array(i32, 4), v : i32) {
+fn fill(a : ref mut array(i32, 4), v : i32) {
   for i := usize(0)..a.len {
     a[i] = v + i32(i);
   }
@@ -108,12 +108,12 @@ fn grid_sum() : i32 {
   return s;
 }
 
-fn index_fixed_before_call(a : mut array(i32, 4)) : i32 {
+fn index_fixed_before_call(a : ref mut array(i32, 4)) : i32 {
   i : mut = usize(1);
   return a[i] + bump_index(i);
 }
 
-fn bump_index(i : mut usize) : i32 {
+fn bump_index(i : ref mut usize) : i32 {
   i += usize(1);
   return 100;
 }

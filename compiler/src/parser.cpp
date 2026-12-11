@@ -158,7 +158,7 @@ private:
       fn_decl f = parse_fn("", ns_pfx, exp_blk, exp_abi, false);
       f.is_unsafe = true;
       if (ok()) mod.functions.push_back(std::move(f));
-    } else if (check(token_kind::kw_if)) {
+    } else if (check(token_kind::kw_const) && peek(1).kind == token_kind::kw_if) {
       parse_top_if_const(mod, ns_pfx, exp_blk, exp_abi);
     } else if (check(token_kind::kw_fn)) {
       fn_decl f = parse_fn("", ns_pfx, exp_blk, exp_abi, false);
@@ -185,26 +185,26 @@ private:
                           const std::string &exp_blk, const std::string &exp_abi) {
     module_ast::top_if_const tic;
     tic.loc = cur().loc;
+    advance(); // 'const'
     advance(); // 'if'
-    if (!expect(token_kind::kw_const, "top-level 'if' must be 'if const'")) return;
     bool prev_bc = allow_brace_ctor_;
     allow_brace_ctor_ = false;
     tic.cond = parse_expr();
     allow_brace_ctor_ = prev_bc;
-    if (!expect(token_kind::lbrace, "expected '{' opening top-level if const")) return;
+    if (!expect(token_kind::lbrace, "expected '{' opening top-level const if")) return;
     tic.then_mod = std::make_unique<module_ast>();
     skip_semis();
     while (ok() && !check(token_kind::rbrace) && !check(token_kind::eof)) {
       parse_top_level(*tic.then_mod, ns_pfx, exp_blk, exp_abi);
       skip_semis();
     }
-    if (!expect(token_kind::rbrace, "expected '}' closing top-level if const")) return;
+    if (!expect(token_kind::rbrace, "expected '}' closing top-level const if")) return;
 
     size_t saved = pos_;
     skip_semis();
     if (match(token_kind::kw_else)) {
       tic.else_mod = std::make_unique<module_ast>();
-      if (check(token_kind::kw_if)) {
+      if (check(token_kind::kw_const) && peek(1).kind == token_kind::kw_if) {
         parse_top_if_const(*tic.else_mod, ns_pfx, exp_blk, exp_abi);
       } else {
         if (!expect(token_kind::lbrace, "expected '{' opening top-level else")) return;
@@ -458,12 +458,14 @@ private:
         fn_decl m = parse_fn(d.name, "", "", "", false);
         m.is_pure = true;
         if (ok()) d.methods.push_back(std::move(m));
-      } else if (check(token_kind::kw_unsafe) && peek(1).kind == token_kind::kw_fn) {
+      } else if (check(token_kind::kw_unsafe) &&
+                 (peek(1).kind == token_kind::kw_fn ||
+                  (peek(1).kind == token_kind::kw_mut && peek(2).kind == token_kind::kw_fn))) {
         advance();
         fn_decl m = parse_fn(d.name, "", "", "", false);
         m.is_unsafe = true;
         if (ok()) d.methods.push_back(std::move(m));
-      } else if (check(token_kind::kw_fn)) {
+      } else if (check(token_kind::kw_fn) || (check(token_kind::kw_mut) && peek(1).kind == token_kind::kw_fn)) {
         fn_decl m = parse_fn(d.name, "", "", "", false);
         if (ok()) d.methods.push_back(std::move(m));
       } else {
@@ -515,12 +517,14 @@ private:
         fn_decl m = parse_fn(d.name, "", "", "", false);
         m.is_pure = true;
         if (ok()) d.methods.push_back(std::move(m));
-      } else if (check(token_kind::kw_unsafe) && peek(1).kind == token_kind::kw_fn) {
+      } else if (check(token_kind::kw_unsafe) &&
+                 (peek(1).kind == token_kind::kw_fn ||
+                  (peek(1).kind == token_kind::kw_mut && peek(2).kind == token_kind::kw_fn))) {
         advance();
         fn_decl m = parse_fn(d.name, "", "", "", false);
         m.is_unsafe = true;
         if (ok()) d.methods.push_back(std::move(m));
-      } else if (check(token_kind::kw_fn)) {
+      } else if (check(token_kind::kw_fn) || (check(token_kind::kw_mut) && peek(1).kind == token_kind::kw_fn)) {
         fn_decl m = parse_fn(d.name, "", "", "", false);
         if (ok()) d.methods.push_back(std::move(m));
       } else if (check(token_kind::kw_ctor)) {
@@ -620,12 +624,14 @@ private:
         fn_decl m = parse_fn(d.class_name, "", "", "", true);
         m.is_pure = true;
         if (ok()) d.methods.push_back(std::move(m));
-      } else if (check(token_kind::kw_unsafe) && peek(1).kind == token_kind::kw_fn) {
+      } else if (check(token_kind::kw_unsafe) &&
+                 (peek(1).kind == token_kind::kw_fn ||
+                  (peek(1).kind == token_kind::kw_mut && peek(2).kind == token_kind::kw_fn))) {
         advance();
         fn_decl m = parse_fn(d.class_name, "", "", "", true);
         m.is_unsafe = true;
         if (ok()) d.methods.push_back(std::move(m));
-      } else if (check(token_kind::kw_fn)) {
+      } else if (check(token_kind::kw_fn) || (check(token_kind::kw_mut) && peek(1).kind == token_kind::kw_fn)) {
         fn_decl m = parse_fn(d.class_name, "", "", "", true);
         if (ok()) d.methods.push_back(std::move(m));
       } else if (check(token_kind::kw_ctor)) {
@@ -725,6 +731,7 @@ private:
     f.ns_prefix = ns_pfx;
     f.export_block = exp_blk;
     f.export_abi = exp_abi;
+    const bool mut_receiver = !owner_class.empty() && match(token_kind::kw_mut);
     advance(); // 'fn'
     if (check(token_kind::ident) && cur().text == "operator") {
       advance(); // 'operator'
@@ -779,6 +786,22 @@ private:
     }
     f.params = parse_param_list(true);
     if (!ok()) return f;
+    if (!owner_class.empty()) {
+      if (f.params.empty() || !f.params[0].is_this) {
+        param_decl receiver;
+        receiver.loc = f.loc;
+        receiver.name = "this";
+        receiver.is_this = true;
+        receiver.is_mut = mut_receiver;
+        receiver.type = std::make_unique<type_expr>();
+        receiver.type->loc = f.loc;
+        receiver.type->name = "self";
+        f.params.insert(f.params.begin(), std::move(receiver));
+      } else if (mut_receiver) {
+        set_error(f.loc, "'mut fn' already declares the receiver; omit the explicit 'this'");
+        return f;
+      }
+    }
     // Disambiguate unary `operator-` vs binary `operator-` and const vs mut `operator[]`.
     if (f.name == "operator-" && f.params.size() == 1 && f.params[0].is_this) {
       f.name = "operator_neg";
@@ -1355,23 +1378,31 @@ private:
   std::vector<stmt_ptr> parse_block() {
     std::vector<stmt_ptr> stmts;
     if (!expect(token_kind::lbrace, "expected '{'")) return stmts;
+    auto *scope = &stmts;
     skip_semis();
     while (ok() && !check(token_kind::rbrace) && !check(token_kind::eof)) {
-      auto s = parse_stmt();
-      if (s) stmts.push_back(std::move(s));
+      auto s = parse_stmt(true);
+      if (s) {
+        auto *rest = s->with_remainder ? &s->body : scope;
+        s->with_remainder = false;
+        scope->push_back(std::move(s));
+        scope = rest;
+      }
       skip_semis();
     }
     expect(token_kind::rbrace, "expected '}'");
     return stmts;
   }
 
-  stmt_ptr parse_stmt() {
+  stmt_ptr parse_stmt(bool in_block = false) {
     source_loc loc = cur().loc;
 
     if (check(token_kind::kw_if)) return parse_if();
     if (check(token_kind::kw_match)) return parse_match();
     if (check(token_kind::kw_while)) return parse_while();
     if (check(token_kind::kw_for)) return parse_for();
+    if (check(token_kind::kw_const) && peek(1).kind == token_kind::kw_if) return parse_if(true);
+    if (check(token_kind::kw_const) && peek(1).kind == token_kind::kw_for) return parse_for(true);
 
     if (match(token_kind::kw_do)) {
       auto s = std::make_unique<stmt>();
@@ -1417,7 +1448,11 @@ private:
       allow_brace_ctor_ = false;
       s->expr1 = parse_expr();
       allow_brace_ctor_ = prev_bc;
-      s->body = parse_block();
+      if (in_block && (check(token_kind::semi) || check(token_kind::rbrace))) {
+        s->with_remainder = true;
+      } else {
+        s->body = parse_block();
+      }
       return s;
     }
 
@@ -1589,14 +1624,13 @@ private:
     return s;
   }
 
-  stmt_ptr parse_if() {
+  stmt_ptr parse_if(bool is_const = false) {
     auto s = std::make_unique<stmt>();
     s->kind = stmt_kind::if_stmt;
     s->loc = cur().loc;
+    s->is_const_if = is_const;
+    if (is_const) advance(); // 'const'
     advance(); // 'if'
-    if (match(token_kind::kw_const)) {
-      s->is_const_if = true;
-    }
     bool prev_bc = allow_brace_ctor_;
     allow_brace_ctor_ = false;
     s->expr1 = parse_expr();
@@ -1609,6 +1643,8 @@ private:
     if (match(token_kind::kw_else)) {
       if (check(token_kind::kw_if)) {
         s->else_body.push_back(parse_if());
+      } else if (check(token_kind::kw_const) && peek(1).kind == token_kind::kw_if) {
+        s->else_body.push_back(parse_if(true));
       } else {
         s->else_body = parse_block();
       }
@@ -1667,7 +1703,6 @@ private:
   }
 
   bool is_c_style_for_header() const {
-    if (check(token_kind::kw_const)) return false;
     int depth = 0;
     for (size_t k = 0; pos_ + k < toks_.size(); ++k) {
       const token &t = toks_[pos_ + k];
@@ -1683,11 +1718,13 @@ private:
     return false;
   }
 
-  stmt_ptr parse_for() {
+  stmt_ptr parse_for(bool is_const = false) {
     auto s = std::make_unique<stmt>();
     s->loc = cur().loc;
+    s->is_const_for = is_const;
+    if (is_const) advance(); // 'const'
     advance(); // 'for'
-    if (is_c_style_for_header()) {
+    if (!is_const && is_c_style_for_header()) {
       s->kind = stmt_kind::for_c;
       bool prev_bc = allow_brace_ctor_;
       allow_brace_ctor_ = false;
@@ -1711,9 +1748,6 @@ private:
       allow_brace_ctor_ = prev_bc;
       s->body = parse_block();
       return s;
-    }
-    if (match(token_kind::kw_const)) {
-      s->is_const_for = true;
     }
     s->name = expect_ident("expected loop variable name after 'for'");
     if (match(token_kind::colon_eq)) {
@@ -1963,6 +1997,19 @@ private:
   expr_ptr parse_primary() {
     source_loc loc = cur().loc;
 
+    if (check(token_kind::ident) && cur().text == "void" &&
+        peek(1).kind == token_kind::lparen && peek(2).kind == token_kind::rparen) {
+      auto e = std::make_unique<expr>();
+      e->kind = expr_kind::type_ctor;
+      e->loc = loc;
+      e->target_type = std::make_unique<type_expr>();
+      e->target_type->name = "void";
+      e->target_type->loc = loc;
+      advance();
+      advance();
+      advance();
+      return e;
+    }
     if (check(token_kind::int_lit)) {
       auto e = std::make_unique<expr>();
       e->kind = expr_kind::int_lit;

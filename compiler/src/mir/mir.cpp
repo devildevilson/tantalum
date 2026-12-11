@@ -494,11 +494,6 @@ private:
             if (operand_type(b_, sema_, t.args[i]) != m.param_types[i]) {
               return fail(err, "virtual call of " + m.name + ": argument " + std::to_string(i) + " type");
             }
-            const bool by_ptr = iface_param_passed_by_ptr(m.param_is_mut[i], m.param_is_copy[i], m.param_is_move[i],
-                                                          sema_.types[m.param_types[i]]);
-            if (by_ptr && t.args[i].kind == operand_kind::constant) {
-              return fail(err, "virtual call of " + m.name + ": argument " + std::to_string(i) + " must be a place");
-            }
           }
           if (place_type(b_, sema_, t.dest) != m.ret_type) return fail(err, "virtual call of " + m.name + ": destination type");
         }
@@ -507,15 +502,12 @@ private:
           const uint32_t ft = operand_type(b_, sema_, t.callee);
           if (ft >= sema_.types.size() || sema_.types[ft].kind != sem_type_kind::fn_ptr_t) return fail(err, "fn_ptr call of " + tname(ft));
           const auto &fpt = sema_.types[ft];
-          if (fpt.fn_ptr_params.size() != t.args.size() || t.type_args.size() != t.args.size()) {
+          if (fpt.fn_ptr_params.size() != t.args.size()) {
             return fail(err, "fn_ptr call: argument count");
           }
           for (size_t i = 0; i < t.args.size(); ++i) {
             if (operand_type(b_, sema_, t.args[i]) != fpt.fn_ptr_params[i]) {
               return fail(err, "fn_ptr call: argument " + std::to_string(i) + " type");
-            }
-            if (t.type_args[i] != 0 && t.args[i].kind == operand_kind::constant) {
-              return fail(err, "fn_ptr call: argument " + std::to_string(i) + " must be a place");
             }
           }
           if (place_type(b_, sema_, t.dest) != fpt.fn_ptr_ret) return fail(err, "fn_ptr call: destination type");
@@ -566,7 +558,7 @@ private:
           for (size_t i = 0; i < t.args.size(); ++i) {
             uint32_t at = operand_type(b_, sema_, t.args[i]);
             uint32_t pt = f.params[i].type_id;
-            bool by_ptr = param_passed_by_ptr(f.params[i], sema_.types[pt], f.is_copy, f.export_abi == "C");
+            bool by_ptr = param_passed_by_ptr(f.params[i], f);
             if (by_ptr && t.args[i].kind == operand_kind::constant) {
               return fail(err, "call of " + f.source_name + ": argument " + std::to_string(i) +
                                " is passed by pointer and must be a place");
@@ -932,16 +924,8 @@ private:
               t.args[i].kind != operand_kind::constant) {
             const auto &f = sema_.functions[t.fn];
             const auto &p = f.params[i];
-            if (param_passed_by_ptr(p, sema_.types[p.type_id], f.is_copy, f.export_abi == "C")) {
+            if (param_passed_by_ptr(p, f)) {
               os_ << (p.is_mut ? "ref mut " : "ref ");
-              place_str(t.args[i].p);
-              continue;
-            }
-          }
-          if (t.ck == callee_kind::virtual_ && t.args[i].kind != operand_kind::constant) {
-            const auto &m = sema_.ifaces[t.iface].methods[t.method];
-            if (iface_param_passed_by_ptr(m.param_is_mut[i], m.param_is_copy[i], m.param_is_move[i], sema_.types[m.param_types[i]])) {
-              os_ << (m.param_is_mut[i] ? "ref mut " : "ref ");
               place_str(t.args[i].p);
               continue;
             }

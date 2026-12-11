@@ -111,11 +111,11 @@ void test_negative_stage6a_rules() {
     CHECK_TRUE(r.error.find("non-exhaustive") != std::string::npos);
   }
 
-  // 7. `pure fn` taking `mut` parameter is REJECTED
+  // 7. `pure fn` taking `ref mut` parameter is REJECTED
   {
     auto r = ta_comp::compile_source(
         "module s6a_n7\n"
-        "pure fn bad(x : mut i32) { x += 1 }\n",
+        "pure fn bad(x : ref mut i32) { x += 1 }\n",
         opts);
     CHECK_TRUE(!r.ok());
     CHECK_TRUE(r.error.find("pure") != std::string::npos);
@@ -169,10 +169,10 @@ void test_negative_stage6a_rules() {
   {
     auto r = ta_comp::compile_source(
         "module s6a_n12\n"
-        "interface I { pure fn get(this : self) : i32 }\n"
+        "interface I { pure fn get() : i32 }\n"
         "class C : I {\n"
         "  v : i32 = 1\n"
-        "  fn get(this : self) : i32 { return v }\n"
+        "  fn get() : i32 { return v }\n"
         "}\n",
         opts);
     CHECK_TRUE(!r.ok());

@@ -120,6 +120,7 @@ private:
   void declare_global_functors();
   LLVMValueRef make_const_str_view_for_elem(const std::string &utf8, uint32_t elem_tid);
   void declare_static_vars();
+  LLVMValueRef static_default(uint32_t tid);
   void declare_module_consts();
   void declare_rt_hooks();
   void declare_link_id_slots();
@@ -194,11 +195,10 @@ private:
   // The `runtime I` value of type `target_tid` made from `src` of type `actual_tid`: for a class
   // borrowed as `runtime I`, `src` is the address of the object.
   LLVMValueRef make_runtime_value(LLVMValueRef src, uint32_t actual_tid, uint32_t target_tid);
-  // Method `method` of interface `iface` through a witness; `args` follow the receiver, those of
-  // parameters passed by pointer as addresses.
+  // Method `method` of interface `iface` through a witness. `args` follow the receiver.
   // A result returned through a hidden pointer goes to `sret_dest` (nullptr is returned).
   LLVMValueRef emit_virtual_call(LLVMValueRef data, LLVMValueRef wit, uint32_t iface, uint32_t method,
-                                 const std::vector<LLVMValueRef> &args, const std::vector<bool> &by_ptr,
+                                 const std::vector<LLVMValueRef> &args,
                                  LLVMValueRef sret_dest);
   // Address of field `field_index` of interface data through a witness.
   LLVMValueRef runtime_field_ptr(LLVMValueRef data, LLVMValueRef wit, uint32_t field_index);

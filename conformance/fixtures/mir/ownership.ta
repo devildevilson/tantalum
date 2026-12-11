@@ -11,7 +11,7 @@ error own_err {
 class res {
   id : i32
 
-  dtor(this : mut self) {
+  dtor() {
   }
 }
 
@@ -22,14 +22,14 @@ class counted {
     n = o.n + 1;
   }
 
-  dtor(this : mut self) {
+  dtor() {
   }
 }
 
 class flaky {
   bad : bool
 
-  dtor(this : mut self) : error {
+  dtor() : error {
     if this.bad {
       return own_err::flush_failed;
     }

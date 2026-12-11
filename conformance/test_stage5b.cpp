@@ -114,12 +114,12 @@ void test_negative_stage5b_rules() {
     CHECK_TRUE(!r.ok());
   }
 
-  // 8. Top-level `if const` with non-bool condition is REJECTED
+  // 8. Top-level `const if` with non-bool condition is REJECTED
   {
     ta_comp::compile_options opts;
     auto r = ta_comp::compile_source(
         "module s5b_n8\n"
-        "if const 123 { fn f() {} }\n",
+        "const if 123 { fn f() {} }\n",
         opts);
     CHECK_TRUE(!r.ok());
     CHECK_TRUE(r.error.find("bool") != std::string::npos);

@@ -221,7 +221,7 @@ private:
 
   bool cur_fn_is_pure_ = false;
 
-  // Flattened top-level declarations (after evaluating top-level `if const`)
+  // Flattened top-level declarations (after evaluating top-level `const if`)
   std::vector<const import_decl *> flat_imports_;
 
   std::vector<const using_decl *> flat_usings_;
@@ -566,6 +566,7 @@ private:
   bool is_type_expr_arg(const expr *ae);
   uint32_t resolve_expr_as_type(const expr *ae);
   bool expand_call_args(const expr *call_e, std::vector<expanded_call_arg> &out, bool &used_spread);
+  bool check_spread_argument(const expanded_call_arg &arg, uint32_t param_tid);
   expr_info check_default_arg_expr(const expr *def_e, uint32_t expected_tid);
   bool instantiate_and_check_template_call(const fn_decl &tmpl, const std::string &cname,
                                            const expr *call_expr, uint32_t expected_tid,
@@ -583,6 +584,7 @@ private:
   bool check_fn_allows_drop_error(uint32_t tid, source_loc loc);
   bool check_value_consumed(const expr *e, uint32_t tid);
   bool prepare_assignment_coercion(const expr *src_e, uint32_t actual_tid, uint32_t expected_tid);
+  bool check_narrowed_mut_ref(const expr *e, uint32_t target);
   static bool block_always_exits(const std::vector<stmt_ptr> &stmts);
   var_binding *lookup_var(const std::string &name);
   bool check_class_field_defaults(uint32_t tid);

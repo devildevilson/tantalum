@@ -33,7 +33,7 @@
 
 1. **Примитивы:** размер, выравнивание и битовое представление `void`, `bool`, `i8..i128`, `u8..u128`, `f32`, `f64`, `usize`, `isize`, `c8`, `c16`, `c32`, `pointer`, `error`.
 2. **Составные типы и языковые структуры:** правила раскладки `class`, `union`, `array(T, N)`, кортежей `{...}`, `enum`/`flags(E)`, `view(T)` (`{ptr, len}`), `ref T` (`ptr`), `variant(...)` (тег + выровненный payload), `unique T`, `shared T`, а также `runtime I` и точный бинарный формат `WitnessTable`.
-3. **Calling convention:** правила передачи аргументов и возврата (регистры/стек/sret), передача `this`, borrow-by-default vs `copy`/`move`, возврат `variant(T, error)`.
+3. **Calling convention:** правила передачи аргументов и возврата (регистры/стек/sret), передача `this`, параметры по значению и явные `ref` / `ref mut`, возврат `variant(T, error)`.
 4. **Контракт владения на границе:** ответственность за вызов `deleter` у `unique`/`shared` и перенос `drop_effect`.
 5. **Каноническая сериализация `.taexp` и расчёт `api_hash`.**
 

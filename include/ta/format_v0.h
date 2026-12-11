@@ -21,6 +21,7 @@ extern "C" {
  * ============================================================================ */
 
 #define TA_FORMAT_VERSION_V1 1u
+#define TA_EXPORT_FORMAT_VERSION 2u
 
 /* 4-byte section/file magics */
 #define TA_MAGIC_LEN 4u
@@ -154,8 +155,8 @@ typedef enum ta_runtime_iface_ownership_e {
 
 /* Parameter / receiver pass mode */
 typedef enum ta_pass_mode_e {
-    TA_PASS_BORROW     = 0u, /* default immutable borrow (a : T) */
-    TA_PASS_MUT_BORROW = 1u, /* mutable borrow (a : mut T) */
+    TA_PASS_VALUE     = 0u, /* immutable local value (a : T) */
+    TA_PASS_MUT_VALUE = 1u, /* mutable local value (a : mut T) */
     TA_PASS_MOVE       = 2u, /* ownership transfer (a : move T) */
     TA_PASS_COPY       = 3u  /* explicit copy (a : copy T) */
 } ta_pass_mode_t;

@@ -53,11 +53,11 @@ fn locals() : i32 {
   }
 }
 
-fn write_through_call(_1 : cell [by pointer]) : void {
+fn write_through_call(_1 : ref mut cell) : void {
   let mut _2 : ref mut i32
 
   bb0: {
-    _2 = call cell::slot(ref mut _1, const false : bool) -> bb1
+    _2 = call cell::slot(ref mut (*_1), const false : bool) -> bb1
   }
 
   bb1: {

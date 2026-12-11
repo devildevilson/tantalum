@@ -3,9 +3,9 @@
 
 module stage5b_demo
 
-// ---- 1. Top-level `if const` over `ta::build` ----
+// ---- 1. Top-level `const if` over `ta::build` ----
 
-if const ta::build.target == "linux-x86_64-v1" {
+const if ta::build.target == "linux-x86_64-v1" {
   fn platform_id() : i32 {
     return 101
   }
@@ -18,7 +18,7 @@ if const ta::build.target == "linux-x86_64-v1" {
   }
 }
 
-if const ta::build.debug {
+const if ta::build.debug {
   fn build_mode() : view(u8) { return "debug" }
 } else {
   fn build_mode() : view(u8) { return "release" }
@@ -56,11 +56,11 @@ class record {
   scale : mut f64 = 2.5
   y : mut i32 = 30
 
-  fn weighted(this : self, k : i32) : i32 {
+  fn weighted(k : i32) : i32 {
     return (this.x + this.y) * k
   }
 
-  fn bump(this : mut self, delta : i32) {
+  mut fn bump(delta : i32) {
     this.x += delta
     this.y += delta
   }
@@ -70,20 +70,20 @@ fn sample_add(lhs : i32, rhs : i64) : i64 {
   return i64(lhs) + rhs
 }
 
-// Generic reflection helpers using `meta obj` + `for const f := ...` + `f.get` / `f.set`
+// Generic reflection helpers using `meta obj` + `const for f := ...` + `f.get` / `f.set`
 fn sum_i32_fields(obj : any) : i32 {
   total : mut i32 = 0
-  for const f := (meta obj).fields {
-    if const f.type is i32 {
+  const for f := (meta obj).fields {
+    const if f.type is i32 {
       total += f.get(obj)
     }
   }
   return total
 }
 
-fn add_to_all_i32_fields(obj : mut any, delta : i32) {
-  for const f := (meta obj).fields {
-    if const f.type is i32 {
+fn add_to_all_i32_fields(obj : ref mut T : type, delta : i32) {
+  const for f := (meta T).fields {
+    const if f.type is i32 {
       cur := f.get(obj)
       f.set(obj, cur + delta)
     }
@@ -92,8 +92,8 @@ fn add_to_all_i32_fields(obj : mut any, delta : i32) {
 
 // ---- Tests ----
 
-test "ta::build TAVL layering, deep merge, iteration, and top-level if const" {
-  // Compile-time string comparison & top-level if const
+test "ta::build TAVL layering, deep merge, iteration, and top-level const if" {
+  // Compile-time string comparison & top-level const if
   ta::static_assert(ta::build.target == "linux-x86_64-v1", "expected linux-x86_64-v1")
   ta::static_assert(ta::build.debug == true, "CLI --define debug=true should override file")
   ta::static_assert(ta::build.threads == 8, "CLI --define threads=8 should override file")
@@ -113,11 +113,11 @@ test "ta::build TAVL layering, deep merge, iteration, and top-level if const" {
   saw_target : mut = false
   saw_threads : mut = false
   field_count : mut usize = 0
-  for const bf := (meta ta::build).fields {
+  const for bf := (meta ta::build).fields {
     field_count += usize(1)
-    if const bf.name == "target" {
+    const if bf.name == "target" {
       saw_target = (bf.get(ta::build) == "linux-x86_64-v1")
-    } else if const bf.name == "threads" {
+    } else const if bf.name == "threads" {
       saw_threads = (bf.value == 8)
     }
   }
@@ -126,7 +126,7 @@ test "ta::build TAVL layering, deep merge, iteration, and top-level if const" {
 
 test "ta:: diagnostics, source location, runtime string eq, and link_id/link_count" {
   // Dead branch compile_error never triggers
-  if const false {
+  const if false {
     ta::compile_error("this must never fire")
   }
 
@@ -164,13 +164,13 @@ test "const fn for types and compile-time values" {
   ta::static_assert(ta::sizeof(choose_type(true, i32, f64)) == usize(4))
   ta::static_assert(ta::sizeof(choose_type(false, i32, f64)) == usize(8))
 
-  // Use `const fn` returning `type` in variable declarations and `if const ... is ...`
+  // Use `const fn` returning `type` in variable declarations and `const if ... is ...`
   v1 : choose_type(true, i32, f64) = 42
   v2 : choose_type(false, i32, f64) = 3.25
   assert(v1 == 42 && v2 == 3.25)
 
   picked_f64 : mut = false
-  if const choose_type(false, i32, f64) is f64 {
+  const if choose_type(false, i32, f64) is f64 {
     picked_f64 = true
   }
   assert(picked_f64)
@@ -207,11 +207,11 @@ test "unified meta reflection for classes, fields, methods, and functions" {
   // Method reflection on `record`
   mut_meths : mut i32 = 0
   seen_weighted : mut = false
-  for const mm := (meta record).methods {
-    if const mm.is_mut {
+  const for mm := (meta record).methods {
+    const if mm.is_mut {
       mut_meths += 1
     }
-    if const mm.name == "weighted" {
+    const if mm.name == "weighted" {
       ta::static_assert(mm.ret_type is i32)
       ta::static_assert(mm.params.len == usize(1))
       ta::static_assert(mm.params[0].name == "k")
@@ -231,9 +231,9 @@ test "unified meta reflection for classes, fields, methods, and functions" {
   ta::static_assert(fm.params[1].name == "rhs" && fm.params[1].type is i64)
   ta::static_assert(fm.methods.len == usize(1) && fm.methods[0].name == "operator()")
 
-  // Iterate function parameters via `for const p := (meta sample_add).params`
+  // Iterate function parameters via `const for p := (meta sample_add).params`
   param_bytes : mut usize = 0
-  for const p := (meta sample_add).params {
+  const for p := (meta sample_add).params {
     param_bytes += ta::sizeof(p.type)
   }
   assert(param_bytes == usize(12))

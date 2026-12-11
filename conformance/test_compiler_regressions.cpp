@@ -74,7 +74,7 @@ void test_missing_return(const std::string &ta, const fs::path &fixtures) {
   expect_compile_fail("module m\nfn f(c : i32) : i32 {\n  match c {\n    1 { return 1 }\n    2 { return 2 }\n  }\n}\n",
                       msg, __LINE__);
   expect_compile_fail("module m\nfn f(n : i32) : i32 {\n  for i := 0..n { return i }\n}\n", msg, __LINE__);
-  expect_compile_fail("module m\nfn f() : i32 {\n  if const ta::sizeof(i32) == 8 { return 8 }\n}\n", msg, __LINE__);
+  expect_compile_fail("module m\nfn f() : i32 {\n  const if ta::sizeof(i32) == 8 { return 8 }\n}\n", msg, __LINE__);
   expect_compile_fail("module m\nclass c { v : i32 = 3 }\nfn f(x : i32) : c {\n  if x > 0 { return {} }\n}\n", msg,
                       __LINE__);
   expect_fixture_tests_pass(ta, fixtures / "returns_all_paths.ta", __LINE__);
@@ -119,7 +119,7 @@ void test_loop_moves(const std::string &ta, const fs::path &fixtures) {
       "fn take(u : move unique res) {}\n"
       "fn takes(s : move shared res) {}\n"
       "fn eat(u : move unique res) : bool { return false }\n"
-      "fn peek(u : unique res) : i32 { return u.v }\n";
+      "fn peek(u : ref unique res) : i32 { return u.v }\n";
   auto fn_src = [&](const std::string &body) {
     return prelude + "fn f() : error {\n  u : mut unique res = unique(res, {v := 1}) or return oom\n" + body +
            "\n  return error(0)\n}\n";
@@ -154,16 +154,16 @@ void test_borrow_escapes(const std::string &ta, const fs::path &fixtures) {
   const std::string prelude =
       "module m\n"
       "class vholder { v : view(i32) }\n"
-      "class vbox {\n  v : view(i32)\n  fn set(this : mut self, w : view(i32)) { this.v = w }\n}\n"
+      "class vbox {\n  v : view(i32)\n  mut fn set(w : view(i32)) { this.v = w }\n}\n"
       "class buf {\n  a : mut array(i32, 4) = {42, 42, 42, 42}\n  dtor { this.a[0] = 0 }\n}\n"
-      "fn setv(h : mut vholder, v : view(i32)) { h.v = v }\n"
+      "fn setv(h : ref mut vholder, v : view(i32)) { h.v = v }\n"
       "fn setr(r : ref mut view(i32), v : view(i32)) { r = v }\n"
       "fn setvv(o : view(mut view(i32)), v : view(i32)) { o[0] = v }\n"
-      "fn reset(v : mut variant(i64, view(i32)), w : view(i32)) { v = w }\n"
+      "fn reset(v : ref mut variant(i64, view(i32)), w : view(i32)) { v = w }\n"
       "fn cp(d : view(mut i32), s : view(i32)) { d[0] = s[0] }\n"
-      "interface gi { fn get(this : self) : i32 }\n"
+      "interface gi { fn get() : i32 }\n"
       "class bi : gi {\n  a : mut array(i32, 4) = {42, 42, 42, 42}\n"
-      "  fn get(this : self) : i32 { return this.a[0] }\n}\n"
+      "  fn get() : i32 { return this.a[0] }\n}\n"
       "static sv : mut view(i32) = {}\n";
   const std::string escape = "does not live long enough";
   auto fn_src = [&](const std::string &body) { return prelude + "fn f() : i32 {\n" + body + "\n  return 0\n}\n"; };
@@ -221,12 +221,12 @@ void test_borrow_escapes(const std::string &ta, const fs::path &fixtures) {
       "class res { v : i32 = 0 }\n"
       "class arena {\n"
       "  buf : array(u8, 64) = {}\n"
-      "  fn allocate(this : mut self, size : usize, align : usize) : variant(pointer, error) {\n"
+      "  mut fn allocate(size : usize, align : usize) : variant(pointer, error) {\n"
       "    v := this.buf.view_mut()\n    return pointer(usize(v.ptr))\n  }\n"
-      "  fn free(this : mut self, ptr : pointer, size : usize, align : usize) : error { return error(0) }\n"
+      "  mut fn free(ptr : pointer, size : usize, align : usize) : error { return error(0) }\n"
       "}\n"
       "error oom\n"
-      "fn make_in(a : mut arena) : variant(unique res, error) {\n"
+      "fn make_in(a : ref mut arena) : variant(unique res, error) {\n"
       "  with allocator = a {\n    return unique(res, {v := 1})\n  }\n}\n"
       "fn take(u : move variant(unique res, error)) {}\n";
   auto arena_fn = [&](const std::string &ret, const std::string &body) {
@@ -268,6 +268,48 @@ void test_variant_equality(const std::string &ta, const fs::path &fixtures) {
                       "binary operator requires matching explicit types", __LINE__);
 }
 
+void test_value_and_borrow_rules() {
+  expect_compile_fail("module m\nfn f() { v : variant(i32, f32) = {} }\n",
+                      "variant without a void alternative", __LINE__);
+  expect_compile_fail("module m\nclass a { x : i32 }\nclass b { y : i32 }\n"
+                      "fn f() { v : variant(a, b) = {} }\n",
+                      "variant without a void alternative", __LINE__);
+  expect_compile_fail("module m\ninterface score { fn get() : i32 }\n"
+                      "class counter : score { mut fn get() : i32 { return 1 } }\n",
+                      "does not match interface", __LINE__);
+  expect_compile_fail("module m\nclass item {\n  dtor {}\n  fn handoff() { consume(this) }\n}\n"
+                      "fn consume(x : item) {}\n",
+                      "cannot transfer ownership of borrowed receiver", __LINE__);
+
+  const std::string prefix = "module m\nclass item { n : i32 }\n";
+  expect_compile_fail(prefix +
+                      "fn f(u : unique item) : ref item { return u.borrow() }\n",
+                      "cannot return a borrow of local 'u'", __LINE__);
+  expect_compile_fail(prefix +
+                      "fn pass(u : unique item) : unique item { return move u }\n"
+                      "fn f(u : unique item) : i32 { return pass(move u).borrow().n }\n",
+                      "cannot borrow the payload of a temporary owner", __LINE__);
+  expect_compile_fail(prefix +
+                      "fn f(u : ref shared item) { _ := u.borrow_mut() }\n",
+                      ".borrow_mut() requires a unique owner", __LINE__);
+  expect_compile_fail(prefix +
+                      "fn f(u : ref shared item) { v : variant(ref mut item, void) = u.borrow() }\n",
+                      "type mismatch", __LINE__);
+  expect_compile_fail(prefix +
+                      "fn consume(u : unique item) {}\n"
+                      "fn f(u : unique item) : i32 {\n"
+                      "  r := u.borrow()\n  consume(move u)\n  return r.n\n}\n",
+                      "while borrowed", __LINE__);
+  expect_compile_fail(prefix +
+                      "fn f(u : mut unique item) : i32 {\n"
+                      "  r := u.borrow()\n  w := u.borrow_mut()\n  w.n = 4\n  return r.n\n}\n",
+                      "while borrowed", __LINE__);
+  expect_compile_fail("module m\nclass node { next : variant(ref node, void) = void() }\n"
+                      "fn f() : node {\n"
+                      "  x : mut node = {}\n  x.next = x\n  return move x\n}\n",
+                      "cannot return a borrow of local 'x'", __LINE__);
+}
+
 void test_assert_outside_test(const std::string &ta, const fs::path &fixtures) {
   expect_fixture_tests_pass(ta, fixtures / "assert_outside_test_ok.ta", __LINE__);
   // The failing assertion must stop the run: `ta test` cannot report success.
@@ -299,6 +341,7 @@ int main(int argc, char **argv) {
   test_short_circuit(ta, fixtures);
   test_assert_outside_test(ta, fixtures);
   test_variant_equality(ta, fixtures);
+  test_value_and_borrow_rules();
 
   if (g_failures == 0) {
     std::cout << "COMPILER REGRESSION TESTS PASSED\n";

@@ -8,15 +8,21 @@ import mod helpers as h
 
 // Extend an imported library class locally in this module's visibility scope!
 impl svc::point {
-  fn manhattan(this : self) : i32 {
+  fn manhattan() : i32 {
     return this.x + this.y
   }
 }
 
 export v1 {
   fn run_all(x : i32, y : i32, v : i64) : i64 {
-    p := svc::make_point(x, y)
-    dist := p.manhattan()
+    p : mut = svc::make_point(x, y)
+    delta : mut i32 = 2
+    original_x := p.x
+    if svc::local_increment(p, delta) != original_x || p.x != original_x || delta != 2 {
+      return -1
+    }
+    svc::increment(p)
+    dist := p.manhattan() - 1
     off : h::v1::offset = {2, 3}
     shifted := h::v1::shift(dist, off)
     t := svc::transform(v)

@@ -98,7 +98,7 @@ void test_negative_ctor_and_copy_rules() {
         "module cneg5\n"
         "class s {\n"
         "  b : i32\n"
-        "  fn helper(this : self) : i32 { return this.b }\n"
+        "  fn helper() : i32 { return this.b }\n"
         "  ctor() { x := this.helper(); b = x }\n"
         "}\n",
         opts);

@@ -263,7 +263,7 @@ int cmd_context_worker(int argc, char **argv) {
         (entry->calling_conv_str != 0 &&
          pool_sv(contract->strings, entry->calling_conv_str) != TA_CC_SYSV_AMD64) ||
         entry->ret_type_id != TA_TYPE_I32 || entry->param_count != 1 ||
-        entry->params[0].type_id != TA_TYPE_I32 || entry->params[0].pass_mode != TA_PASS_BORROW ||
+        entry->params[0].type_id != TA_TYPE_I32 || entry->params[0].pass_mode != TA_PASS_VALUE ||
         !ta_lib_get_binding_fn(handle.get(), argv[3], entry_idx)) {
         std::cerr << "error: context entry must be an embedded safe abi(C) function of type (i32) -> i32\n";
         std::cerr << "       use ta compile --emit-exp and ta link --export-exp to embed the typed contract\n";

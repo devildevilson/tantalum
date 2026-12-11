@@ -18,6 +18,14 @@
 
 typedef uint32_t (*ta_lifecycle_fn_t)(void);
 
+typedef enum {
+    TA_LIB_PREPARED,
+    TA_LIB_ACTIVATING,
+    TA_LIB_ACTIVE,
+    TA_LIB_FAILED,
+    TA_LIB_CLOSING
+} ta_lib_state_t;
+
 typedef struct embedded_export_rec_s {
     uint32_t         export_idx;
     uint8_t         *raw_copy;
@@ -25,6 +33,7 @@ typedef struct embedded_export_rec_s {
 } embedded_export_rec_t;
 
 struct ta_lib_handle_s {
+    ta_lib_state_t          state;
     void                  *map_base;
     size_t                 map_span;
     uintptr_t              load_bias;
@@ -127,15 +136,11 @@ static void handle_destroy_internal(ta_lib_handle_t *h) {
     free(h);
 }
 
-ta_status_t ta_lib_read(const uint8_t *bytes, size_t len,
-                        const ta_lib_read_opts_t *opts,
-                        ta_lib_handle_t **out_handle,
-                        uint32_t *out_init_error) {
-    if (out_init_error) *out_init_error = 0;
-    if (!bytes || !out_handle) {
-        return TA_ERR_INVALID_ARG;
-    }
+ta_status_t ta_lib_prepare(const uint8_t *bytes, size_t len,
+                           const ta_lib_read_opts_t *opts, ta_lib_handle_t **out_handle) {
+    if (!out_handle) return TA_ERR_INVALID_ARG;
     *out_handle = NULL;
+    if (!bytes) return TA_ERR_INVALID_ARG;
 
     /* Steps 1-4: Pure-data container, hash, signature & embedded export verification */
     ta_elf_verify_result_t vres;
@@ -595,23 +600,11 @@ ta_status_t ta_lib_read(const uint8_t *bytes, size_t len,
         }
     }
 
-    /* Step 8: Activation (explicit init()) */
-    if (h->manifest.header.flags & TA_MANIFEST_FLAG_HAS_INIT) {
-        uintptr_t fn_addr = h->load_bias + (uintptr_t)h->manifest.header.init_rva;
-        ta_lifecycle_fn_t init_fn = NULL;
-        memcpy(&init_fn, &fn_addr, sizeof(init_fn));
-        uint32_t rc = init_fn();
-        if (rc != 0) {
-            if (out_init_error) *out_init_error = rc;
-            st = TA_ERR_INIT_FAILED;
-            goto fail;
-        }
-    }
-
     free(loads);
     ta_imports_view_free(&imports);
     ta_errors_view_free(&errors);
     ta_elf_verify_result_free(&vres);
+    h->state = TA_LIB_PREPARED;
     *out_handle = h;
     return TA_OK;
 
@@ -624,11 +617,55 @@ fail:
     return st;
 }
 
-ta_status_t ta_lib_open(const char *path,
+ta_status_t ta_lib_activate(ta_lib_handle_t *handle, uint32_t *out_init_error) {
+    if (out_init_error) *out_init_error = 0;
+    if (!handle) return TA_ERR_INVALID_ARG;
+    if (handle->state != TA_LIB_PREPARED) return TA_ERR_INVALID_STATE;
+
+    handle->state = TA_LIB_ACTIVATING;
+    if (handle->manifest.header.flags & TA_MANIFEST_FLAG_HAS_INIT) {
+        uintptr_t fn_addr = handle->load_bias + (uintptr_t)handle->manifest.header.init_rva;
+        ta_lifecycle_fn_t init_fn = NULL;
+        memcpy(&init_fn, &fn_addr, sizeof(init_fn));
+        uint32_t rc = init_fn();
+        if (rc != 0) {
+            if (out_init_error) *out_init_error = rc;
+            handle->state = TA_LIB_FAILED;
+            return TA_ERR_INIT_FAILED;
+        }
+    }
+    handle->state = TA_LIB_ACTIVE;
+    return TA_OK;
+}
+
+static ta_status_t activate_and_publish(ta_lib_handle_t *handle, ta_lib_handle_t **out_handle,
+                                        uint32_t *out_init_error) {
+    ta_status_t st = ta_lib_activate(handle, out_init_error);
+    if (st != TA_OK) {
+        handle_destroy_internal(handle);
+        return st;
+    }
+    *out_handle = handle;
+    return TA_OK;
+}
+
+ta_status_t ta_lib_read(const uint8_t *bytes, size_t len,
                         const ta_lib_read_opts_t *opts,
                         ta_lib_handle_t **out_handle,
                         uint32_t *out_init_error) {
-    if (!path || !out_handle) return TA_ERR_INVALID_ARG;
+    if (out_init_error) *out_init_error = 0;
+    if (!out_handle) return TA_ERR_INVALID_ARG;
+    *out_handle = NULL;
+    ta_lib_handle_t *handle = NULL;
+    ta_status_t st = ta_lib_prepare(bytes, len, opts, &handle);
+    return st == TA_OK ? activate_and_publish(handle, out_handle, out_init_error) : st;
+}
+
+ta_status_t ta_lib_prepare_file(const char *path,
+                                const ta_lib_read_opts_t *opts, ta_lib_handle_t **out_handle) {
+    if (!out_handle) return TA_ERR_INVALID_ARG;
+    *out_handle = NULL;
+    if (!path) return TA_ERR_INVALID_ARG;
     FILE *f = fopen(path, "rb");
     if (!f) return TA_ERR_IO;
     if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return TA_ERR_IO; }
@@ -645,9 +682,21 @@ ta_status_t ta_lib_open(const char *path,
     }
     fclose(f);
 
-    ta_status_t st = ta_lib_read(buf, (size_t)sz, opts, out_handle, out_init_error);
+    ta_status_t st = ta_lib_prepare(buf, (size_t)sz, opts, out_handle);
     free(buf);
     return st;
+}
+
+ta_status_t ta_lib_open(const char *path,
+                        const ta_lib_read_opts_t *opts,
+                        ta_lib_handle_t **out_handle,
+                        uint32_t *out_init_error) {
+    if (out_init_error) *out_init_error = 0;
+    if (!out_handle) return TA_ERR_INVALID_ARG;
+    *out_handle = NULL;
+    ta_lib_handle_t *handle = NULL;
+    ta_status_t st = ta_lib_prepare_file(path, opts, &handle);
+    return st == TA_OK ? activate_and_publish(handle, out_handle, out_init_error) : st;
 }
 
 static bool find_export_idx(const ta_lib_handle_t *h, const char *export_name,
@@ -665,9 +714,10 @@ static bool find_export_idx(const ta_lib_handle_t *h, const char *export_name,
     return false;
 }
 
-void *ta_lib_get_fn(const ta_lib_handle_t *handle,
-                    const char *export_name,
-                    uint32_t fn_idx) {
+void *ta_lib_get_binding_fn(const ta_lib_handle_t *handle, const char *export_name, uint32_t fn_idx) {
+    if (!handle || (handle->state != TA_LIB_PREPARED && handle->state != TA_LIB_ACTIVE)) {
+        return NULL;
+    }
     uint32_t exp_idx = 0;
     if (!find_export_idx(handle, export_name, &exp_idx)) {
         return NULL;
@@ -681,23 +731,33 @@ void *ta_lib_get_fn(const ta_lib_handle_t *handle,
     return NULL;
 }
 
+void *ta_lib_get_fn(const ta_lib_handle_t *handle, const char *export_name, uint32_t fn_idx) {
+    if (!handle || handle->state != TA_LIB_ACTIVE) return NULL;
+    return ta_lib_get_binding_fn(handle, export_name, fn_idx);
+}
+
+const ta_export_view_t *ta_lib_get_export_contract(const ta_lib_handle_t *handle, const char *export_name) {
+    if (!handle || (handle->state != TA_LIB_PREPARED && handle->state != TA_LIB_ACTIVE)) return NULL;
+    uint32_t exp_idx = 0;
+    if (!find_export_idx(handle, export_name, &exp_idx)) return NULL;
+    for (uint32_t i = 0; i < handle->embedded_export_count; ++i) {
+        if (handle->embedded_exports[i].export_idx == exp_idx) return &handle->embedded_exports[i].view;
+    }
+    return NULL;
+}
+
 void *ta_lib_get_fn_by_name(const ta_lib_handle_t *handle,
                             const char *export_name,
                             const char *fn_name) {
-    uint32_t exp_idx = 0;
-    if (!fn_name || !find_export_idx(handle, export_name, &exp_idx)) {
-        return NULL;
-    }
+    if (!handle || handle->state != TA_LIB_ACTIVE || !fn_name) return NULL;
+    const ta_export_view_t *ev = ta_lib_get_export_contract(handle, export_name);
+    if (!ev) return NULL;
     size_t flen = strlen(fn_name);
-    for (uint32_t i = 0; i < handle->embedded_export_count; ++i) {
-        if (handle->embedded_exports[i].export_idx != exp_idx) continue;
-        const ta_export_view_t *ev = &handle->embedded_exports[i].view;
-        for (uint32_t fi = 0; fi < ev->header.fn_count; ++fi) {
-            ta_str_slice_t s;
-            if (ta_strpool_get(&ev->strings, ev->fns[fi].name_str, &s) &&
-                s.len == flen && memcmp(s.ptr, fn_name, flen) == 0) {
-                return ta_lib_get_fn(handle, export_name, fi);
-            }
+    for (uint32_t fi = 0; fi < ev->header.fn_count; ++fi) {
+        ta_str_slice_t s;
+        if (ta_strpool_get(&ev->strings, ev->fns[fi].name_str, &s) &&
+            s.len == flen && memcmp(s.ptr, fn_name, flen) == 0) {
+            return ta_lib_get_fn(handle, export_name, fi);
         }
     }
     return NULL;
@@ -710,8 +770,14 @@ const uint8_t *ta_lib_payload_hash(const ta_lib_handle_t *handle) {
 ta_status_t ta_lib_close(ta_lib_handle_t *handle, uint32_t *out_fini_error) {
     if (out_fini_error) *out_fini_error = 0;
     if (!handle) return TA_OK;
+    if (handle->state == TA_LIB_ACTIVATING || handle->state == TA_LIB_CLOSING) {
+        return TA_ERR_INVALID_STATE;
+    }
 
-    if (handle->manifest.header.flags & TA_MANIFEST_FLAG_HAS_FINI) {
+    bool run_fini = handle->state == TA_LIB_ACTIVE &&
+                    (handle->manifest.header.flags & TA_MANIFEST_FLAG_HAS_FINI);
+    handle->state = TA_LIB_CLOSING;
+    if (run_fini) {
         uintptr_t fn_addr = handle->load_bias + (uintptr_t)handle->manifest.header.fini_rva;
         ta_lifecycle_fn_t fini_fn = NULL;
         memcpy(&fini_fn, &fn_addr, sizeof(fini_fn));

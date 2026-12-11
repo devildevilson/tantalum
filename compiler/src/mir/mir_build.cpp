@@ -82,7 +82,7 @@ public:
       if (!is_value(p.type_id)) throw unsupported{"parameter type " + pt.name, fn_loc};
       std::string name = p.is_this ? std::string("this") : p.name;
       local_id l = new_local(p.type_id, local_kind::arg, name, p.is_mut, fn_loc);
-      b_.locals[l].is_ref_param = param_passed_by_ptr(p, pt, fn_.is_copy, fn_.export_abi == "C");
+      b_.locals[l].is_ref_param = param_passed_by_ptr(p, fn_);
       scopes_.back().names.push_back({name, place::local(l), std::nullopt});
     }
     b_.arg_count = static_cast<uint32_t>(fn_.params.size());
@@ -168,7 +168,7 @@ private:
     std::optional<local_id> flag;
     const stmt *body = nullptr;  // defer / errdefer
     size_t names_visible = 0;    // names of the scope declared before the defer
-    // the semantic tables the body was checked with (an unrolled `for const` has its own)
+    // the semantic tables the body was checked with (an unrolled `const for` has its own)
     const std::unordered_map<const expr *, expr_info> *einfo = nullptr;
     const std::unordered_map<const stmt *, stmt_info> *sinfo = nullptr;
     size_t full = 0; // a temporary of this full expression (0: not a temporary)
@@ -208,7 +208,7 @@ private:
   // Whether a destructor run by this body can fail (conservatively: a type it names can).
   bool may_drop_error() const {
     auto has = [&](uint32_t t) { return t < sema_.types.size() && sema_.types[t].drop_has_error; };
-    // The tables of unrolled `for const` iterations count too.
+    // The tables of unrolled `const for` iterations count too.
     if (sinfo_) {
       for (const auto &kv : *sinfo_) {
         for (const auto &it : kv.second.const_for_iters) {
@@ -448,6 +448,14 @@ private:
     if (t.kind == sem_type_kind::class_t || t.kind == sem_type_kind::tuple_t) {
       for (const auto &f : t.fields) {
         if (has_custom(f.type_id, move_, depth + 1)) return true;
+      }
+    }
+    if (t.kind == sem_type_kind::array_t) {
+      return t.array_len != 0 && has_custom(t.elem_type_id, move_, depth + 1);
+    }
+    if (t.kind == sem_type_kind::variant_t) {
+      for (uint32_t alt : t.variant_alts) {
+        if (has_custom(alt, move_, depth + 1)) return true;
       }
     }
     return false;
@@ -1119,6 +1127,41 @@ private:
   // `has_custom` decides).
   void transfer(const place &dst, const place &src, uint32_t tid, bool move_, source_loc loc) {
     const auto &t = sema_.types[tid];
+    if (t.kind == sem_type_kind::variant_t) {
+      operand tag = temp_of(discriminant_of(src), loc);
+      block_id done = new_block();
+      block_id invalid = new_block();
+      std::vector<switch_case> cases;
+      for (uint32_t i = 0; i < t.variant_alts.size(); ++i) cases.push_back({i, new_block()});
+      switch_to(std::move(tag), cases, invalid, loc);
+      for (const auto &arm : cases) {
+        cur_ = arm.target;
+        const auto alt = static_cast<uint32_t>(arm.value);
+        std::optional<operand> payload;
+        if (t.variant_alts[alt] != tid_unit_) {
+          place from = downcast(src, alt);
+          payload = move_ ? take(std::move(from), loc) : read(std::move(from), loc);
+        }
+        assign(dst, variant_rv(tid, alt, std::move(payload)), loc);
+        goto_block(done, loc);
+      }
+      cur_ = invalid;
+      terminate_kind(terminator_kind::unreachable, loc);
+      cur_ = done;
+      return;
+    }
+    if (t.kind == sem_type_kind::array_t) {
+      assign(dst, use_of(zero_of(tid)), loc);
+      for_each_array_index(t.array_len, loc, [&](const projection_elem &index) {
+        place from = src;
+        place to = dst;
+        from.proj.push_back(index);
+        to.proj.push_back(index);
+        from.proj.back().type_id = to.proj.back().type_id = t.elem_type_id;
+        transfer(to, from, t.elem_type_id, move_, loc);
+      });
+      return;
+    }
     const std::string &sym = move_ ? t.move_symbol : t.copy_symbol;
     if (t.kind == sem_type_kind::class_t && !sym.empty()) {
       auto fit = mod_.fns.find(sym);
@@ -1126,7 +1169,7 @@ private:
       const sem_fn &f = sema_.functions[fit->second];
       if (f.params.size() != 2) throw unsupported{"special member of " + t.name, loc};
       for (const auto &pp : f.params) {
-        if (pp.type_id != tid || !param_passed_by_ptr(pp, sema_.types[pp.type_id], f.is_copy, f.export_abi == "C")) {
+        if (pp.type_id != tid || !param_passed_by_ptr(pp, f)) {
           throw unsupported{"special member of " + t.name, loc};
         }
       }
@@ -1196,6 +1239,11 @@ private:
       assign(place::local(t), ref_to(e, want), e->loc);
       return operand::copy_of(place::local(t));
     }
+    if (wt.kind == sem_type_kind::variant_t) {
+      local_id t = new_temp(want, e->loc);
+      assign(place::local(t), wrap_variant(e, want), e->loc);
+      return operand::copy_of(place::local(t));
+    }
     if (ht.kind == sem_type_kind::ref_t) {
       place p = target_place(e);
       if (place_type(b_, sema_, p) != want) throw unsupported{"conversion " + ht.name + " -> " + wt.name, e->loc};
@@ -1203,11 +1251,6 @@ private:
       if (!fixed && !has_custom(want, false)) return operand::copy_of(std::move(p));
       local_id t = new_temp(want, e->loc);
       assign(place::local(t), use_of(read(std::move(p), e->loc)), e->loc);
-      return operand::copy_of(place::local(t));
-    }
-    if (wt.kind == sem_type_kind::variant_t) {
-      local_id t = new_temp(want, e->loc);
-      assign(place::local(t), wrap_variant(e, want), e->loc);
       return operand::copy_of(place::local(t));
     }
     if (wt.kind == sem_type_kind::runtime_iface_t) {
@@ -1290,7 +1333,7 @@ private:
       }
       // `ref mut T` -> `ref T`, a reference to a derived class, a place of `T` or of a derived
       // class: the same address.
-      const bool from_ref = ht.kind == sem_type_kind::ref_t &&
+      const bool from_ref = ht.kind == sem_type_kind::ref_t && (!alt.is_mut_ref || ht.is_mut_ref) &&
                             (ht.elem_type_id == alt.elem_type_id || derives_from(ht.elem_type_id, alt.elem_type_id));
       const bool from_place = ht.kind != sem_type_kind::ref_t && (have == alt.elem_type_id || derives_from(have, alt.elem_type_id));
       if (from_ref || from_place) {
@@ -1629,6 +1672,10 @@ private:
         return;
       case expr_kind::type_ctor:
       case expr_kind::tuple_lit:
+        if (sema_.types[ei.type_id].kind == sem_type_kind::unit && e->elems.empty()) {
+          assign(dst, use_of(default_operand(ei.type_id, e->loc)), e->loc);
+          return;
+        }
         if (sema_.types[ei.type_id].kind == sem_type_kind::union_t && e->elems.empty()) {
           assign(dst, use_of(zero_of(ei.type_id)), e->loc);
           return;
@@ -1688,7 +1735,7 @@ private:
           if (fit == mod_.fns.end()) throw unsupported{"literal operator", e->loc};
           const sem_fn &f = sema_.functions[fit->second];
           if (f.params.size() != 1 || sema_.types[f.params[0].type_id].kind != sem_type_kind::view_t ||
-              param_passed_by_ptr(f.params[0], sema_.types[f.params[0].type_id], f.is_copy, f.export_abi == "C")) {
+              param_passed_by_ptr(f.params[0], f)) {
             throw unsupported{"literal operator signature", e->loc};
           }
           emit_call(fit->second, {str_const(ei.const_str, f.params[0].type_id)}, dst, e->loc);
@@ -1770,8 +1817,49 @@ private:
     return operand::constant_of(std::move(c));
   }
 
+  template <typename Body>
+  void for_each_array_index(uint64_t length, source_loc loc, Body body) {
+    local_id i = new_temp(tid_usize_, loc);
+    place index = place::local(i);
+    assign(index, use_of(int_const(tid_usize_, 0)), loc);
+    block_id cond = new_block();
+    block_id next = new_block();
+    block_id done = new_block();
+    goto_block(cond, loc);
+    cur_ = cond;
+    operand in_bounds = temp_of(binary_rv(binop::lt, operand::copy_of(index),
+                                         int_const(tid_usize_, length), tid_bool_), loc);
+    branch(std::move(in_bounds), next, done, loc);
+    cur_ = next;
+    projection_elem proj;
+    proj.kind = proj_kind::index;
+    proj.a = i;
+    body(proj);
+    assign(index, binary_rv(binop::add, operand::copy_of(index),
+                            int_const(tid_usize_, 1), tid_usize_), loc);
+    goto_block(cond, loc);
+    cur_ = done;
+  }
+
+  bool has_tagged_default(uint32_t tid) const {
+    const auto &t = sema_.types[tid];
+    if (t.kind == sem_type_kind::variant_t) {
+      auto tag = alt_index(t, tid_unit_);
+      return tag && *tag != 0;
+    }
+    if (t.kind == sem_type_kind::array_t) {
+      return t.array_len != 0 && has_tagged_default(t.elem_type_id);
+    }
+    if (t.kind == sem_type_kind::tuple_t || t.kind == sem_type_kind::class_t) {
+      for (const auto &f : t.fields) {
+        if (has_tagged_default(f.type_id)) return true;
+      }
+    }
+    return false;
+  }
+
   // The default value of `tid`: class field defaults,
-  // tuples field by field, zero for everything else (arrays included).
+  // tuples field by field, and variants with their void alternative selected.
   operand default_operand(uint32_t tid, source_loc loc) {
     require_value(tid, loc);
     const auto &t = sema_.types[tid];
@@ -1793,6 +1881,24 @@ private:
       std::vector<operand> ops;
       for (const auto &f : t.fields) ops.push_back(default_operand(f.type_id, loc));
       return aggregate_temp(aggregate_kind::tuple, tid, std::move(ops), loc);
+    }
+    if (t.kind == sem_type_kind::variant_t) {
+      auto unit = alt_index(t, tid_unit_);
+      if (!unit) throw unsupported{"default construction of " + t.name, loc};
+      local_id tmp = new_temp(tid, loc);
+      assign(place::local(tmp), variant_rv(tid, *unit, std::nullopt), loc);
+      return operand::copy_of(place::local(tmp));
+    }
+    if (t.kind == sem_type_kind::array_t && has_tagged_default(tid)) {
+      place arr = place::local(new_temp(tid, loc));
+      assign(arr, use_of(zero_of(tid)), loc);
+      for_each_array_index(t.array_len, loc, [&](projection_elem index) {
+        index.type_id = t.elem_type_id;
+        place elem = arr;
+        elem.proj.push_back(index);
+        assign(elem, use_of(default_operand(t.elem_type_id, loc)), loc);
+      });
+      return operand::move_of(arr);
     }
     return zero_of(tid);
   }
@@ -1828,8 +1934,7 @@ private:
         b.scopes_ = std::move(saved);
       }
     } guard{*this, saved_info, saved_scopes};
-    if (info(f.default_expr).type_id != f.type_id) throw unsupported{"field default conversion", loc};
-    return materialize(f.default_expr);
+    return coerce(f.default_expr, f.type_id, true);
   }
 
   // `C{...}` / `{...}` filling every field: given arguments by field, declared defaults for the
@@ -2647,8 +2752,7 @@ private:
     }
   }
 
-  // `fp(args)` through a raw `fn_ptr`: the pointer is read first, then the arguments; one
-  // passed by address that is not a place of the parameter type goes through a temporary.
+  // `fp(args)` through a raw `fn_ptr`: the pointer is read first, then the arguments.
   void lower_fn_ptr_call(const expr *e, const expr_info &ei, const place &dst) {
     const auto &fpt = sema_.types[ei.target_elem_tid];
     if (fpt.kind != sem_type_kind::fn_ptr_t || !e->lhs || e->elems.size() != fpt.fn_ptr_params.size() ||
@@ -2661,33 +2765,16 @@ private:
     t.ck = callee_kind::fn_ptr;
     t.loc = e->loc;
     t.callee = coerce(e->lhs.get(), ei.target_elem_tid, true);
-    std::vector<place> temps;
     for (size_t i = 0; i < fpt.fn_ptr_params.size(); ++i) {
       const uint32_t pt = fpt.fn_ptr_params[i];
       require_value(pt, e->loc);
-      const bool by_ptr = i < ei.runtime_arg_is_mut.size() && ei.runtime_arg_is_mut[i];
-      const expr *a = e->elems[i].get();
-      t.type_args.push_back(by_ptr ? 1u : 0u);
-      if (!by_ptr) {
-        t.args.push_back(coerce(a, pt, true));
-        continue;
-      }
-      auto p = lower_place(a);
-      if (p) deref_all(*p);
-      if (!p || place_type(b_, sema_, *p) != pt) {
-        local_id tmp = new_temp(pt, a->loc);
-        coerce_into(a, pt, place::local(tmp));
-        p = place::local(tmp);
-        if (needs_drop(pt)) temps.push_back(*p);
-      }
-      t.args.push_back(operand::copy_of(std::move(*p)));
+      t.args.push_back(coerce(e->elems[i].get(), pt, true));
     }
     t.dest = dst;
     block_id next = new_block();
     t.target = next;
     terminate(std::move(t));
     cur_ = next;
-    drop_temps(temps, e->loc);
   }
 
   void lower_call(const expr *e, const expr_info &ei, const place &dst) {
@@ -2732,6 +2819,15 @@ private:
       if (has_custom(ei.target_elem_tid, false) || ei.type_id != ei.target_elem_tid) throw unsupported{"get of this type", e->loc};
       require_value(ei.type_id, e->loc);
       assign(dst, use_of(operand::copy_of(smart_payload(e->lhs->lhs.get(), ei.target_elem_tid))), e->loc);
+      return;
+    }
+    if (ei.builtin == expr_builtin_op::smart_borrow) {
+      rvalue rv;
+      rv.kind = rvalue_kind::ref;
+      rv.type_id = ei.type_id;
+      rv.bk = sema_.types[ei.type_id].is_mut_ref ? borrow_kind::mut : borrow_kind::shared;
+      rv.p = smart_payload(e->lhs->lhs.get(), ei.target_elem_tid);
+      assign(dst, std::move(rv), e->loc);
       return;
     }
     if (ei.builtin == expr_builtin_op::shared_clone || ei.builtin == expr_builtin_op::shared_strong_count) {
@@ -2805,7 +2901,7 @@ private:
     if (is_method && ei.is_smart_deref) {
       // The receiver is the owner's payload.
       const auto &tp = callee.params[0];
-      if (!param_passed_by_ptr(tp, sema_.types[tp.type_id], callee.is_copy, callee.export_abi == "C")) {
+      if (!param_passed_by_ptr(tp, callee)) {
         throw unsupported{"receiver passed by value", e->loc};
       }
       place recv = smart_payload(es[0], ei.is_functor_call ? ei.target_elem_tid : tp.type_id);
@@ -2903,8 +2999,7 @@ private:
   }
 
   // A method of `runtime I` (or a `runtime fn` callable) through the witness. The receiver is
-  // read first, then the arguments; one passed by pointer is a place or a temporary dropped
-  // after the call.
+  // read first, then the arguments.
   void lower_virtual_call(const expr *e, const expr_info &ei, const place &dst) {
     if (!ei.call_args.empty() || ei.va_param_slot != UINT32_MAX) throw unsupported{"call form", e->loc};
     const expr *recv_e = ei.is_functor_call ? e->lhs.get() : (e->lhs ? e->lhs->lhs.get() : nullptr);
@@ -2933,29 +3028,15 @@ private:
     } else {
       t.callee = later_call ? materialize(recv_e) : lower_operand(recv_e);
     }
-    std::vector<place> temps;
     for (size_t k = 0; k < ei.runtime_arg_indices.size(); ++k) {
       const expr *a = e->elems.at(ei.runtime_arg_indices[k]).get();
       const uint32_t pt = meth.param_types[k];
       require_value(pt, a->loc);
-      const bool by_ptr = k < ei.runtime_arg_is_mut.size() && ei.runtime_arg_is_mut[k];
-      if (by_ptr) {
-        std::optional<place> p = lower_place(a);
-        if (p) deref_all(*p);
-        if (!p || place_type(b_, sema_, *p) != pt) {
-          local_id tmp = new_temp(pt, a->loc);
-          coerce_into(a, pt, place::local(tmp));
-          p = place::local(tmp);
-          if (needs_drop(pt)) temps.push_back(*p);
-        }
-        t.args.push_back(operand::copy_of(std::move(*p)));
-      } else {
-        bool fixed = false;
-        for (size_t j = k + 1; j < ei.runtime_arg_indices.size(); ++j) {
-          fixed = fixed || has_call(e->elems.at(ei.runtime_arg_indices[j]).get());
-        }
-        t.args.push_back(coerce(a, pt, fixed));
+      bool fixed = false;
+      for (size_t j = k + 1; j < ei.runtime_arg_indices.size(); ++j) {
+        fixed = fixed || has_call(e->elems.at(ei.runtime_arg_indices[j]).get());
       }
+      t.args.push_back(coerce(a, pt, fixed));
     }
     t.dest = dst;
     t.loc = e->loc;
@@ -2963,7 +3044,6 @@ private:
     t.target = next;
     terminate(std::move(t));
     cur_ = next;
-    drop_temps(temps, e->loc);
   }
 
   // `unique(T, init)` / `shared(T, init)`: the initial value moves into the intrinsic; under
@@ -3012,11 +3092,22 @@ private:
     place f = std::move(tup);
     push_field(f, j, tt.fields[j].type_id, loc);
     uint32_t ft = place_type(b_, sema_, f);
+    const auto &wt = sema_.types[want];
+    if (wt.kind == sem_type_kind::ref_t && ft != want) {
+      deref_all(f);
+      if (!as_type(f, wt.elem_type_id)) throw unsupported{"spread reference conversion", loc};
+      rvalue rv;
+      rv.kind = rvalue_kind::ref;
+      rv.bk = wt.is_mut_ref ? borrow_kind::mut : borrow_kind::shared;
+      rv.type_id = want;
+      rv.p = std::move(f);
+      return temp_of(std::move(rv), loc);
+    }
     operand v;
     if (sema_.types[ft].kind == sem_type_kind::ref_t && sema_.types[want].kind != sem_type_kind::ref_t) {
       deref_all(f);
       ft = place_type(b_, sema_, f);
-      v = operand::copy_of(std::move(f));
+      v = read(std::move(f), loc);
     } else {
       v = read(std::move(f), loc);
     }
@@ -3096,7 +3187,7 @@ private:
         const auto &prm = callee.params[p_offset + k];
         const uint32_t pt = prm.type_id;
         require_value(pt, e->loc);
-        const bool by_ptr = param_passed_by_ptr(prm, sema_.types[pt], callee.is_copy, callee.export_abi == "C");
+        const bool by_ptr = param_passed_by_ptr(prm, callee);
         if (by_ptr != ca.by_ptr && ca.kind != call_arg_source::kind_t::va_pack) throw unsupported{"argument passing", e->loc};
         switch (ca.kind) {
           case call_arg_source::kind_t::va_pack:
@@ -3154,7 +3245,7 @@ private:
         out.push_back(pack(nullptr, ei.va_arg_start, ei.va_arg_count));
         continue;
       }
-      const bool by_ptr = param_passed_by_ptr(prm, sema_.types[pt], callee.is_copy, callee.export_abi == "C");
+      const bool by_ptr = param_passed_by_ptr(prm, callee);
       out.push_back(by_value(e->elems.at(ai).get(), pt, by_ptr, true));
     }
   }
@@ -3171,7 +3262,12 @@ private:
       if (p.is_this && first_param + i == 0) {
         // The receiver's own place (a derived class's base prefix), or a temporary of its
         // own type dropped after the call.
-        std::optional<place> a = lower_place(es[i]);
+        std::optional<place> a;
+        if (sema_.types[info(es[i]).type_id].kind == sem_type_kind::ref_t) {
+          a = target_place(es[i]);
+        } else {
+          a = lower_place(es[i]);
+        }
         if (a) deref_all(*a);
         if (!a) {
           const uint32_t rt = info(es[i]).type_id;
@@ -3185,7 +3281,7 @@ private:
         out.push_back(operand::copy_of(std::move(*a)));
         continue;
       }
-      if (param_passed_by_ptr(p, pt, callee.is_copy, callee.export_abi == "C")) {
+      if (param_passed_by_ptr(p, callee)) {
         // Passed by address: the argument's own place (seen through references), or a
         // temporary holding its value.
         std::optional<place> a = lower_place(es[i]);
@@ -3220,7 +3316,7 @@ private:
       const sem_fn &f = sema_.functions[fit->second];
       if (f.params.size() != 2) throw unsupported{"swap of " + t.name, loc};
       for (const auto &pp : f.params) {
-        if (pp.type_id != tid || !param_passed_by_ptr(pp, sema_.types[pp.type_id], f.is_copy, f.export_abi == "C")) {
+        if (pp.type_id != tid || !param_passed_by_ptr(pp, f)) {
           throw unsupported{"swap of " + t.name, loc};
         }
       }
@@ -3517,7 +3613,7 @@ private:
       if (fit == mod_.fns.end()) throw unsupported{"operator function", s->loc};
       const sem_fn &f = sema_.functions[fit->second];
       if (f.params.size() != 2 || !f.params[0].is_this) throw unsupported{"operator signature", s->loc};
-      if (param_passed_by_ptr(f.params[1], sema_.types[f.params[1].type_id], f.is_copy, f.export_abi == "C") !=
+      if (param_passed_by_ptr(f.params[1], f) !=
           si->op_assign_rhs_by_ptr) {
         throw unsupported{"operator argument passing", s->loc};
       }
@@ -3970,7 +4066,7 @@ private:
     const sem_fn &init_fn = sema_.functions[init_it->second];
     const sem_fn &next_fn = sema_.functions[next_it->second];
     for (const sem_fn *f : {&init_fn, &next_fn}) {
-      if (f->params.empty() || !param_passed_by_ptr(f->params[0], sema_.types[f->params[0].type_id], f->is_copy, f->export_abi == "C")) {
+      if (f->params.empty() || !param_passed_by_ptr(f->params[0], *f)) {
         throw unsupported{"iterator passing", s->loc};
       }
     }
@@ -4029,14 +4125,14 @@ private:
     scopes_.pop_back();
   }
 
-  // `for const x := tuple` is unrolled: each iteration has its own semantic tables.
+  // `const for x := tuple` is unrolled: each iteration has its own semantic tables.
   void lower_for_const(const stmt *s, const stmt_info &si) {
     std::optional<place> tup;
     if (!si.is_const_for_type_tuple) {
       const uint32_t tt = si.iter_src_tid;
       if (s->is_mut) {
         tup = lower_place(s->expr1.get());
-        if (!tup) throw unsupported{"for const mut over a temporary", s->loc};
+        if (!tup) throw unsupported{"const for mut over a temporary", s->loc};
         deref_all(*tup);
       } else {
         // The tuple is read once (with user `copy`); its elements are bitwise copies.
@@ -4044,7 +4140,7 @@ private:
         tup = hold_temp(s->expr1.get(), tt);
       }
       if (place_type(b_, sema_, *tup) != tt || sema_.types[tt].kind != sem_type_kind::tuple_t) {
-        throw unsupported{"for const source", s->loc};
+        throw unsupported{"const for source", s->loc};
       }
     }
     const auto *saved_e = einfo_;
@@ -4057,7 +4153,7 @@ private:
       sinfo_ = sit != sema_.fn_stmt_info.end() ? &sit->second : nullptr;
       scopes_.emplace_back();
       if (!it.is_type_iter) {
-        if (!tup) throw unsupported{"for const element", s->loc};
+        if (!tup) throw unsupported{"const for element", s->loc};
         place f = *tup;
         push_field(f, it.field_idx, it.elem_tid, s->loc);
         if (s->is_mut) {

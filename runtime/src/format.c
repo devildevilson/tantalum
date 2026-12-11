@@ -48,6 +48,7 @@ const char *ta_status_str(ta_status_t st) {
         case TA_ERR_PKG_FORMAT:               return "malformed .tapkg archive or manifest";
         case TA_ERR_PKG_FORBIDDEN_FILE:       return "forbidden path or file (.tasec/traversal/non-regular) in .tapkg";
         case TA_ERR_PKG_COMPRESS:             return "zstd compression or decompression failed";
+        case TA_ERR_INVALID_STATE:            return "operation is not valid in the current lifecycle state";
         default:                              return "unknown error";
     }
 }
@@ -375,7 +376,7 @@ ta_status_t ta_parse_export_block(const uint8_t *data, size_t len,
         !cur_read_u16(&c, &h->reserved)) {
         return TA_ERR_TRUNCATED;
     }
-    if (h->format_version != TA_FORMAT_VERSION_V1) {
+    if (h->format_version != TA_EXPORT_FORMAT_VERSION) {
         return TA_ERR_UNSUPPORTED_VERSION;
     }
     if (h->reserved != 0) {
@@ -648,6 +649,7 @@ ta_status_t ta_parse_export_block(const uint8_t *data, size_t len,
                     break;
                 }
                 case TA_TYPE_KIND_FN_PTR: {
+                    if (strcmp(h->abi_profile, TA_ABI_PROFILE_C) != 0) { st = TA_ERR_BAD_ABI_PROFILE; goto fail; }
                     uint32_t rtid = 0, pcnt = 0;
                     if (!cur_read_u32(&c, &rtid) || !cur_read_u32(&c, &pcnt)) {
                         st = TA_ERR_TRUNCATED; goto fail;
@@ -669,7 +671,7 @@ ta_status_t ta_parse_export_block(const uint8_t *data, size_t len,
                             st = TA_ERR_TRUNCATED; goto fail;
                         }
                         if (!is_all_zero(pr3, 3)) { st = TA_ERR_NONZERO_RESERVED; goto fail; }
-                        if (!valid_type_id(ptid, h->type_count) || !valid_pass_mode(pm)) {
+                        if (!valid_type_id(ptid, h->type_count) || pm > TA_PASS_MUT_VALUE) {
                             st = TA_ERR_INVALID_INDEX; goto fail;
                         }
                         out_view->types[i].fn_params[p].type_id = ptid;
@@ -1703,12 +1705,14 @@ ta_status_t ta_build_export_block(const ta_export_build_input_t *in,
                 }
             }
             if (t->kind == TA_TYPE_KIND_FN_PTR) {
+                if (strcmp(abi, TA_ABI_PROFILE_C) != 0) { st = TA_ERR_BAD_ABI_PROFILE; goto fail; }
                 if (!valid_type_id(t->fn_ret_tid, in->type_count)) {
                     st = TA_ERR_INVALID_INDEX; goto fail;
                 }
+                if (t->fn_param_cnt && !t->fn_params) { st = TA_ERR_INVALID_ARG; goto fail; }
                 for (uint32_t p = 0; p < t->fn_param_cnt; ++p) {
                     if (!valid_type_id(t->fn_params[p].type_id, in->type_count) ||
-                        !valid_pass_mode(t->fn_params[p].pass_mode)) {
+                        t->fn_params[p].pass_mode > TA_PASS_MUT_VALUE) {
                         st = TA_ERR_INVALID_INDEX; goto fail;
                     }
                 }
@@ -1822,7 +1826,7 @@ ta_status_t ta_build_export_block(const ta_export_build_input_t *in,
 
     /* Header (96 bytes) */
     if (!buf_push_bytes(out_buf, TA_MAGIC_EXPORT, 4) ||
-        !buf_push_u16(out_buf, TA_FORMAT_VERSION_V1) ||
+        !buf_push_u16(out_buf, TA_EXPORT_FORMAT_VERSION) ||
         !buf_push_u16(out_buf, 0) ||
         !buf_push_ascii_field(out_buf, triplet, TA_TRIPLET_SIZE) ||
         !buf_push_ascii_field(out_buf, abi, TA_ABI_PROFILE_SIZE) ||

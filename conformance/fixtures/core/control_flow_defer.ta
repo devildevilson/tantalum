@@ -29,11 +29,11 @@ fn is_odd(n : i32) : bool {
 class calc {
   base : i32 = 10
 
-  fn compute(this : self, x : i32, mult : i32 = 2) : i32
+  fn compute(x : i32, mult : i32 = 2) : i32
 }
 
 impl calc {
-  fn compute(this : self, x : i32, mult : i32 = 2) : i32 {
+  fn compute(x : i32, mult : i32 = 2) : i32 {
     return this.base + x * mult
   }
 }
@@ -59,7 +59,7 @@ fn maybe_fail(fail_flag : bool) : variant(i32, error) {
   return 100
 }
 
-fn defer_order(log : mut i32) : void {
+fn defer_order(log : ref mut i32) : void {
   defer log = log * 10 + 1
   defer {
     log = log * 10 + 2
@@ -67,7 +67,7 @@ fn defer_order(log : mut i32) : void {
   log = log * 10 + 9
 }
 
-fn errdefer_test(log : mut i32, fail_it : bool) : variant(i32, error) {
+fn errdefer_test(log : ref mut i32, fail_it : bool) : variant(i32, error) {
   defer log = log * 10 + 1
   errdefer log = log * 10 + 7
   v := maybe_fail(fail_it) or return err
@@ -75,7 +75,7 @@ fn errdefer_test(log : mut i32, fail_it : bool) : variant(i32, error) {
   return v + 5
 }
 
-fn defer_in_loop(log : mut i32) : void {
+fn defer_in_loop(log : ref mut i32) : void {
   for i : mut = 0; i < 4; i += 1 {
     defer log = log * 10 + (i + 1)
     if i == 1 { continue }
@@ -90,13 +90,13 @@ fn defer_in_loop(log : mut i32) : void {
 class bits_box {
   val : mut u32 = 0
 
-  fn operator<<=(this : mut self, s : u32) {
+  mut fn operator<<=(s : u32) {
     this.val <<= s
   }
-  fn operator>>=(this : mut self, s : u32) {
+  mut fn operator>>=(s : u32) {
     this.val >>= s
   }
-  fn operator%=(this : mut self, m : u32) {
+  mut fn operator%=(m : u32) {
     this.val %= m
   }
 }

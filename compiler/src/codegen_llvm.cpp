@@ -639,11 +639,49 @@ LLVMValueRef llvm_emitter::make_const_str_view_for_elem(const std::string &utf8,
 }
 
 
+LLVMValueRef llvm_emitter::static_default(uint32_t tid) {
+  const auto &t = sema_.types[tid];
+  LLVMTypeRef ty = llvm_types_[tid];
+  if (t.kind == sem_type_kind::variant_t) {
+    uint32_t tag = 0;
+    while (tag < t.variant_alts.size() && sema_.types[t.variant_alts[tag]].kind != sem_type_kind::unit) ++tag;
+    if (tag != 0 && tag < t.variant_alts.size()) {
+      if (LLVMGetTypeKind(ty) == LLVMIntegerTypeKind) return LLVMConstInt(ty, tag, 0);
+      // Variant tags occupy the low bytes of the first storage word on linux-x86_64.
+      std::vector<LLVMValueRef> words(LLVMCountStructElementTypes(ty));
+      for (unsigned i = 0; i < words.size(); ++i) words[i] = LLVMConstNull(LLVMStructGetTypeAtIndex(ty, i));
+      LLVMTypeRef head = LLVMStructGetTypeAtIndex(ty, 0);
+      if (LLVMGetTypeKind(head) == LLVMArrayTypeKind) {
+        LLVMTypeRef word = LLVMGetElementType(head);
+        std::vector<LLVMValueRef> values(LLVMGetArrayLength2(head), LLVMConstNull(word));
+        values[0] = LLVMConstInt(word, tag, 0);
+        words[0] = LLVMConstArray2(word, values.data(), values.size());
+      } else {
+        words[0] = LLVMConstInt(head, tag, 0);
+      }
+      return LLVMConstNamedStruct(ty, words.data(), static_cast<unsigned>(words.size()));
+    }
+  } else if (t.kind == sem_type_kind::array_t && t.array_len != 0) {
+    LLVMValueRef elem = static_default(t.elem_type_id);
+    if (!LLVMIsNull(elem)) {
+      std::vector<LLVMValueRef> values(t.array_len, elem);
+      return LLVMConstArray2(llvm_types_[t.elem_type_id], values.data(), values.size());
+    }
+  } else if (t.kind == sem_type_kind::tuple_t || t.kind == sem_type_kind::class_t) {
+    std::vector<LLVMValueRef> fields;
+    for (const auto &f : t.fields) {
+      fields.push_back(f.is_ref_capture ? LLVMConstNull(ptr_type()) : static_default(f.type_id));
+    }
+    return LLVMConstNamedStruct(ty, fields.data(), static_cast<unsigned>(fields.size()));
+  }
+  return LLVMConstNull(ty);
+}
+
 void llvm_emitter::declare_static_vars() {
   for (const auto &sv : sema_.static_vars) {
     const auto &st = sema_.types[sv.type_id];
     LLVMTypeRef sty = llvm_types_[sv.type_id];
-    LLVMValueRef init_c = LLVMConstNull(sty);
+    LLVMValueRef init_c = sv.zero_init ? static_default(sv.type_id) : LLVMConstNull(sty);
     if (!sv.zero_init) {
       if (sv.init.is_int) {
         if (st.kind == sem_type_kind::pointer) {
@@ -1046,7 +1084,7 @@ bool llvm_emitter::build_exported_taexps(std::vector<emitted_export_block> &out_
         for (size_t pi = 0; pi < t.fn_ptr_params.size(); ++pi) {
           bool pm = (pi < t.fn_ptr_param_mut.size() && t.fn_ptr_param_mut[pi]);
           fps.push_back({map_tid(t.fn_ptr_params[pi]),
-                         static_cast<uint8_t>(pm ? TA_PASS_MUT_BORROW : TA_PASS_BORROW)});
+                         static_cast<uint8_t>(pm ? TA_PASS_MUT_VALUE : TA_PASS_VALUE)});
         }
         ts.kind = TA_TYPE_KIND_FN_PTR;
         ts.size = 8;
@@ -1135,13 +1173,13 @@ bool llvm_emitter::build_exported_taexps(std::vector<emitted_export_block> &out_
           bool pcop = (p < meth.param_is_copy.size()) && meth.param_is_copy[p];
           bool pmov = (p < meth.param_is_move.size()) && meth.param_is_move[p];
           uint8_t pm = pcop ? TA_PASS_COPY
-                            : (pmut ? TA_PASS_MUT_BORROW
-                                    : (pmov ? TA_PASS_MOVE : TA_PASS_BORROW));
+                            : (pmut ? TA_PASS_MUT_VALUE
+                                    : (pmov ? TA_PASS_MOVE : TA_PASS_VALUE));
           ps.push_back({map_tid(meth.param_types[p]), pm});
         }
         ta_iface_method_spec_t ms{};
         ms.name = meth.name.c_str();
-        ms.receiver_mode = meth.receiver_mut ? TA_PASS_MUT_BORROW : TA_PASS_BORROW;
+        ms.receiver_mode = meth.receiver_mut ? TA_PASS_MUT_VALUE : TA_PASS_VALUE;
         ms.ret_type_id = map_tid(meth.ret_type);
         ms.params = ps.empty() ? nullptr : ps.data();
         ms.param_count = static_cast<uint32_t>(ps.size());
@@ -1164,8 +1202,8 @@ bool llvm_emitter::build_exported_taexps(std::vector<emitted_export_block> &out_
       ps.reserve(sf->params.size());
       for (const auto &p : sf->params) {
         uint8_t pm = p.is_copy ? TA_PASS_COPY
-                               : (p.is_mut ? TA_PASS_MUT_BORROW
-                                           : (p.is_move ? TA_PASS_MOVE : TA_PASS_BORROW));
+                               : (p.is_mut ? TA_PASS_MUT_VALUE
+                                           : (p.is_move ? TA_PASS_MOVE : TA_PASS_VALUE));
         ps.push_back({map_tid(p.type_id), pm});
       }
       ta_fn_spec_t fs{};

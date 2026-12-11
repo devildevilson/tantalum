@@ -223,8 +223,8 @@ std::vector<uint8_t> build_synthetic_tadyn(const std::vector<uint8_t> &manifest,
 
 void test_taex_canonical_roundtrip() {
     ta_fn_param_spec_t p_add[2] = {
-        {TA_TYPE_I32, TA_PASS_BORROW},
-        {TA_TYPE_I32, TA_PASS_BORROW},
+        {TA_TYPE_I32, TA_PASS_VALUE},
+        {TA_TYPE_I32, TA_PASS_VALUE},
     };
     ta_fn_spec_t fns_a[2] = {
         {"zeta", nullptr, TA_FN_FLAG_PURE, TA_TYPE_I32, p_add, 2},
@@ -256,6 +256,7 @@ void test_taex_canonical_roundtrip() {
 
     ta_export_view_t view{};
     CHECK_EQ(ta_parse_export_block(buf_a.data, buf_a.len, &view), TA_OK);
+    CHECK_EQ(view.header.format_version, TA_EXPORT_FORMAT_VERSION);
     CHECK_EQ(view.header.fn_count, 2u);
     CHECK_EQ(view.header.pub_error_count, 2u);
     CHECK_TRUE(std::memcmp(view.exec_api_hash, hash_a, TA_HASH_SIZE) == 0);
@@ -267,6 +268,8 @@ void test_taex_canonical_roundtrip() {
     CHECK_TRUE(std::string_view(s1.ptr, s1.len) == "zeta");
 
     ta_export_view_free(&view);
+    buf_a.data[4] = TA_FORMAT_VERSION_V1;
+    CHECK_EQ(ta_parse_export_block(buf_a.data, buf_a.len, &view), TA_ERR_UNSUPPORTED_VERSION);
     ta_buf_free(&buf_a);
     ta_buf_free(&buf_b);
 }

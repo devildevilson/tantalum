@@ -18,7 +18,7 @@ fn sum_view(v : view(i32)) : i32 {
 class it_state {
   n : i32 = 0
 
-  fn next(this : mut self) : variant(i32, void) {
+  mut fn next() : variant(i32, void) {
     if this.n >= 3 {
       return {}
     }
@@ -28,7 +28,7 @@ class it_state {
 }
 
 class counter {
-  fn iter(this : self) : it_state {
+  fn iter() : it_state {
     return it_state{0}
   }
 }
@@ -43,7 +43,7 @@ fn count_up(c : counter) : i32 {
 
 fn sum_va(xs : vaargs i32) : i32 {
   acc : mut i32 = 0
-  for const v := xs {
+  const for v := xs {
     acc += v
   }
   return acc
@@ -107,7 +107,7 @@ fn call_ptr(p : fn_ptr(i32) : i32, x : i32) : i32 {
 class v2 {
   x : i32 = 0
 
-  pure fn operator+(this : self, o : self) : v2 {
+  pure fn operator+(o : self) : v2 {
     return v2{this.x + o.x}
   }
 }
@@ -119,7 +119,7 @@ fn add_v2(a : v2, b : v2) : i32 {
 class base_t {
   id : i32 = 1
 
-  fn get_id(this : self) : i32 {
+  fn get_id() : i32 {
     return this.id
   }
 }

@@ -615,6 +615,11 @@ uint32_t analyzer::ensure_witness(uint32_t class_tid, uint32_t iface_idx, source
       fail(loc, "internal error: class '" + ct.name + "' missing method '" + rm.name + "' for witness");
       return 0;
     }
+    const auto &params = res_.functions[midx].params;
+    if (!rm.receiver_mut && !params.empty() && params[0].is_this && params[0].is_mut) {
+      fail(loc, "mutating method '" + mkey + "' does not match interface '" + ifc.name + "'");
+      return 0;
+    }
     res_.functions[midx].is_used = true;
     w.method_symbols.push_back(res_.functions[midx].elf_symbol);
   }
@@ -702,6 +707,7 @@ void analyzer::recompute_all_drop_props() {
           nd = de = mo = cr = false;
           cdc = false;
           for (uint32_t atid : t.variant_alts) {
+            cdc = cdc || atid == tid_unit_;
             nd = nd || res_.types[atid].needs_drop;
             de = de || res_.types[atid].drop_has_error;
             mo = mo || res_.types[atid].is_move_only;
@@ -877,6 +883,7 @@ uint32_t analyzer::intern_variant_type(const std::vector<uint32_t> &alts, source
   sem_type t;
   t.kind = sem_type_kind::variant_t;
   t.variant_alts = alts;
+  t.can_default_construct = std::find(alts.begin(), alts.end(), tid_unit_) != alts.end();
   t.name = "variant(";
   uint32_t max_psize = 0;
   uint32_t max_palign = 1;
@@ -1005,8 +1012,8 @@ bool analyzer::type_forbids_pure_param(uint32_t tid) const {
 bool analyzer::validate_pure_signature(const sem_fn &sf, source_loc loc) {
   if (!sf.is_pure) return true;
   for (const auto &p : sf.params) {
-    if (p.is_mut) {
-      fail(loc, "pure function '" + sf.source_name + "' cannot take 'mut' parameter '" + p.name + "'");
+    if (p.is_this && p.is_mut) {
+      fail(loc, "pure method '" + sf.source_name + "' cannot have a mutable receiver");
       return false;
     }
     if (type_forbids_pure_param(p.type_id)) {
@@ -1041,6 +1048,9 @@ bool analyzer::types_assignable(uint32_t actual_tid, uint32_t expected_tid) cons
       (actual_tid == et.elem_type_id || is_derived_from(actual_tid, et.elem_type_id))) {
     return true;
   }
+  if (et.kind == sem_type_kind::variant_t) {
+    return find_variant_matching_alt(expected_tid, actual_tid) >= 0;
+  }
   // Auto-deref: ref T / ref mut T -> T (or target assignable from T)
   if (at.kind == sem_type_kind::ref_t && et.kind != sem_type_kind::ref_t) {
     return types_assignable(at.elem_type_id, expected_tid);
@@ -1065,10 +1075,6 @@ bool analyzer::types_assignable(uint32_t actual_tid, uint32_t expected_tid) cons
       }
     }
     if (same_elems) return true;
-  }
-  // Variant construction from any exact alternative type (or coercible runtime I / ref alternative!)
-  if (et.kind == sem_type_kind::variant_t && find_variant_matching_alt(expected_tid, actual_tid) >= 0) {
-    return true;
   }
   return false;
 }
@@ -1709,7 +1715,7 @@ uint32_t analyzer::resolve_type(const type_expr *te, const std::string &self_cla
         bool expect_type = (i < cfn->params.size() && cfn->params[i].is_type_param);
         if (expect_type) {
           if (a.is_expr || !a.type) {
-            fail(te->loc, "expected type argument for const fn '" + te->name + "'");
+            fail(te->loc, "expected type argument const for fn '" + te->name + "'");
             return tid_unit_;
           }
           uint32_t at = resolve_type(a.type.get(), self_class, param_types, depth + 1,
@@ -1723,7 +1729,7 @@ uint32_t analyzer::resolve_type(const type_expr *te, const std::string &self_cla
           ct_eval_val v;
           if (a.is_expr && a.expr_val) {
             if (!eval_outer_const_arg(a.expr_val.get(), eff_ct_consts, v)) {
-              if (ok()) fail(te->loc, "expected compile-time value argument for const fn '" + te->name + "'");
+              if (ok()) fail(te->loc, "expected compile-time value argument const for fn '" + te->name + "'");
               return tid_unit_;
             }
           } else if (!a.is_expr && a.type && a.type->kind == type_expr_kind::named) {
@@ -2138,7 +2144,8 @@ bool analyzer::verify_class_implements_by_name(const std::string &cname,
     for (const auto &p : sm.params) {
       if (!p.is_this) non_this_params.push_back(p.type_id);
     }
-    if (non_this_params != req_m.param_types || sm.ret_type_id != req_m.ret_type ||
+    if ((!req_m.receiver_mut && !sm.params.empty() && sm.params[0].is_this && sm.params[0].is_mut) ||
+        non_this_params != req_m.param_types || sm.ret_type_id != req_m.ret_type ||
         (req_m.is_pure && !sm.is_pure) || (sm.is_unsafe && !req_m.is_unsafe)) {
       fail(loc, "method '" + key + "' signature/purity/safety does not match interface '" + iface_name + "'");
       return false;

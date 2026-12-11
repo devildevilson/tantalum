@@ -1606,6 +1606,26 @@ uint32_t analyzer::resolve_expr_as_type(const expr *ae) {
 }
 
 
+bool analyzer::check_spread_argument(const expanded_call_arg &arg, uint32_t param_tid) {
+  const auto &target = res_.types[param_tid];
+  const auto &source = res_.types[arg.spread_tid];
+  const expr *tuple = arg.ast_expr;
+  if (target.kind == sem_type_kind::ref_t) {
+    if (source.kind == sem_type_kind::ref_t) return true;
+    if (!is_addressable_lvalue(tuple)) {
+      fail(arg.ast_expr->loc, "cannot borrow a field of a temporary spread tuple");
+      return false;
+    }
+    return !target.is_mut_ref || check_lvalue_mutable(tuple);
+  }
+  const auto &copied = res_.types[strip_ref(arg.spread_tid)];
+  if (copied.is_move_only) {
+    fail(arg.ast_expr->loc, "cannot spread move-only field '" + copied.name + "' into a value parameter");
+    return false;
+  }
+  return true;
+}
+
 bool analyzer::expand_call_args(const expr *call_e, std::vector<expanded_call_arg> &out, bool &used_spread) {
   out.clear();
   used_spread = false;
@@ -1799,12 +1819,8 @@ bool analyzer::instantiate_and_check_template_call(const fn_decl &tmpl, const st
       }
       uint32_t pt = resolve_type(p.type.get(), "", &param_types, 0, nullptr, nullptr, &ct_types, &ct_consts);
       if (!ok()) return false;
-      if (!ea.is_spread) {
-        if (p.is_mut && !p.is_copy && !check_lvalue_mutable(ea.ast_expr)) return false;
-        sem_param tmp_p{p.name, pt, p.is_mut, p.is_copy, p.is_move, p.is_this, p.default_expr.get()};
-        if (!param_passed_by_ptr(tmp_p, res_.types[pt], false)) {
-          if (!prepare_assignment_coercion(ea.ast_expr, act_tid, pt)) return false;
-        }
+      if (!ea.is_spread && !p.is_this) {
+        if (!prepare_assignment_coercion(ea.ast_expr, act_tid, pt)) return false;
       }
       param_types[p.name] = pt;
       arg_checked[i] = true;
@@ -1827,8 +1843,7 @@ bool analyzer::instantiate_and_check_template_call(const fn_decl &tmpl, const st
         expr_info ai = has_arg ? check_expr(ae, hint) : check_default_arg_expr(ae, hint);
         if (!ok()) return false;
         act_tid = ai.type_id;
-        if (has_arg && p.is_mut && !p.is_copy && !check_lvalue_mutable(ae)) return false;
-        if (has_arg && p.is_move && !check_value_consumed(ae, ai.type_id)) return false;
+        if (has_arg && !prepare_assignment_coercion(ae, act_tid, act_tid)) return false;
       }
       if (!type_satisfies_constraint(act_tid, p.type.get(), &ct_types, &ct_consts)) {
         fail(ae_loc->loc,
@@ -1894,6 +1909,7 @@ bool analyzer::instantiate_and_check_template_call(const fn_decl &tmpl, const st
         }
         elem_tids.push_back(elem_dst);
         if (ea.is_spread) {
+          if (!check_spread_argument(ea, elem_dst)) return false;
           va_srcs.push_back({call_arg_source::kind_t::spread_field, ea.elem_idx, ea.spread_field,
                              act_tid, nullptr, false});
         } else {
@@ -1936,9 +1952,8 @@ bool analyzer::instantiate_and_check_template_call(const fn_decl &tmpl, const st
              "': expected " + res_.types[pt].name + ", got " + res_.types[ai.type_id].name);
         return false;
       }
-      if (has_arg && p.is_mut && !p.is_copy && !check_lvalue_mutable(ae)) return false;
-      sem_param tmp_p{p.name, pt, p.is_mut, p.is_copy, p.is_move, p.is_this, p.default_expr.get()};
-      if (has_arg && !param_passed_by_ptr(tmp_p, res_.types[pt], false)) {
+
+      if (has_arg && !p.is_this) {
         if (!prepare_assignment_coercion(ae, ai.type_id, pt)) return false;
       }
     }
@@ -1961,8 +1976,7 @@ bool analyzer::instantiate_and_check_template_call(const fn_decl &tmpl, const st
       rt_is_mut.push_back(false);
       call_srcs.push_back({call_arg_source::kind_t::va_pack, UINT32_MAX, 0, va_tuple_tid, nullptr, false});
     } else {
-      sem_param tmp_p{p.name, pt, p.is_mut, p.is_copy, p.is_move, p.is_this, p.default_expr.get()};
-      bool by_ptr = param_passed_by_ptr(tmp_p, res_.types[pt], false);
+      bool by_ptr = p.is_this;
       bool is_exp_def = (arg_start[i] < eargs.size() && !eargs[arg_start[i]].is_spread &&
                          eargs[arg_start[i]].ast_expr &&
                          eargs[arg_start[i]].ast_expr->kind == expr_kind::default_arg_expr);
@@ -1973,6 +1987,7 @@ bool analyzer::instantiate_and_check_template_call(const fn_decl &tmpl, const st
         call_srcs.push_back({call_arg_source::kind_t::default_arg, UINT32_MAX, 0, pt, p.default_expr.get(), by_ptr});
       } else if (eargs[arg_start[i]].is_spread) {
         const auto &ea = eargs[arg_start[i]];
+        if (!by_ptr && !check_spread_argument(ea, pt)) return false;
         call_srcs.push_back({call_arg_source::kind_t::spread_field, ea.elem_idx, ea.spread_field,
                              ea.spread_tid, nullptr, by_ptr});
       } else {
@@ -2091,7 +2106,6 @@ bool analyzer::probe_concrete_overload(size_t fn_idx, const expr *call_expr, ove
       const expr *ae = eargs[i].ast_expr;
       expr_info ai = check_expr(ae, pt);
       if (!ok() || !types_assignable(ai.type_id, pt)) { viable = false; break; }
-      if (sf.params[i].is_mut && !sf.params[i].is_copy && !check_lvalue_mutable(ae)) { viable = false; break; }
       cand.arg_ranks[i] = {concrete_arg_tier(ae, ai.type_id, pt), ""};
     }
   }
@@ -2225,11 +2239,6 @@ bool analyzer::probe_template_overload(const fn_decl &tmpl, const expr *call_exp
       }
       uint32_t pt = resolve_type(p.type.get(), "", &param_types, 0, nullptr, nullptr, &ct_types, &ct_consts);
       if (!ok()) { viable = false; break; }
-      if (!eargs[arg_start[i]].is_spread && p.is_mut && !p.is_copy &&
-          !check_lvalue_mutable(eargs[arg_start[i]].ast_expr)) {
-        viable = false;
-        break;
-      }
       param_types[p.name] = pt;
       arg_checked[i] = true;
       cand.arg_ranks[arg_start[i]] = {4, "", 0};
@@ -2249,7 +2258,6 @@ bool analyzer::probe_template_overload(const fn_decl &tmpl, const expr *call_exp
         expr_info ai = has_arg ? check_expr(ae, hint) : check_default_arg_expr(ae, hint);
         if (!ok()) { viable = false; break; }
         act_tid = ai.type_id;
-        if (has_arg && p.is_mut && !p.is_copy && !check_lvalue_mutable(ae)) { viable = false; break; }
       }
       if (!type_satisfies_constraint(act_tid, p.type.get(), &ct_types, &ct_consts)) {
         viable = false;
@@ -2324,7 +2332,6 @@ bool analyzer::probe_template_overload(const fn_decl &tmpl, const expr *call_exp
       if (!ae) { viable = false; break; }
       expr_info ai = has_arg ? check_expr(ae, pt) : check_default_arg_expr(ae, pt);
       if (!ok() || !types_assignable(ai.type_id, pt)) { viable = false; break; }
-      if (has_arg && p.is_mut && !p.is_copy && !check_lvalue_mutable(ae)) { viable = false; break; }
       if (has_arg) {
         cand.arg_ranks[arg_start[i]] = {concrete_arg_tier(ae, ai.type_id, pt), ""};
       }
@@ -2367,10 +2374,8 @@ expr_info analyzer::check_concrete_fn_call(size_t fn_idx, const std::string &cna
   std::vector<call_effect_arg> effects;
   for (size_t i = 0; i < sf.params.size(); ++i) {
     uint32_t pt = sf.params[i].type_id;
-    bool pmut = sf.params[i].is_mut && !sf.params[i].is_copy;
     bool want_ref_mut = (res_.types[pt].kind == sem_type_kind::ref_t && res_.types[pt].is_mut_ref);
-    bool by_ptr = param_passed_by_ptr(sf.params[i], res_.types[pt], sf.is_copy,
-                                      sf.export_abi == "C");
+    bool by_ptr = param_passed_by_ptr(sf.params[i], sf);
     bool is_exp_def = (i < eargs.size() && !eargs[i].is_spread &&
                        eargs[i].ast_expr && eargs[i].ast_expr->kind == expr_kind::default_arg_expr);
     if (is_exp_def) used_default = true;
@@ -2383,14 +2388,14 @@ expr_info analyzer::check_concrete_fn_call(size_t fn_idx, const std::string &cna
                                  ", got " + res_.types[ea.spread_tid].name);
           return ei;
         }
-        if ((pmut || want_ref_mut) && !check_lvalue_mutable(ea.ast_expr)) return ei;
+        if (!by_ptr && !check_spread_argument(ea, pt)) return ei;
         call_srcs.push_back({call_arg_source::kind_t::spread_field, ea.elem_idx, ea.spread_field,
                              ea.spread_tid, nullptr, by_ptr});
         ei.runtime_arg_indices.push_back(ea.elem_idx);
         ei.runtime_arg_is_mut.push_back(by_ptr);
       } else {
         bool prev_mlc = in_mut_lvalue_ctx_;
-        if (pmut || want_ref_mut) in_mut_lvalue_ctx_ = true;
+        if (want_ref_mut) in_mut_lvalue_ctx_ = true;
         expr_info ai = check_expr(ea.ast_expr, pt);
         in_mut_lvalue_ctx_ = prev_mlc;
         if (!ok()) return ei;
@@ -2400,12 +2405,11 @@ expr_info analyzer::check_concrete_fn_call(size_t fn_idx, const std::string &cna
                                  ", got " + res_.types[ai.type_id].name);
           return ei;
         }
-        if (pmut && !check_lvalue_mutable(ea.ast_expr)) return ei;
         if (!by_ptr) {
           if (!prepare_assignment_coercion(ea.ast_expr, ai.type_id, pt)) return ei;
         }
         effects.push_back({ea.ast_expr, pt,
-                           pmut || want_ref_mut ||
+                           want_ref_mut ||
                                (res_.types[pt].kind == sem_type_kind::view_t && res_.types[pt].is_mut_view)});
         call_srcs.push_back({call_arg_source::kind_t::expr_arg, ea.elem_idx, 0,
                              ai.type_id, nullptr, by_ptr});

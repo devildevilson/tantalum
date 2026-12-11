@@ -166,7 +166,7 @@ bool analyzer::load_library_import(const import_decl &imp) {
           uint32_t ptid = 0;
           if (!map_wire_tid(wt.fn_params[k].type_id, ptid)) { ready = false; break; }
           ptids.push_back(ptid);
-          pmuts.push_back(wt.fn_params[k].pass_mode == TA_PASS_MUT_BORROW);
+          pmuts.push_back(wt.fn_params[k].pass_mode == TA_PASS_MUT_VALUE);
         }
         if (!ready) continue;
         wire_to_local[wtid] = intern_fn_ptr_type(ptids, pmuts, rtid);
@@ -223,7 +223,7 @@ bool analyzer::load_library_import(const import_decl &imp) {
       }
       sem_iface_method sm;
       sm.name = pool_str(view.strings, wm.name_str);
-      sm.receiver_mut = (wm.receiver_mode == TA_PASS_MUT_BORROW);
+      sm.receiver_mut = (wm.receiver_mode == TA_PASS_MUT_VALUE);
       sm.ret_type = rtid;
       flat_iface::method_sig ms;
       ms.name = sm.name;
@@ -236,7 +236,7 @@ bool analyzer::load_library_import(const import_decl &imp) {
           fail(imp.loc, "unsupported interface method param type in imported .taexp");
           return false;
         }
-        bool pmut = (wm.params[p].pass_mode == TA_PASS_MUT_BORROW);
+        bool pmut = (wm.params[p].pass_mode == TA_PASS_MUT_VALUE);
         bool pcop = (wm.params[p].pass_mode == TA_PASS_COPY);
         bool pmov = (wm.params[p].pass_mode == TA_PASS_MOVE);
         sm.param_types.push_back(ptid);
@@ -289,7 +289,7 @@ bool analyzer::load_library_import(const import_decl &imp) {
         return false;
       }
       sf.params.push_back({"p" + std::to_string(p), ptid,
-                           wf.params[p].pass_mode == TA_PASS_MUT_BORROW,
+                           wf.params[p].pass_mode == TA_PASS_MUT_VALUE,
                            wf.params[p].pass_mode == TA_PASS_COPY,
                            wf.params[p].pass_mode == TA_PASS_MOVE, false});
     }
@@ -344,7 +344,7 @@ bool analyzer::load_source_module_import(const import_decl &imp) {
   const module_ast &mast = found->ast;
   const std::string alias = imp.alias.empty() ? imp.primary : imp.alias;
 
-  // Flatten top-level `if const` blocks inside the imported source module
+  // Flatten top-level `const if` blocks inside the imported source module
   std::vector<const using_decl *> m_usings;
   std::vector<const error_decl *> m_errors;
   std::vector<const enum_decl *> m_enums;
@@ -369,7 +369,7 @@ bool analyzer::load_source_module_import(const import_decl &imp) {
       cur_fn_sym_ = std::move(saved_sym);
       if (!ok()) return false;
       if (!ci.is_const_bool) {
-        fail(tic.loc, "top-level 'if const' condition in imported module '" + mast.module_name + "' must be compile-time bool");
+        fail(tic.loc, "top-level 'const if' condition in imported module '" + mast.module_name + "' must be compile-time bool");
         return false;
       }
       if (ci.const_bool && tic.then_mod) {

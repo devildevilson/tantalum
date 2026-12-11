@@ -671,7 +671,7 @@ bool llvm_emitter::emit_mir_body(const sem_fn &sf, const mir::body &b) {
           for (size_t i = 0; i < t.args.size(); ++i) {
             const auto &a = t.args[i];
             const auto &p = callee.params[i];
-            if (param_passed_by_ptr(p, type(p.type_id), callee.is_copy, callee.export_abi == "C")) {
+            if (param_passed_by_ptr(p, callee)) {
               if (a.kind == operand_kind::constant) return fail("constant passed by pointer");
               LLVMValueRef ptr = place_ptr(a.p);
               if (!ptr) return false;
@@ -757,9 +757,8 @@ bool llvm_emitter::emit_mir_body(const sem_fn &sf, const mir::body &b) {
       for (size_t i = 0; i < t.args.size(); ++i) {
         sem_param param;
         param.type_id = fpt.fn_ptr_params[i];
-        param.is_mut = t.type_args[i] != 0;
         signature.params.push_back(param);
-        LLVMValueRef arg = param.is_mut ? place_ptr(t.args[i].p) : value(t.args[i], ok);
+        LLVMValueRef arg = value(t.args[i], ok);
         if (!ok || !arg) return false;
         args.push_back(arg);
       }
@@ -775,23 +774,20 @@ bool llvm_emitter::emit_mir_body(const sem_fn &sf, const mir::body &b) {
       em.runtime_data_and_wit(recv, operand_type(b, em.sema_, t.callee), data, wit);
       const auto &m = em.sema_.ifaces[t.iface].methods[t.method];
       std::vector<LLVMValueRef> args;
-      std::vector<bool> by_ptr;
-      for (size_t i = 0; i < t.args.size(); ++i) {
-        const bool p = iface_param_passed_by_ptr(m.param_is_mut[i], m.param_is_copy[i], m.param_is_move[i], type(m.param_types[i]));
-        by_ptr.push_back(p);
-        LLVMValueRef a = p ? place_ptr(t.args[i].p) : value(t.args[i], ok);
+      for (const auto &operand : t.args) {
+        LLVMValueRef a = value(operand, ok);
         if (!ok || !a) return false;
         args.push_back(a);
       }
       if (em.returned_by_sret(m.ret_type)) {
         bool direct = false;
         LLVMValueRef to = sret_target(t.dest, m.ret_type, direct);
-        em.emit_virtual_call(data, wit, t.iface, t.method, args, by_ptr, to);
+        em.emit_virtual_call(data, wit, t.iface, t.method, args, to);
         if (!finish_sret(t.dest, to, m.ret_type, direct)) return false;
         LLVMBuildBr(bld(), bbs[t.target]);
         return true;
       }
-      LLVMValueRef rv = em.emit_virtual_call(data, wit, t.iface, t.method, args, by_ptr, nullptr);
+      LLVMValueRef rv = em.emit_virtual_call(data, wit, t.iface, t.method, args, nullptr);
       if (!is_void(m.ret_type)) {
         LLVMValueRef dp = place_ptr(t.dest);
         if (!dp) return false;

@@ -639,7 +639,7 @@ LLVMValueRef llvm_emitter::make_runtime_value(LLVMValueRef src, uint32_t actual_
 }
 
 LLVMValueRef llvm_emitter::emit_virtual_call(LLVMValueRef dptr, LLVMValueRef wptr, uint32_t iface, uint32_t method,
-                                             const std::vector<LLVMValueRef> &rest, const std::vector<bool> &by_ptr,
+                                             const std::vector<LLVMValueRef> &rest,
                                              LLVMValueRef sret_dest) {
   const auto &meth = sema_.ifaces[iface].methods[method];
   abi_slot_desc rabi = compute_std_ret_abi(meth.ret_type);
@@ -655,7 +655,7 @@ LLVMValueRef llvm_emitter::emit_virtual_call(LLVMValueRef dptr, LLVMValueRef wpt
   args.push_back(dptr);
   ptypes.push_back(ptr_type());
   for (size_t k = 0; k < rest.size(); ++k) {
-    ptypes.push_back(by_ptr[k] ? ptr_type() : llvm_types_[meth.param_types[k]]);
+    ptypes.push_back(llvm_types_[meth.param_types[k]]);
     args.push_back(rest[k]);
   }
   LLVMTypeRef i64_ty = LLVMInt64TypeInContext(ctx_);

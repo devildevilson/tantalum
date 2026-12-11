@@ -13,6 +13,16 @@ export v1 {
     y : i32
   }
 
+  fn local_increment(p : mut point, delta : mut i32) : i32 {
+    p.x += delta
+    delta += 1
+    return p.x - delta + 1
+  }
+
+  fn increment(p : ref mut point) {
+    p.x += 1
+  }
+
   fn make_point(x : i32, y : i32) : point {
     p : point = {x, y}
     return p

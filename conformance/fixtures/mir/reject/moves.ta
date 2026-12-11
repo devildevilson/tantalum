@@ -37,7 +37,7 @@ class res { v : i32 = 0 }
 fn take(u : move unique res) {}
 fn takes(s : move shared res) {}
 fn eat(u : move unique res) : bool { return false }
-fn peek(u : unique res) : i32 { return u.v }
+fn peek(u : ref unique res) : i32 { return u.v }
 
 fn bad_after_move() : error {
   u := unique(res, {v := 1}) or return oom

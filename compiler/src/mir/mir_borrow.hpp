@@ -57,6 +57,7 @@ struct loan {
   bool local = false; // the borrowed memory belongs to the body (it ends with it)
   uint32_t point = 0;
   uint32_t twin = 0;  // the shared loan a shared reborrow turns it into (itself unless `mut`)
+  uint32_t lease = UINT32_MAX; // allocator lease that can survive a call through this loan
   uint32_t exempt_index = UINT32_MAX; // a `for` pin: accesses through this index local are the loop's own
   bool reborrow = false; // of what a reference or view points at: stores go where its own loans lead
   source_loc loc;
@@ -102,6 +103,7 @@ struct borrow_facts {
   std::vector<issue> loan_issued_at;
   std::vector<subset> subset_base;
   std::vector<subset> subset_shared;
+  std::vector<subset> subset_lease;
   std::vector<store> store_through;
   std::vector<store_loan> store_loan_through;
   std::vector<origin_at> escape;

@@ -28,7 +28,7 @@ fn note(v : i32) {
 class guard {
   id : i32
 
-  dtor(this : mut self) {
+  dtor() {
     note(this.id)
   }
 }
@@ -56,7 +56,7 @@ class tracked {
     tracked_ev[3] = tracked_ev[3] + 1
   }
 
-  dtor(this : mut self) {
+  dtor() {
     tracked_ev[2] = tracked_ev[2] + 1
   }
 }
@@ -79,7 +79,7 @@ class pair_guard {
     return error(0)
   }
 
-  dtor(this : mut self) {
+  dtor() {
     note(99)
   }
 }
@@ -87,7 +87,7 @@ class pair_guard {
 class fallible {
   fail_it : bool
 
-  dtor(this : mut self) : error {
+  dtor() : error {
     if this.fail_it {
       return own_err::flush_failed
     }
@@ -162,15 +162,15 @@ fn temps() : i32 {
 class tbox {
   id : i32
   a : array(i32, 2) = {3, 4}
-  dtor(this : mut self) { note(this.id) }
-  fn get(this : self) : i32 { return this.id }
+  dtor() { note(this.id) }
+  fn get() : i32 { return this.id }
 }
 
-interface has_id { fn get_id(this : self) : i32 }
+interface has_id { fn get_id() : i32 }
 class tg : has_id {
   id : i32
-  dtor(this : mut self) { note(this.id) }
-  fn get_id(this : self) : i32 { return this.id }
+  dtor() { note(this.id) }
+  fn get_id() : i32 { return this.id }
 }
 
 fn mk_tbox(id : i32) : tbox { return {id} }
@@ -194,7 +194,7 @@ fn temp_loops() : i32 {
   s : mut i32 = 0
   for b := mk_pair() { s += b.id }
   note(52)
-  for const e := mk_tup() { s += 1 }
+  const for e := mk_tup() { s += 1 }
   note(53)
   i : mut i32 = 0
   while mk_tbox(40 + i).id < 42 { i += 1 }
@@ -402,4 +402,26 @@ test "variants, match temporaries and destructuring" {
   reset_log()
   assert(destructure() == 4)
   assert(log_pos == 4 && log_buf[0] == 2 && log_buf[1] == 50 && log_buf[2] == 3 && log_buf[3] == 1)
+}
+
+fn read_tracked_array(a : array(tracked, 2)) : i32 {
+  return a[0].id + a[1].id
+}
+
+fn read_tracked_variant(v : variant(tracked, void)) : i32 {
+  if v is tracked { return v.id }
+  return 0
+}
+
+test "value parameters copy active aggregate contents and drop their own values" {
+  tracked_ev = {}
+  do {
+    a : array(tracked, 2) = {tracked{1}, tracked{2}}
+    v : variant(tracked, void) = tracked{3}
+    assert(read_tracked_array(a) == 23)
+    assert(read_tracked_variant(v) == 13)
+    assert(a[0].id == 1 && a[1].id == 2)
+    assert(tracked_ev[0] == 3 && tracked_ev[2] == 3)
+  }
+  assert(tracked_ev[2] == 6)
 }

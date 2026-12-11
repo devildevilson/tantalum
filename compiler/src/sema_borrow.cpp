@@ -65,6 +65,10 @@ bool analyzer::check_fn_allows_drop_error(uint32_t tid, source_loc loc) {
 
 bool analyzer::check_value_consumed(const expr *e, uint32_t tid) {
   if (!e || !res_.types[tid].is_move_only) return true;
+  if (e->kind == expr_kind::this_expr) {
+    fail(e->loc, "cannot transfer ownership of borrowed receiver 'this'");
+    return false;
+  }
   if (e->kind == expr_kind::ident) {
     fail(e->loc, "type '" + res_.types[tid].name +
                  "' is move-only; use 'move " + e->text + "' to transfer ownership");
@@ -160,6 +164,16 @@ bool analyzer::prepare_assignment_coercion(const expr *src_e, uint32_t actual_ti
     return ok();
   }
   return check_value_consumed(src_e, actual_tid);
+}
+
+bool analyzer::check_narrowed_mut_ref(const expr *e, uint32_t target) {
+  const auto &ref = res_.types[target];
+  if (!e || e->kind != expr_kind::ident || ref.kind != sem_type_kind::ref_t ||
+      !ref.is_mut_ref || res_.types[ref.elem_type_id].kind != sem_type_kind::variant_t) return true;
+  auto *binding = lookup_var(e->text);
+  if (!binding || !binding->is_narrow_alias || binding->type_id == ref.elem_type_id) return true;
+  fail(e->loc, "cannot mutably borrow the whole variant '" + e->text + "' while it is narrowed");
+  return false;
 }
 
 
@@ -367,16 +381,9 @@ bool analyzer::check_class_construct(const expr *e, uint32_t class_tid, bool all
       }
       for (size_t i = 0; i < e->elems.size(); ++i) {
         uint32_t pt = ci.param_types[i];
-        bool pmut = ci.param_is_mut[i];
-        bool pcop = (i < ci.param_is_copy.size()) && ci.param_is_copy[i];
-        bool pmov = ci.param_is_move[i];
-        if (pmut && !pcop && !check_lvalue_mutable(e->elems[i].get())) return false;
-        bool by_ptr = iface_param_passed_by_ptr(pmut, pcop, pmov, res_.types[pt]);
-        if (!by_ptr) {
-          if (!prepare_assignment_coercion(e->elems[i].get(), arg_infos[i].type_id, pt)) return false;
-        }
+        if (!prepare_assignment_coercion(e->elems[i].get(), arg_infos[i].type_id, pt)) return false;
         ei.runtime_arg_indices.push_back(static_cast<uint32_t>(i));
-        ei.runtime_arg_is_mut.push_back(by_ptr);
+        ei.runtime_arg_is_mut.push_back(false);
       }
       ei.is_ctor_call = true;
       ei.ctor_class_tid = class_tid;
@@ -881,7 +888,6 @@ expr_info analyzer::check_callable_invoke(const expr *e, const expr *callee_e) {
     }
     for (size_t i = 0; i < e->elems.size(); ++i) {
       uint32_t pt = ct.fn_ptr_params[i];
-      bool pmut = (i < ct.fn_ptr_param_mut.size()) && ct.fn_ptr_param_mut[i];
       expr_info ai = check_expr(e->elems[i].get(), pt);
       if (!ok()) return ei;
       if (!types_assignable(ai.type_id, pt)) {
@@ -889,12 +895,9 @@ expr_info analyzer::check_callable_invoke(const expr *e, const expr *callee_e) {
                                res_.types[pt].name + ", got " + res_.types[ai.type_id].name);
         return ei;
       }
-      if (pmut && !check_lvalue_mutable(e->elems[i].get())) return ei;
-      sem_param tmp_p{"", pt, pmut, false, false, false, nullptr};
-      bool by_ptr = param_passed_by_ptr(tmp_p, res_.types[pt], false, true);
-      if (!by_ptr && !prepare_assignment_coercion(e->elems[i].get(), ai.type_id, pt)) return ei;
+      if (!prepare_assignment_coercion(e->elems[i].get(), ai.type_id, pt)) return ei;
       ei.runtime_arg_indices.push_back(static_cast<uint32_t>(i));
-      ei.runtime_arg_is_mut.push_back(by_ptr);
+      ei.runtime_arg_is_mut.push_back(false);
     }
     ei.type_id = ct.fn_ptr_ret;
     ei.is_fn_ptr_call = true;
@@ -935,22 +938,15 @@ expr_info analyzer::check_callable_invoke(const expr *e, const expr *callee_e) {
     }
     for (size_t i = 0; i < e->elems.size(); ++i) {
       uint32_t pt = m.param_types[i];
-      bool pmut = (i < m.param_is_mut.size()) && m.param_is_mut[i];
-      bool pcop = (i < m.param_is_copy.size()) && m.param_is_copy[i];
-      bool pmov = (i < m.param_is_move.size()) && m.param_is_move[i];
       expr_info ai = check_expr(e->elems[i].get(), pt);
       if (!ok()) return ei;
       if (!types_assignable(ai.type_id, pt)) {
         fail(e->elems[i]->loc, "argument type mismatch invoking callable");
         return ei;
       }
-      if (pmut && !pcop && !check_lvalue_mutable(e->elems[i].get())) return ei;
-      bool by_ptr = iface_param_passed_by_ptr(pmut, pcop, pmov, res_.types[pt]);
-      if (!by_ptr) {
-        if (!prepare_assignment_coercion(e->elems[i].get(), ai.type_id, pt)) return ei;
-      }
+      if (!prepare_assignment_coercion(e->elems[i].get(), ai.type_id, pt)) return ei;
       ei.runtime_arg_indices.push_back(static_cast<uint32_t>(i));
-      ei.runtime_arg_is_mut.push_back(by_ptr);
+      ei.runtime_arg_is_mut.push_back(false);
     }
     ei.type_id = m.ret_type;
     ei.is_method_call = true;
@@ -1007,8 +1003,7 @@ expr_info analyzer::check_callable_invoke(const expr *e, const expr *callee_e) {
       fail(e->elems[i]->loc, "argument type mismatch invoking callable");
       return ei;
     }
-    if (sm.params[i + 1].is_mut && !sm.params[i + 1].is_copy && !check_lvalue_mutable(e->elems[i].get())) return ei;
-    bool by_ptr = param_passed_by_ptr(sm.params[i + 1], res_.types[pt], sm.is_copy);
+    bool by_ptr = param_passed_by_ptr(sm.params[i + 1], sm);
     if (!by_ptr) {
       if (!prepare_assignment_coercion(e->elems[i].get(), ai.type_id, pt)) return ei;
     }

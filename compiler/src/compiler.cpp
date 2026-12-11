@@ -211,7 +211,7 @@ compile_output compile_source(const std::string &source, const compile_options &
     }
   }
 
-  // Collect all import declarations recursively (including inside top-level `if const`),
+  // Collect all import declarations recursively (including inside top-level `const if`),
   // and iteratively resolve transitive imports from loaded source modules until fixed point!
   std::vector<import_decl> pending_imports;
   auto collect_imports = [&](auto &self, const module_ast &m) -> void {

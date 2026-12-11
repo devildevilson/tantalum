@@ -43,7 +43,7 @@ fn by_infinite_loop(c : i32) : i32 {
 }
 
 fn by_const_if() : i32 {
-  if const ta::sizeof(i32) == 4 { return 4 }
+  const if ta::sizeof(i32) == 4 { return 4 }
 }
 
 fn first_positive(v : view(i32)) : i32 {

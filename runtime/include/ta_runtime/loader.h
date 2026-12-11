@@ -38,6 +38,23 @@ typedef struct ta_lib_read_opts_s {
 
 typedef struct ta_lib_handle_s ta_lib_handle_t;
 
+/* The host serializes lifecycle operations and keeps providers alive until close. */
+/* Verify, map and bind a library without running init() or publishing its exports. */
+ta_status_t ta_lib_prepare(const uint8_t *bytes, size_t len,
+                           const ta_lib_read_opts_t *opts, ta_lib_handle_t **out_handle);
+ta_status_t ta_lib_prepare_file(const char *path,
+                                const ta_lib_read_opts_t *opts, ta_lib_handle_t **out_handle);
+
+/* Run init() once. A failed handle can only be closed. */
+ta_status_t ta_lib_activate(ta_lib_handle_t *handle, uint32_t *out_init_error);
+
+/* For a trusted graph loader wiring imports before activation. Do not invoke the
+ * address until the provider has activated, and keep it alive while bound. */
+void *ta_lib_get_binding_fn(const ta_lib_handle_t *handle, const char *export_name, uint32_t fn_idx);
+
+/* Inspect an embedded contract while the handle is prepared or active. The view borrows the handle. */
+const ta_export_view_t *ta_lib_get_export_contract(const ta_lib_handle_t *handle, const char *export_name);
+
 /*
  * Trusted loader std::lib::read(bytes, policy) — Steps 1-8 without dlopen.
  * Verifies container, payload_hash, signature and embedded exports BEFORE
@@ -49,13 +66,13 @@ ta_status_t ta_lib_read(const uint8_t *bytes, size_t len,
                         ta_lib_handle_t **out_handle,
                         uint32_t *out_init_error);
 
-/* Convenience file wrapper: reads entire file into memory once (no TOCTOU), then calls ta_lib_read */
+/* Convenience file wrapper: reads the image once, then prepares and activates it. */
 ta_status_t ta_lib_open(const char *path,
                         const ta_lib_read_opts_t *opts,
                         ta_lib_handle_t **out_handle,
                         uint32_t *out_init_error);
 
-/* Resolve exported function address by (export_name, fn_idx) */
+/* Resolve a published export by (export_name, fn_idx) after activation. */
 void *ta_lib_get_fn(const ta_lib_handle_t *handle,
                     const char *export_name,
                     uint32_t fn_idx);
@@ -67,7 +84,8 @@ void *ta_lib_get_fn_by_name(const ta_lib_handle_t *handle,
 
 const uint8_t *ta_lib_payload_hash(const ta_lib_handle_t *handle);
 
-/* Runs fini() (if HAS_FINI), unmaps memory, and frees the handle */
+/* After all users have stopped, run fini() for an active handle and release it.
+ * A prepared handle or one whose init() failed is released without fini(). */
 ta_status_t ta_lib_close(ta_lib_handle_t *handle, uint32_t *out_fini_error);
 
 #ifdef __cplusplus

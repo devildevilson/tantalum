@@ -1,12 +1,12 @@
-fn moved(_1 : point [by pointer], _2 : i32) : i32 {
+fn moved(_1 : ref mut point, _2 : i32) : i32 {
   let mut _3 : void
 
   bb0: {
-    _3 = call point::shift(ref mut _1, copy _2) -> bb1
+    _3 = call point::shift(ref mut (*_1), copy _2) -> bb1
   }
 
   bb1: {
-    _0 = call point::sum(ref _1) -> bb2
+    _0 = call point::sum(ref (*_1)) -> bb2
   }
 
   bb2: {
@@ -42,7 +42,7 @@ fn pick(_1 : array(i32,4), _2 : usize) : i32 {
   }
 }
 
-fn fill(_1 : array(i32,4) [by pointer], _2 : i32) : void {
+fn fill(_1 : ref mut array(i32,4), _2 : i32) : void {
   let mut _3 : usize
   let mut _4 : usize
   let mut _5 : bool
@@ -83,7 +83,7 @@ fn fill(_1 : array(i32,4) [by pointer], _2 : i32) : void {
   bb5: {
     _10 = cast.int_to_int(copy _6) as i32
     _9 = add(copy _2, copy _10)
-    _1[_7] = copy _9
+    (*_1)[_7] = copy _9
     storage_dead(_6)
     goto bb2
   }
@@ -150,26 +150,28 @@ fn total(_1 : view(i32)) : i64 {
 fn squares() : i64 {
   let mut _1 : array(i32,4)  // a
   let mut _2 : void
-  let mut _3 : usize
-  let mut _4 : bool
-  let mut _5 : view(i32)
+  let mut _3 : ref mut array(i32,4)
+  let mut _4 : usize
+  let mut _5 : bool
+  let mut _6 : view(i32)
 
   bb0: {
     storage_live(_1)
     _1 = aggregate array(i32,4) {const 1 : i32, const 2 : i32, const 3 : i32, const 4 : i32}
-    _2 = call fill(ref mut _1, const 10 : i32) -> bb1
+    _3 = ref mut _1
+    _2 = call fill(copy _3, const 10 : i32) -> bb1
   }
 
   bb1: {
-    _3 = const 0 : usize
-    _4 = lt(copy _3, const 4 : usize)
-    switch_int(copy _4) [0 -> bb3] otherwise bb2
+    _4 = const 0 : usize
+    _5 = lt(copy _4, const 4 : usize)
+    switch_int(copy _5) [0 -> bb3] otherwise bb2
   }
 
   bb2: {
-    _1[_3] = mul(copy _1[_3], const 3 : i32)
-    _5 = view(_1)
-    _0 = call total(copy _5) -> bb4
+    _1[_4] = mul(copy _1[_4], const 3 : i32)
+    _6 = view(_1)
+    _0 = call total(copy _6) -> bb4
   }
 
   bb3: {

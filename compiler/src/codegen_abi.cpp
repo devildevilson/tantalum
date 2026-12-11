@@ -353,7 +353,7 @@ LLVMValueRef llvm_emitter::emit_int_div_rem(LLVMValueRef l, LLVMValueRef r, sem_
 bool llvm_emitter::fn_pure_has_mut_param(const sem_fn &sf) const {
   for (const auto &p : sf.params) {
     const auto &pt = sema_.types[p.type_id];
-    if (p.is_mut) return true;
+    if (p.is_this && p.is_mut) return true;
     if (pt.kind == sem_type_kind::ref_t && pt.is_mut_ref) return true;
     if (pt.kind == sem_type_kind::view_t && pt.is_mut_view) return true;
     if (pt.kind == sem_type_kind::pointer) return true;
@@ -370,11 +370,11 @@ bool llvm_emitter::fn_pure_reads_memory(const sem_fn &sf) const {
   if (sf.is_extern) return true;
   for (const auto &p : sf.params) {
     const auto &pt = sema_.types[p.type_id];
-    if (param_passed_by_ptr(p, pt, sf.is_copy)) return true;
+    if (param_passed_by_ptr(p, sf)) return true;
     if (pt.kind == sem_type_kind::view_t || pt.kind == sem_type_kind::runtime_iface_t ||
         pt.kind == sem_type_kind::unique_t || pt.kind == sem_type_kind::shared_t ||
         pt.kind == sem_type_kind::ref_t ||
-        pt.kind == sem_type_kind::pointer || pt.is_move_only) {
+        pt.kind == sem_type_kind::pointer || pt.is_move_only || pt.contains_ref) {
       return true;
     }
   }
@@ -631,7 +631,7 @@ llvm_emitter::fn_abi_desc llvm_emitter::compute_fn_abi(const sem_fn &sf) {
     abi_slot_desc pd;
     pd.orig_tid = p.type_id;
     pd.llvm_arg_idx = cur_arg;
-    bool by_ptr = param_passed_by_ptr(p, sema_.types[p.type_id], sf.is_copy, desc.is_c_abi);
+    bool by_ptr = param_passed_by_ptr(p, sf);
     if (by_ptr) {
       pd.mode = abi_slot_desc::mode_t::by_ptr;
       pd.ty0 = ptr_type();

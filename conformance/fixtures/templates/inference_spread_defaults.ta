@@ -15,7 +15,7 @@ class ring(T : type, N : const usize = 4) {
   data : array(T, N)
   len  : usize = 0
 
-  fn cap(this : self) : usize {
+  fn cap() : usize {
     return N
   }
 }
@@ -86,18 +86,18 @@ fn forward_add3(a : i32, b : i32, c : i32) : i32 {
 
 fn sum_va(xs : vaargs i32) : i32 {
   acc : mut i32 = 0
-  for const v := xs {
+  const for v := xs {
     acc = acc + v
   }
   return acc
 }
 
-fn make_pair_once(counter : mut i32) : {i32, i32} {
+fn make_pair_once(counter : ref mut i32) : {i32, i32} {
   counter = counter + 1
   return {3, 4}
 }
 
-fn bump_both(a : mut i32, b : mut i32) {
+fn bump_both(a : ref mut i32, b : ref mut i32) {
   a = a + 10
   b = b + 20
 }
@@ -116,7 +116,7 @@ fn connect_score(base : i32, port : i32 = DEFAULT_PORT, tls : bool = true) : i32
 class builder {
   seed : i32 = 1
 
-  fn compute(this : self, a : i32, scale : i32 = 10, bias : i32 = 5) : i32 {
+  fn compute(a : i32, scale : i32 = 10, bias : i32 = 5) : i32 {
     return this.seed + a * scale + bias
   }
 }

@@ -10,11 +10,11 @@ interface measurable {
   scale : i32 = 10
   val : i32
 
-  fn scaled(this : self) : i32 {
+  fn scaled() : i32 {
     return this.val * this.scale
   }
 
-  fn double_scaled(this : self) : i32 {
+  fn double_scaled() : i32 {
     return this.scaled() * 2
   }
 }
@@ -27,7 +27,7 @@ class custom_m : measurable {
   scale : i32 = 3
   val : i32
 
-  fn scaled(this : self) : i32 {
+  fn scaled() : i32 {
     return this.val * this.scale + 1
   }
 }
@@ -50,7 +50,7 @@ class my_class {
     b = a + v
   }
 
-  fn sum(this : self) : i32 {
+  fn sum() : i32 {
     return this.a * 100 + this.b
   }
 }
@@ -65,7 +65,7 @@ class drop_guard {
   log : view(mut i32)
   pos : view(mut i32)
 
-  dtor(this : mut self) {
+  dtor() {
     i := usize(this.pos[0])
     this.log[i] = this.id
     this.pos[0] = this.pos[0] + 1
@@ -89,7 +89,7 @@ class checked_pair {
     return error(0)
   }
 
-  dtor(this : mut self) {
+  dtor() {
     i := usize(this.pos[0])
     this.log[i] = 99
     this.pos[0] = this.pos[0] + 1
@@ -113,7 +113,7 @@ class tracked_res {
     ev[1] = ev[1] + 1
   }
 
-  dtor(this : mut self) {
+  dtor() {
     this.ev[2] = this.ev[2] + 1
   }
 }

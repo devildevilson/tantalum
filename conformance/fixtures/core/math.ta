@@ -8,21 +8,21 @@ using word = i64
 interface has_xy {
   x : i32
   y : i32
-  fn sum_xy(this : self) : i32
+  fn sum_xy() : i32
 }
 
 interface has_area : has_xy {
-  fn area(this : self) : i32
+  fn area() : i32
 }
 
 class point abi(std) from has_xy
 
 impl point {
-  fn sum_xy(this : self) : i32 {
+  fn sum_xy() : i32 {
     return this.x + this.y
   }
 
-  fn translate(this : mut self, dx : i32, dy : i32) {
+  mut fn translate(dx : i32, dy : i32) {
     this.x += dx
     this.y += dy
   }
@@ -34,11 +34,11 @@ class rect abi(std) : has_area {
   w : i32
   h : i32
 
-  fn sum_xy(this : self) : i32 {
+  fn sum_xy() : i32 {
     return this.x + this.y
   }
 
-  fn area(this : self) : i32 {
+  fn area() : i32 {
     return this.w * this.h
   }
 }

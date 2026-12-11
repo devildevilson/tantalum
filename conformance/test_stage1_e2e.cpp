@@ -128,8 +128,8 @@ void run_stage1_e2e(const std::string &ta_cli, const std::string &sample_so) {
     /* Compute canonical API hash for the allocator service contract */
     uint8_t alloc_api_hash[TA_HASH_SIZE]{};
     {
-        ta_fn_param_spec_t p_alloc[1] = {{TA_TYPE_USIZE, TA_PASS_BORROW}};
-        ta_fn_param_spec_t p_free[2]  = {{TA_TYPE_POINTER, TA_PASS_BORROW}, {TA_TYPE_USIZE, TA_PASS_BORROW}};
+        ta_fn_param_spec_t p_alloc[1] = {{TA_TYPE_USIZE, TA_PASS_VALUE}};
+        ta_fn_param_spec_t p_free[2]  = {{TA_TYPE_POINTER, TA_PASS_VALUE}, {TA_TYPE_USIZE, TA_PASS_VALUE}};
         ta_fn_spec_t afns[2] = {
             {"alloc", nullptr, 0, TA_TYPE_POINTER, p_alloc, 1},
             {"free",  nullptr, 0, TA_TYPE_ERROR,   p_free,  2},

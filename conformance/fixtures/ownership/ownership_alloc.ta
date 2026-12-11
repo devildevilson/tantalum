@@ -18,14 +18,14 @@ class bump_arena {
   alloc_count : u64
   free_count : u64
 
-  fn init(this : mut self, cap : usize) {
+  mut fn init(cap : usize) {
     this.offset = 0
     this.max_bytes = cap
     this.alloc_count = 0
     this.free_count = 0
   }
 
-  fn allocate(this : mut self, size : usize, align : usize) : variant(pointer, error) {
+  mut fn allocate(size : usize, align : usize) : variant(pointer, error) {
     v := this.buf.view_mut()
     base := usize(v.ptr)
     cur := base + this.offset
@@ -40,13 +40,13 @@ class bump_arena {
     return pointer(aligned)
   }
 
-  fn free(this : mut self, ptr : pointer, size : usize, align : usize) : error {
+  mut fn free(ptr : pointer, size : usize, align : usize) : error {
     this.free_count = this.free_count + 1
     return error(0)
   }
 }
 
-fn alloc_point_in(a : mut any, x : i32, y : i32) : variant(unique point, error) {
+fn alloc_point_in(a : ref mut A : type, x : i32, y : i32) : variant(unique point, error) {
   with allocator = a {
     return unique(point, {x, y})
   }
@@ -61,7 +61,7 @@ static tracked_drops : mut i32 = 0
 class trace_guard {
   id : i32
 
-  dtor(this : mut self) {
+  dtor() {
     trace_log[usize(trace_pos)] = this.id
     trace_pos = trace_pos + 1
   }
@@ -70,7 +70,7 @@ class trace_guard {
 class fallible_handle {
   should_fail : bool
 
-  dtor(this : mut self) : error {
+  dtor() : error {
     if this.should_fail {
       return flush_failed
     }
@@ -82,11 +82,11 @@ class point {
   x : i32
   y : i32
 
-  fn sum(this : self) : i32 {
+  fn sum() : i32 {
     return this.x + this.y
   }
 
-  fn scale(this : mut self, factor : i32) {
+  mut fn scale(factor : i32) {
     this.x = this.x * factor
     this.y = this.y * factor
   }
@@ -95,16 +95,16 @@ class point {
 class tracked_val {
   val : i32
 
-  fn get_val(this : self) : i32 {
+  fn get_val() : i32 {
     return this.val
   }
 
-  dtor(this : mut self) {
+  dtor() {
     tracked_drops = tracked_drops + 1
   }
 }
 
-fn read_unique(u : unique point) : i32 {
+fn read_unique(u : ref unique point) : i32 {
   return u.x * 10 + u.y
 }
 
@@ -122,7 +122,7 @@ fn make_scaled_point(x : i32, y : i32, factor : i32) : variant(unique point, err
   }
 }
 
-fn inspect_shared(s : shared tracked_val) : i32 {
+fn inspect_shared(s : ref shared tracked_val) : i32 {
   // Borrowed `shared T` must NOT bump refcount!
   if s.strong_count() != 2 {
     return -1

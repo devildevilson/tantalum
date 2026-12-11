@@ -165,7 +165,7 @@ ExportEntry {
 ```text
 ExportHeader {
     magic           : [u8; 4]  = "TAEX"
-    format_version  : u16      = 1
+    format_version  : u16      = 2
     reserved        : u16      = 0
     target_triplet  : [u8; 32] // канонический ASCII + '\0'-паддинг, напр. "linux-x86_64-v1"
     abi_profile     : [u8; 16] // "std", "C", и т.д. ("native" запрещён для публичного экспорта)
@@ -194,6 +194,7 @@ ExportHeader {
   - `11 = EXTERNAL_TYPE`: `dep_api_idx`, `remote_type_name_str`.
 - **`IfaceDef`:** `name_str`, `req_fields[]` (`name_str`, `type_id`, `is_mut`), `req_methods[]` (`name_str`, `receiver_kind`, `params[]`, `ret_type_id`).
 - **`FnDef`:** `name_str`, `calling_conv_str` (`0` = наследовать `ExportHeader.target_cc`), `flags` (`pure`, `unsafe_boundary`, `drop_has_error`), `reserved : u16 = 0`, `params[]` (`type_id`, `pass_mode`), `ret_type_id`.
+- **`pass_mode`:** `0 = VALUE`, `1 = MUT_VALUE`, `2 = MOVE`, `3 = COPY`. Ссылочный параметр использует отдельный `TypeDef REF` с признаком изменяемости. Получатель метода описывается `receiver_kind`. TAEX версии 2 фиксирует новый контракт передачи значений. Артефакты со старой версией TAEX требуется пересобрать вместе с потребителями.
 - **`PubErrorDef`:** `path_str` (канонический ключ при `intern` = `(block_name, exec_api_hash, path)`).
 
 ### 5.3. `.ta.bindings`

@@ -130,7 +130,7 @@ enum class stmt_kind {
   match_stmt,
   while_stmt,
   for_range,         // for i := start..end { ... } or ..=
-  for_each,          // for x := container { ... } or for const x := tup { ... }
+  for_each,          // for x := container { ... } or const for x := tup { ... }
   for_c,             // for init; cond; step { ... }
   defer_stmt,        // defer { ... } | errdefer { ... } | defer stmt
   unsafe_block,      // unsafe { ... }
@@ -157,8 +157,9 @@ struct stmt {
   std::vector<std::string> names; // tuple_destr / destructure_assign names
   std::vector<bool> names_mut;  // per-binding mutability in `{a : mut, b} := expr`
   bool is_mut = false;
-  bool is_const_if = false;     // `if const ...`
-  bool is_const_for = false;    // `for const ...`
+  bool is_const_if = false;     // `const if ...`
+  bool is_const_for = false;    // `const for ...`
+  bool with_remainder = false; // parser lowers the rest of the block into this statement
   bool is_errdefer = false;     // `errdefer` vs `defer`
   type_ptr type;                // optional explicit type in var_decl
   expr_ptr expr1;               // init / cond / lhs / return val / range start / iterable / match subject
@@ -363,7 +364,7 @@ struct module_ast {
   };
   std::vector<reexport> reexports;
 
-  // Top-level `if const <cond> { ... } else { ... }`
+  // Top-level `const if <cond> { ... } else { ... }`
   struct top_if_const {
     source_loc loc;
     expr_ptr cond;

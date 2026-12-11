@@ -9,7 +9,6 @@
 // expect: borrow-conflict in bad_swap_same
 // expect: borrow-conflict in bad_swap_same_field
 // expect: borrow-conflict in bad_iter_mutate
-// expect: borrow-conflict in bad_narrowed_mut_arg
 // expect: borrow-conflict in bad_narrow_with_alias
 // expect: borrow-conflict in bad_read_under_mut_view
 // expect: borrow-conflict in bad_two_mut_views
@@ -44,9 +43,9 @@ class pt {
   y : i32 = 0
 }
 
-fn setv(h : mut vholder, v : view(i32)) { h.v = v }
+fn setv(h : ref mut vholder, v : view(i32)) { h.v = v }
 fn cp(d : view(mut i32), s : view(i32)) { d[0] = s[0] }
-fn reset(v : mut variant(i64, view(i32)), w : view(i32)) { v = w }
+fn reset(v : ref mut variant(i64, view(i32)), w : view(i32)) { v = w }
 fn read_ref(r : ref i32) : i32 { return r }
 fn bump_ref(r : ref mut i32, d : i32) { r += d }
 
@@ -93,15 +92,6 @@ fn bad_iter_mutate() : i32 {
     s += x
   }
   return s
-}
-
-fn bad_narrowed_mut_arg() : i32 {
-  arr : array(i32, 2) = {1, 2}
-  v : mut variant(i64, view(i32)) = i64(5)
-  if v is i64 {
-    reset(v, arr.view())
-  }
-  return 0
 }
 
 fn bad_narrow_with_alias() : i32 {
@@ -229,7 +219,7 @@ fn bad_write_reborrowed_view() : i32 {
 class log_guard {
   id : i32
   log : view(mut i32)
-  dtor(this : mut self) { this.log[0] = this.log[0] + this.id }
+  dtor() { this.log[0] = this.log[0] + this.id }
 }
 
 // A destructor uses what the object borrows: two live guards hold one mutable view.
@@ -334,13 +324,13 @@ fn ok_same_scope() : i32 {
 class res { v : i32 = 0 }
 class arena {
   buf : array(u8, 64) = {}
-  fn allocate(this : mut self, size : usize, align : usize) : variant(pointer, error) {
+  mut fn allocate(size : usize, align : usize) : variant(pointer, error) {
     v := this.buf.view_mut()
     return pointer(usize(v.ptr))
   }
-  fn free(this : mut self, ptr : pointer, size : usize, align : usize) : error { return error(0) }
+  mut fn free(ptr : pointer, size : usize, align : usize) : error { return error(0) }
 }
-fn make_in(a : mut arena) : variant(unique res, error) {
+fn make_in(a : ref mut arena) : variant(unique res, error) {
   with allocator = a {
     return unique(res, {v := 1})
   }

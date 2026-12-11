@@ -1,4 +1,4 @@
-fn boxed(_1 : pool [by pointer]) : i32 {
+fn boxed(_1 : ref mut pool) : i32 {
   let mut _2 : unique point  // u
   let mut _3 : variant(unique point,error)
   let mut _4 : point
@@ -10,7 +10,7 @@ fn boxed(_1 : pool [by pointer]) : i32 {
   bb0: {
     storage_live(_2)
     _4 = aggregate point {const 1 : i32, const 2 : i32}
-    _3 = call make_unique<point>(move _4, ref mut _1) -> bb1
+    _3 = call make_unique<point>(move _4, ref mut (*_1)) -> bb1
   }
 
   bb1: {
@@ -52,7 +52,7 @@ fn boxed(_1 : pool [by pointer]) : i32 {
   }
 }
 
-fn counted(_1 : pool [by pointer]) : u64 {
+fn counted(_1 : ref mut pool) : u64 {
   let _2 : shared point  // s
   let mut _3 : variant(shared point,error)
   let mut _4 : point
@@ -66,7 +66,7 @@ fn counted(_1 : pool [by pointer]) : u64 {
   bb0: {
     storage_live(_2)
     _4 = aggregate point {const 1 : i32, const 2 : i32}
-    _3 = call make_shared<point>(move _4, ref mut _1) -> bb1
+    _3 = call make_shared<point>(move _4, ref mut (*_1)) -> bb1
   }
 
   bb1: {
@@ -136,7 +136,7 @@ fn captures(_1 : i32) : i32 {
   }
 }
 
-fn call_functor(_1 : adder [by pointer]) : i32 {
+fn call_functor(_1 : adder) : i32 {
 
   bb0: {
     _0 = call adder::operator()(ref _1, const 2 : i32) -> bb1
@@ -160,7 +160,7 @@ fn via_runtime(_1 : runtime shape) : i32 {
   }
 }
 
-fn borrow_square(_1 : square [by pointer]) : i32 {
+fn borrow_square(_1 : square) : i32 {
   let mut _2 : runtime shape
 
   bb0: {

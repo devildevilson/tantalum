@@ -133,7 +133,7 @@ void test_negative_ownership_rules() {
         "module neg5\n" + local_alloc +
         "class box {\n"
         "  x : i32\n"
-        "  fn inc(this : mut self) { this.x = this.x + 1 }\n"
+        "  mut fn inc() { this.x = this.x + 1 }\n"
         "}\n"
         "fn f() : i32 {\n"
         "  r : mut = shared(box, {1})\n"
@@ -186,12 +186,12 @@ void test_negative_ownership_rules() {
     auto r = ta_comp::compile_source(
         "module neg8\n" + local_alloc +
         "class box { x : i32 }\n"
-        "fn steal(u : unique box) : unique box {\n"
+        "fn steal(u : ref unique box) : unique box {\n"
         "  return move u\n"
         "}\n",
         opts);
     CHECK_TRUE(!r.ok());
-    CHECK_TRUE(r.error.find("borrowed parameter") != std::string::npos);
+    CHECK_TRUE(r.error.find("cannot copy non-copyable type") != std::string::npos);
   }
 
   // 9. `with allocator = immut_arena` rejected (allocator must be mutable)
@@ -200,8 +200,8 @@ void test_negative_ownership_rules() {
         "module neg9\n"
         "class dummy_alloc {\n"
         "  x : i32\n"
-        "  fn allocate(this : mut self, sz : usize, al : usize) : variant(pointer, error) { return error(1) }\n"
-        "  fn free(this : mut self, p : pointer, sz : usize, al : usize) : error { return error(0) }\n"
+        "  mut fn allocate(sz : usize, al : usize) : variant(pointer, error) { return error(1) }\n"
+        "  mut fn free(p : pointer, sz : usize, al : usize) : error { return error(0) }\n"
         "}\n"
         "fn f() : i32 {\n"
         "  a : dummy_alloc = {}\n"

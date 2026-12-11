@@ -486,7 +486,7 @@ struct interp {
     source_loc rl;
     if (!lower_function(sema, fn, b, reason, rl)) return unsupported(rl, reason, fn), nullptr;
     std::string verr;
-    if (!validate(sema, b, verr)) return fail(loc, "internal error: invalid MIR for const fn '" + fn_name(fn) + "': " + verr), nullptr;
+    if (!validate(sema, b, verr)) return fail(loc, "internal error: invalid MIR const for fn '" + fn_name(fn) + "': " + verr), nullptr;
     // A const fn body has the checks of any other body.
     auto findings = check_flow(sema, b);
     for (auto &f : check_borrows(sema, b)) findings.push_back(std::move(f));

@@ -38,19 +38,19 @@ fn free(ptr : pointer, size : usize, align : usize) : error {
 class noisy {
   id : i32
 
-  dtor(this : mut self) {
+  dtor() {
     log = log * 10 + this.id
   }
 }
 
 interface named {
-  fn name(this : self) : i32
+  fn name() : i32
 }
 
 class tag : named {
   id : i32
 
-  fn name(this : self) : i32 {
+  fn name() : i32 {
     return this.id
   }
 }

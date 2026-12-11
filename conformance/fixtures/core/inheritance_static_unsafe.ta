@@ -34,17 +34,17 @@ pure fn read_limit() : i32 {
 static dtor_trace : mut i32 = 0
 
 interface scorable {
-  fn score(this : self) : i32
+  fn score() : i32
 }
 
 class entity : scorable {
   id : i32 = 1
 
-  fn id_plus(this : self, delta : i32) : i32 {
+  fn id_plus(delta : i32) : i32 {
     return this.id + delta
   }
 
-  fn score(this : self) : i32 {
+  fn score() : i32 {
     return this.id * 10
   }
 
@@ -56,7 +56,7 @@ class entity : scorable {
 class player : entity {
   bonus : i32 = 5
 
-  fn score(this : self) : i32 {
+  fn score() : i32 {
     return this.id * 10 + this.bonus
   }
 
@@ -113,7 +113,7 @@ class failing_res {
   }
 }
 
-fn drop_err_triggers_errdefer(log : mut i32) : error {
+fn drop_err_triggers_errdefer(log : ref mut i32) : error {
   errdefer log = 77
   do {
     r : failing_res = {arm := true}
