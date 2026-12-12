@@ -1,0 +1,137 @@
+# SPDX-FileCopyrightText: 2026 Tantalum Project Contributors
+# SPDX-License-Identifier: Apache-2.0
+#
+# The standard library from its sources: the tests of a module, and the module used by another
+# one (a source import, the module's own object linked in).
+
+file(MAKE_DIRECTORY "${WORK}")
+
+# Runs `ta test` on a file; every test must pass.
+function(run_tests file)
+  foreach(opt -O0 -O2)
+    execute_process(
+      COMMAND "${TA}" test "${file}" ${opt} ${ARGN}
+      RESULT_VARIABLE status OUTPUT_VARIABLE out ERROR_VARIABLE err
+    )
+    if(NOT status STREQUAL "0" OR NOT out MATCHES "test result: [1-9][0-9]* passed, 0 failed")
+      message(FATAL_ERROR "ta test ${file} ${opt}: exit ${status}\n${out}${err}")
+    endif()
+  endforeach()
+endfunction()
+
+# Expects compiling `name`.ta to fail with stderr matching `pattern`.
+function(compile_fails name pattern)
+  execute_process(
+    COMMAND "${TA}" compile "${WORK}/${name}.ta" -I "${STDLIB}" -o "${WORK}/${name}.taobj"
+    RESULT_VARIABLE status ERROR_VARIABLE err OUTPUT_QUIET
+  )
+  if(status STREQUAL "0" OR NOT err MATCHES "${pattern}")
+    message(FATAL_ERROR "${name}: expected a compile error matching [${pattern}], got exit ${status}: ${err}")
+  endif()
+endfunction()
+
+if(CASE STREQUAL "fmt")
+  run_tests("${STDLIB}/std/fmt/fmt.ta")
+
+elseif(CASE STREQUAL "fmt_import")
+  foreach(mod fmt io)
+    execute_process(
+      COMMAND "${TA}" compile "${STDLIB}/std/${mod}/${mod}.ta" -o "${WORK}/${mod}.taobj"
+      OUTPUT_QUIET COMMAND_ERROR_IS_FATAL ANY
+    )
+  endforeach()
+
+  # The program's own names equal to the library's inner ones change nothing in it.
+  set(app_decls [=[
+import std/fmt::v1 as fmt
+
+enum level { low, high }
+enum flags mode : u8 { read, write }
+impl flags(mode) {
+  // in place of the names of the flags: the bits
+  fn format(w : ref mut fmt::writer, sp : fmt::spec) : error {
+    fmt::value(w, u8(this), sp) or return
+  }
+}
+class point {
+  x : i32 = 0
+  y : i32 = 0
+  fn format(w : ref mut fmt::writer, sp : fmt::spec) : error {
+    fmt::write(w, "<{}:{}>", x, y) or return
+  }
+}
+error app { boom }
+
+fn problem(x : i32) : i32 { return x }
+class writer { z : i32 = 0 }
+const fn segment_count(f : view(u8)) : usize { return 99 }
+
+fn render(out : view(mut u8)) : variant(usize, error) {
+  m : flags(mode) = mode::read | mode::write
+  return fmt::to(out, "{} {:>5} {} [{:<4}] {:#06x} {}", point{x := 1, y := -2}, level::high, m, "s",
+                 problem(255), true)
+}
+]=])
+  file(WRITE "${WORK}/app.ta" "module app\n${app_decls}" [=[
+
+test "fmt from another module" {
+  b : mut array(u8, 64) = {}
+  n := render(b.view_mut()) or { 0 }
+  r : view(u8) = b.view().slice(0, n)
+  assert(r == "<1:-2>  high 3 [s   ] 0x00ff true")
+  e : error = app::boom
+  k := fmt::to_rt(b.view_mut(), "{1}/{0}", e, level::low) or { 0 }
+  r2 : view(u8) = b.view().slice(0, k)
+  assert(r2 == "low/app::boom (ta.test.app)")
+}
+]=])
+  run_tests("${WORK}/app.ta" -I "${STDLIB}" --link "${WORK}/fmt.taobj")
+
+  # A program writing what it formats; an error prints its path in the module declaring it and
+  # that module. The program's own `closed` is another error than the one of std/io.
+  file(WRITE "${WORK}/main.ta" "module main\nimport std/io::v1 as io\n${app_decls}" [=[
+error closed
+
+fn main(args : view(view(u8))) : variant(i32, error) {
+  if closed == io::closed { return 3 }
+  b : mut array(u8, 96) = {}
+  n := render(b.view_mut()) or return
+  w : mut fmt::writer = {_out := b.view_mut().slice(n, b.len)}
+  fmt::write(w, " {} {}\n", io::closed, closed) or return
+  total := n + w.len()
+  io::write_all(io::stdout(), b.view().slice(0, total)) or return
+  return 0
+}
+]=])
+  execute_process(
+    COMMAND "${TA}" compile --exe "${WORK}/main.ta" -I "${STDLIB}" -o "${WORK}/main.taobj"
+    OUTPUT_QUIET COMMAND_ERROR_IS_FATAL ANY
+  )
+  execute_process(
+    COMMAND "${TA}" link --exe --in "${WORK}/main.taobj" --in "${WORK}/fmt.taobj" --in "${WORK}/io.taobj"
+            --out "${WORK}/main"
+    OUTPUT_QUIET COMMAND_ERROR_IS_FATAL ANY
+  )
+  execute_process(
+    COMMAND "${WORK}/main"
+    RESULT_VARIABLE status OUTPUT_VARIABLE out ERROR_VARIABLE err
+  )
+  set(want "<1:-2>  high 3 [s   ] 0x00ff true closed (std/io) closed (main)\n")
+  if(NOT status STREQUAL "0" OR NOT out STREQUAL want OR NOT err STREQUAL "")
+    message(FATAL_ERROR "main: expected [${want}], got exit ${status}, stdout [${out}], stderr [${err}]")
+  endif()
+
+  # A format string the arguments do not fit is a compile error at the call.
+  set(bad_head "module bad\nimport std/fmt::v1 as fmt\nfn f(b : view(mut u8)) : usize {\n")
+  file(WRITE "${WORK}/bad_count.ta" "${bad_head}  return fmt::to(b, \"{} {}\", 1) or { 0 }\n}\n")
+  compile_fails(bad_count "fmt.ta:sema error: [0-9]+:[0-9]+: compile_error: format string: a field has no argument\n  note: in 'write' called at [^\n]*fmt.ta:[0-9]+:[0-9]+\n  note: in 'fmt::to' called at [^\n]*bad_count.ta:4:10")
+  file(WRITE "${WORK}/bad_kind.ta" "${bad_head}  return fmt::to(b, \"{:x}\", \"text\") or { 0 }\n}\n")
+  compile_fails(bad_kind "the field type does not suit its argument")
+  file(WRITE "${WORK}/bad_float.ta" "${bad_head}  return fmt::to(b, \"{}\", 1.5) or { 0 }\n}\n")
+  compile_fails(bad_float "floating-point")
+  file(WRITE "${WORK}/bad_type.ta" "${bad_head}  return fmt::to(b, \"{}\", fmt::spec{}) or { 0 }\n}\n")
+  compile_fails(bad_type "this type has no format")
+
+else()
+  message(FATAL_ERROR "unknown case ${CASE}")
+endif()

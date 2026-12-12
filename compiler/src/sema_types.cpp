@@ -1266,7 +1266,7 @@ std::string analyzer::instantiate_template_iface(
         fail(te->loc, "expected compile-time constant for interface parameter '" + tp.name + "'");
         return {};
       }
-      ct_consts[tp.name] = {ctid, val, 0.0, val != 0};
+      ct_consts[tp.name] = {ctid, val, 0.0, val != 0, false, {}};
       canon += std::to_string(val);
     } else {
       fail(tp.loc, "interface template parameter must be 'type' or 'const'");
@@ -1451,7 +1451,7 @@ uint32_t analyzer::instantiate_template_class(
         fail(te->loc, "expected compile-time constant for class parameter '" + tp.name + "'");
         return tid_unit_;
       }
-      ct_const_val cv{ctid, val, 0.0, val != 0};
+      ct_const_val cv{ctid, val, 0.0, val != 0, false, {}};
       ct_consts[tp.name] = cv;
       positional_args.push_back({false, {0, cv}});
       origin_types.push_back(UINT32_MAX);

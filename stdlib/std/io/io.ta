@@ -1,0 +1,88 @@
+// SPDX-FileCopyrightText: 2026 Tantalum Project Contributors
+// SPDX-License-Identifier: MPL-2.0
+//
+// Byte input and output. `output` and `input` are what a writer and a reader can do; `fd` does
+// it over a descriptor of the process, and anything else (a buffer in memory, a socket, a
+// double in a test) can do it too. Functions that only move bytes take `runtime mut output` /
+// `runtime mut input`, which works across a binary library boundary.
+//
+// The standard streams are descriptors the launcher handed to the program: 0 for input, 1 and
+// 2 for output. `fd` does not own its descriptor and never closes it.
+
+module std/io
+
+export v1 {
+  // Failures of input and output. A program names them through its alias of the module
+  // (`io::closed`); they print as `closed`, owned by std/io.
+  error closed      // the descriptor is not open
+  error would_block // a non-blocking descriptor has no data or no room right now
+  error broken_pipe // nobody reads the other end any more
+  error no_space    // the device or the quota is full
+  error failed      // any other failure
+
+  // Something bytes are written to.
+  interface output {
+    // Writes a prefix of `bytes` and returns its length: less than `bytes.len` when the
+    // destination takes only part of them for now, 0 only for empty `bytes`.
+    mut fn write(bytes : view(u8)) : variant(usize, error)
+  }
+
+  // Something bytes are read from.
+  interface input {
+    // Reads at most `buf.len` bytes into the start of `buf` and returns how many it read; 0
+    // means the end of the input (or an empty `buf`).
+    mut fn read(buf : view(mut u8)) : variant(usize, error)
+  }
+
+  // A descriptor of the process.
+  class fd : output, input {
+    _n : i32 = -1
+
+    fn number() : i32 { return _n }
+
+    mut fn write(bytes : view(u8)) : variant(usize, error) {
+      while true {
+        r : mut i64 = 0
+        unsafe { r = ta::syscall(1, _n, bytes.ptr, bytes.len) } // write(2)
+        if r >= 0 { return usize(r) }
+        if r != -4 { return failure(r) } // EINTR: no byte was written, try again
+      }
+    }
+
+    mut fn read(buf : view(mut u8)) : variant(usize, error) {
+      while true {
+        r : mut i64 = 0
+        unsafe { r = ta::syscall(0, _n, buf.ptr, buf.len) } // read(2)
+        if r >= 0 { return usize(r) }
+        if r != -4 { return failure(r) }
+      }
+    }
+  }
+
+  fn stdin() : fd { return fd{_n := 0} }
+  fn stdout() : fd { return fd{_n := 1} }
+  fn stderr() : fd { return fd{_n := 2} }
+
+  // Writes all of `bytes`, with as many writes as it takes. On a failure an unknown prefix of
+  // them may have been written.
+  fn write_all(o : runtime mut output, bytes : view(u8)) : error {
+    done : mut usize = 0
+    while done < bytes.len {
+      n := o.write(bytes.slice(done, bytes.len)) or return
+      if n == 0 { return failed }
+      done += n
+    }
+  }
+}
+
+// A negated Linux errno as an error of this module.
+fn failure(r : i64) : error {
+  match -r {
+    9 { return closed }        // EBADF
+    11 { return would_block }  // EAGAIN
+    32 { return broken_pipe }  // EPIPE
+    28 { return no_space }     // ENOSPC
+    122 { return no_space }    // EDQUOT
+    else { return failed }
+  }
+}

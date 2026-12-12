@@ -613,7 +613,14 @@ private:
     if (!ns_pfx.empty() && d.class_name.find("::") == std::string::npos) {
       d.class_name = ns_pfx + "::" + d.class_name;
     }
-    if (check(token_kind::lparen)) {
+    if (d.class_name == "flags" && check(token_kind::lparen)) {
+      // `impl flags(E) { ... }`: methods of a set of E's flags
+      advance();
+      std::string e_name = parse_qualified_name();
+      if (!ns_pfx.empty() && e_name.find("::") == std::string::npos) e_name = ns_pfx + "::" + e_name;
+      if (!expect(token_kind::rparen, "expected ')' closing flags(E)")) return;
+      d.class_name = "flags(" + e_name + ")";
+    } else if (check(token_kind::lparen)) {
       d.template_params = parse_param_list(false);
     }
     if (!expect(token_kind::lbrace, "expected '{' opening impl block")) return;

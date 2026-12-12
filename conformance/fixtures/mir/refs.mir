@@ -62,6 +62,7 @@ fn write_through_call(_1 : ref mut cell) : void {
 
   bb1: {
     (*_2) = const 5 : i32
+    storage_dead(_2)
     return
   }
 }

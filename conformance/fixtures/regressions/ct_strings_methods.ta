@@ -1,0 +1,172 @@
+// SPDX-FileCopyrightText: 2026 Tantalum Project Contributors
+// SPDX-License-Identifier: Apache-2.0
+//
+// Compile-time strings, `const for` over a range, methods of enums and flag sets, `pure fn`s
+// run at compile time, and the borrow rule for arguments a callee may write.
+
+module ct_strings_methods
+
+// ---------------------------------------------------------------------------
+// `const fn` over byte strings, `F : const view(u8)` parameters, `const for i := a..b`
+
+const fn count(s : view(u8), c : u8) : usize {
+  n : mut usize = 0
+  for b := s {
+    if b == c { n += 1 }
+  }
+  return n
+}
+
+const fn tail(s : view(u8), k : usize) : view(u8) { return s.slice(k, s.len) }
+
+// A `pure fn` serves the compiled program and `const fn`s alike.
+pure fn digits(s : view(u8)) : usize {
+  n : mut usize = 0
+  for b := s {
+    if b >= '0' && b <= '9' { n += 1 }
+  }
+  return n
+}
+
+const fn digit_total(s : view(u8)) : usize { return digits(s) + digits(tail(s, 1)) }
+
+fn holes(F : const view(u8)) : usize { return count(F, '#') }
+
+fn sum_marked(F : const view(u8), xs : vaargs any) : i64 {
+  ta::static_assert(count(F, '#') == xs.len, "one '#' per argument")
+  r : mut i64 = 0
+  const for i := 0..xs.len {
+    const if (meta ta::typeof(xs[i])).is_enum {
+      r += 1000
+    } else {
+      r += i64(xs[i])
+    }
+  }
+  return r
+}
+
+enum color { red, green }
+
+test "compile-time strings" {
+  ta::static_assert(count("a#b#", '#') == 2)
+  ta::static_assert(tail("abcdef", 4) == "ef")
+  ta::static_assert(digit_total("1a23") == 5)
+  assert(digits("x9y8") == 2)
+  assert(holes("##") == 2)
+  assert(holes("#-#-#") == 3)
+  assert(sum_marked("# #", 5, 7) == 12)
+  assert(sum_marked("###", 1, color::green, 2) == 1003)
+}
+
+// ---------------------------------------------------------------------------
+// Methods of enums and of `flags(E)`; `(meta T).has_method`, `.variants` of a set
+
+enum flags perm : u8 { read, write, exec, rw = read | write }
+
+impl color {
+  fn code() : i32 { return i32(this) + 10 }
+}
+
+impl flags(perm) {
+  fn count() : i32 {
+    n : mut i32 = 0
+    const for v := (meta flags(perm)).variants {
+      const if !v.is_composite {
+        if (u8(this) & u8(v.value)) != 0 { n += 1 }
+      }
+    }
+    return n
+  }
+}
+
+fn code_of(x : any) : i32 {
+  const if (meta ta::typeof(x)).has_method("code") { return x.code() } else { return -1 }
+}
+
+test "methods of enums and flag sets" {
+  assert(color::green.code() == 11)
+  assert(code_of(color::red) == 10)
+  assert(code_of(3) == -1)
+  s : flags(perm) = perm::read | perm::exec
+  assert(s.count() == 2)
+  ta::static_assert((meta flags(perm)).has_method("count"))
+  ta::static_assert(!(meta perm).has_method("count"))
+}
+
+// ---------------------------------------------------------------------------
+// A `pure fn` returning a class through memory keeps what it writes there (-O2).
+
+class inner { fill : u8 = 32
+  w : usize = 0 }
+class wide {
+  flag : bool = false
+  a : usize = 0
+  b : usize = 0
+  sp : inner = {}
+  c : usize = 0
+  tag : u8 = 0
+}
+
+pure fn make_wide(n : usize) : wide {
+  r : mut wide = {a := n, b := n, c := n}
+  r.b = n + 1
+  return r
+}
+
+test "pure fn returning a class" {
+  w := make_wide(3)
+  assert(w.a == 3 && w.b == 4 && w.c == 3 && w.sp.fill == 32 && !w.flag)
+}
+
+// ---------------------------------------------------------------------------
+// A callee writing into an argument that holds references keeps only what that argument's type
+// can refer to: a byte writer does not keep a point or a read-only string.
+
+class byte_sink {
+  _out : view(mut u8)
+  _len : usize = 0
+  mut fn put(b : view(u8)) {
+    for c := b {
+      if _len < _out.len {
+        _out[_len] = c
+        _len += 1
+      }
+    }
+  }
+}
+
+class point { x : i32 = 0 }
+
+fn emit(s : ref mut byte_sink, p : ref point) {
+  local : array(u8, 2) = {u8(48 + p.x), 33}
+  s.put(local.view())
+}
+
+fn fill(s : ref mut byte_sink) {
+  p : point = {x := 7}
+  emit(s, p)
+}
+
+test "borrows a writer cannot keep" {
+  buf : mut array(u8, 4) = {}
+  s : mut byte_sink = {_out := buf.view_mut()}
+  fill(s)
+  r : view(u8) = buf.view().slice(0, 2)
+  assert(r == "7!")
+}
+
+// ---------------------------------------------------------------------------
+// The other branch of `?:` types a literal; `.len` of a compile-time string
+
+fn pick(c : bool, n : usize) : usize {
+  r := c ? n + 1 : 0
+  return r + (c ? 0 : n)
+}
+
+fn name_len(x : any) : usize { return (meta ta::typeof(x)).name.len }
+
+test "literals and compile-time lengths" {
+  assert(pick(true, 4) == 5)
+  assert(pick(false, 4) == 4)
+  assert(name_len(color::red) == 5)
+}

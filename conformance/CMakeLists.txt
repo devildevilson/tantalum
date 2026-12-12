@@ -389,14 +389,28 @@ if(TA_BUILD_TOOLS)
           $<TARGET_OBJECTS:c_abi_provider_obj>
       )
 
-      foreach(case launch outcomes syscall contract)
+      foreach(case launch outcomes syscall contract stdio stdio_lib)
         add_test(
           NAME conformance_taexe_${case}
           COMMAND ${CMAKE_COMMAND}
             "-DTA=$<TARGET_FILE:ta>"
             "-DWORK=${CMAKE_CURRENT_BINARY_DIR}/taexe_${case}"
             "-DCASE=${case}"
+            "-DSTDLIB=${PROJECT_SOURCE_DIR}/stdlib"
             -P "${CMAKE_CURRENT_SOURCE_DIR}/test_taexe.cmake"
+        )
+      endforeach()
+
+      # The standard library: each module's own tests, and its use from other modules
+      foreach(case fmt fmt_import)
+        add_test(
+          NAME conformance_stdlib_${case}
+          COMMAND ${CMAKE_COMMAND}
+            "-DTA=$<TARGET_FILE:ta>"
+            "-DWORK=${CMAKE_CURRENT_BINARY_DIR}/stdlib_${case}"
+            "-DCASE=${case}"
+            "-DSTDLIB=${PROJECT_SOURCE_DIR}/stdlib"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/test_stdlib.cmake"
         )
       endforeach()
 

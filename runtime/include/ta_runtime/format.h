@@ -104,6 +104,8 @@ typedef struct ta_export_type_info_s {
     uint8_t                 enum_flags;   /* ENUM (TA_ENUM_FLAG_*); underlying type in elem_type_id */
     uint32_t                variant_count; /* ENUM */
     ta_export_enum_variant_info_t *variants; /* ENUM, declaration order */
+    uint32_t                impl_iface_count; /* CLASS: interfaces it implements */
+    uint32_t               *impl_ifaces;      /* CLASS: IfaceDef indices, increasing */
 } ta_export_type_info_t;
 
 typedef struct ta_export_iface_field_info_s {
@@ -274,6 +276,8 @@ typedef struct ta_type_spec_s {
     uint8_t                     enum_flags;   /* ENUM only; underlying integer type in elem_type_id */
     const ta_enum_variant_spec_t *variants;   /* ENUM only, declaration order */
     uint32_t                    variant_count;
+    const uint32_t             *impl_ifaces;  /* CLASS only: IfaceDef indices it implements, increasing */
+    uint32_t                    impl_iface_count;
 } ta_type_spec_t;
 
 typedef struct ta_iface_field_spec_s {

@@ -100,6 +100,7 @@ bool analyzer::prepare_assignment_coercion(const expr *src_e, uint32_t actual_ti
       }
       return ok(); // reference copy/narrowing: does NOT consume!
     }
+    if (src_e && arg_coercion_ && is_temporary_value(src_e)) return ok(); // lives through the call
     if (src_e && !is_addressable_lvalue(src_e)) {
       fail(src_e->loc, "cannot take reference to temporary/rvalue expression");
       return false;
@@ -130,7 +131,8 @@ bool analyzer::prepare_assignment_coercion(const expr *src_e, uint32_t actual_ti
           immutable_fn_ok = true;
         }
       }
-      if (!already_mut_borrow && !immutable_fn_ok && src_e && !check_lvalue_mutable(src_e)) return false;
+      const bool temporary = src_e && arg_coercion_ && is_temporary_value(src_e);
+      if (!already_mut_borrow && !immutable_fn_ok && !temporary && src_e && !check_lvalue_mutable(src_e)) return false;
       if (at.kind == sem_type_kind::class_t) {
         ensure_witness(actual_tid, ti, src_e ? src_e->loc : source_loc{});
       } else if (at.kind == sem_type_kind::ref_t || at.kind == sem_type_kind::unique_t) {
@@ -210,6 +212,8 @@ var_binding *analyzer::lookup_var(const std::string &name) {
 bool analyzer::check_class_field_defaults(uint32_t tid) {
   if (checked_default_classes_.count(tid)) return true;
   checked_default_classes_.insert(tid);
+  auto sit = type_scope_.find(tid);
+  src_scope_guard g_src(*this, sit == type_scope_.end() ? UINT32_MAX : sit->second);
   const auto fields = res_.types[tid].fields;
   const std::string cname = res_.types[tid].name;
   std::string saved_sym = cur_fn_sym_;
@@ -895,7 +899,7 @@ expr_info analyzer::check_callable_invoke(const expr *e, const expr *callee_e) {
                                res_.types[pt].name + ", got " + res_.types[ai.type_id].name);
         return ei;
       }
-      if (!prepare_assignment_coercion(e->elems[i].get(), ai.type_id, pt)) return ei;
+      if (!prepare_arg_coercion(e->elems[i].get(), ai.type_id, pt)) return ei;
       ei.runtime_arg_indices.push_back(static_cast<uint32_t>(i));
       ei.runtime_arg_is_mut.push_back(false);
     }
@@ -944,7 +948,7 @@ expr_info analyzer::check_callable_invoke(const expr *e, const expr *callee_e) {
         fail(e->elems[i]->loc, "argument type mismatch invoking callable");
         return ei;
       }
-      if (!prepare_assignment_coercion(e->elems[i].get(), ai.type_id, pt)) return ei;
+      if (!prepare_arg_coercion(e->elems[i].get(), ai.type_id, pt)) return ei;
       ei.runtime_arg_indices.push_back(static_cast<uint32_t>(i));
       ei.runtime_arg_is_mut.push_back(false);
     }
@@ -989,7 +993,7 @@ expr_info analyzer::check_callable_invoke(const expr *e, const expr *callee_e) {
       fail(e->loc, "cannot invoke mutating operator() through immutable " + ct.name);
       return ei;
     }
-    if (!check_lvalue_mutable(callee_e)) return ei;
+    if (!check_mutable_operand(callee_e)) return ei;
   }
   if (e->elems.size() != sm.params.size() - 1) {
     fail(e->loc, "wrong argument count invoking '" + tt.name + "::operator()'");
@@ -1005,7 +1009,7 @@ expr_info analyzer::check_callable_invoke(const expr *e, const expr *callee_e) {
     }
     bool by_ptr = param_passed_by_ptr(sm.params[i + 1], sm);
     if (!by_ptr) {
-      if (!prepare_assignment_coercion(e->elems[i].get(), ai.type_id, pt)) return ei;
+      if (!prepare_arg_coercion(e->elems[i].get(), ai.type_id, pt)) return ei;
     }
     ei.runtime_arg_indices.push_back(static_cast<uint32_t>(i));
     ei.runtime_arg_is_mut.push_back(by_ptr);
@@ -1062,6 +1066,30 @@ std::string analyzer::op_method_name(token_kind op, bool is_unary) {
     case token_kind::shr:      return "operator>>";
     default:                   return "";
   }
+}
+
+
+bool analyzer::is_temporary_value(const expr *e) {
+  if (!e || is_addressable_lvalue(e)) return false;
+  if (e->kind != expr_kind::call && e->kind != expr_kind::tuple_lit && e->kind != expr_kind::type_ctor) return false;
+  auto eit = res_.fn_expr_info[cur_fn_sym_].find(e);
+  if (eit == res_.fn_expr_info[cur_fn_sym_].end()) return false;
+  const auto k = res_.types[eit->second.type_id].kind;
+  return k != sem_type_kind::ref_t && k != sem_type_kind::runtime_iface_t && k != sem_type_kind::shared_t;
+}
+
+
+bool analyzer::check_mutable_operand(const expr *e) {
+  return is_temporary_value(e) || check_lvalue_mutable(e);
+}
+
+
+bool analyzer::prepare_arg_coercion(const expr *src_e, uint32_t actual_tid, uint32_t expected_tid) {
+  const bool prev = arg_coercion_;
+  arg_coercion_ = true;
+  const bool r = prepare_assignment_coercion(src_e, actual_tid, expected_tid);
+  arg_coercion_ = prev;
+  return r;
 }
 
 

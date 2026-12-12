@@ -362,7 +362,7 @@ void test_taex_enums_and_defaults() {
     CHECK_EQ(ta_build_export_block(&in, &buf, nullptr), TA_OK);
     ta_export_view_t v{};
     CHECK_EQ(ta_parse_export_block(buf.data, buf.len, &v), TA_OK);
-    CHECK_EQ(v.header.format_version, 3u);
+    CHECK_EQ(v.header.format_version, 4u);
     CHECK_EQ(v.header.const_count, 5u);
     CHECK_EQ(v.types[2].kind, TA_TYPE_KIND_ENUM);
     CHECK_EQ(v.types[2].variant_count, 3u);
@@ -417,6 +417,57 @@ void test_taex_enums_and_defaults() {
     /* Only integer types underlie an enum */
     types[2].elem_type_id = TA_TYPE_F32;
     CHECK_EQ(ta_build_export_block(&in, &buf, nullptr), TA_ERR_INVALID_KIND);
+}
+
+// A class carries the interfaces it implements; its methods are `Class.method` functions with
+// the METHOD flag and the receiver first.
+void test_taex_methods_and_impl_ifaces() {
+    const ta_iface_method_spec_t im[1] = {{"get", TA_PASS_VALUE, TA_TYPE_I32, nullptr, 0}};
+    const ta_iface_spec_t ifs[2] = {{"named", nullptr, 0, nullptr, 0}, {"source", nullptr, 0, im, 1}};
+    const ta_type_field_spec_t f[1] = {{"v", TA_TYPE_I32, 0, 0}};
+    const uint32_t impl[2] = {0, 1};
+    ta_type_spec_t types[1]{};
+    types[0].kind = TA_TYPE_KIND_CLASS; types[0].name = "cell"; types[0].size = 4; types[0].align = 4;
+    types[0].fields = f; types[0].field_count = 1;
+    types[0].impl_ifaces = impl; types[0].impl_iface_count = 2;
+    ta_fn_param_spec_t recv[1] = {{TA_TYPE_USER_BASE, TA_PASS_VALUE}};
+    ta_fn_spec_t fns[1] = {{"cell.get", nullptr, TA_FN_FLAG_METHOD | TA_FN_FLAG_PURE, TA_TYPE_I32, recv, 1}};
+    ta_export_build_input_t in{
+        TA_TRIPLET_LINUX_X86_64_V1, TA_ABI_PROFILE_STD, TA_CC_SYSV_AMD64,
+        types, 1, fns, 1, nullptr, 0, ifs, 2, nullptr, 0
+    };
+    ta_buf_t buf{};
+    CHECK_EQ(ta_build_export_block(&in, &buf, nullptr), TA_OK);
+    ta_export_view_t v{};
+    CHECK_EQ(ta_parse_export_block(buf.data, buf.len, &v), TA_OK);
+    CHECK_EQ(v.types[0].impl_iface_count, 2u);
+    CHECK_EQ(v.types[0].impl_ifaces[1], 1u);
+    CHECK_EQ(v.fns[0].flags & TA_FN_FLAG_METHOD, TA_FN_FLAG_METHOD);
+    ta_export_view_free(&v);
+
+    // The method's name must be its receiver's class.
+    ta_buf_t bad{};
+    fns[0].name = "other.get";
+    CHECK_EQ(ta_build_export_block(&in, &bad, nullptr), TA_OK);
+    CHECK_EQ(ta_parse_export_block(bad.data, bad.len, &v), TA_ERR_INVALID_KIND);
+    ta_buf_free(&bad);
+    // ... and its receiver a class value.
+    fns[0].name = "cell.get";
+    recv[0].type_id = TA_TYPE_I32;
+    CHECK_EQ(ta_build_export_block(&in, &bad, nullptr), TA_OK);
+    CHECK_EQ(ta_parse_export_block(bad.data, bad.len, &v), TA_ERR_INVALID_KIND);
+    ta_buf_free(&bad);
+    recv[0].type_id = TA_TYPE_USER_BASE;
+
+    // Interfaces are listed once each, in increasing order.
+    const uint32_t twice[2] = {1, 1};
+    types[0].impl_ifaces = twice;
+    CHECK_EQ(ta_build_export_block(&in, &bad, nullptr), TA_ERR_UNSORTED_TABLE);
+    const uint32_t missing[1] = {2};
+    types[0].impl_ifaces = missing; types[0].impl_iface_count = 1;
+    CHECK_EQ(ta_build_export_block(&in, &bad, nullptr), TA_ERR_INVALID_INDEX);
+
+    ta_buf_free(&buf);
 }
 
 void test_tadyn_verify_payload_hash_and_ed25519() {
@@ -658,6 +709,7 @@ int main() {
     test_taex_canonical_roundtrip();
     test_taex_negative_cases();
     test_taex_enums_and_defaults();
+    test_taex_methods_and_impl_ifaces();
     test_tadyn_verify_payload_hash_and_ed25519();
     test_tadyn_security_rejections();
 

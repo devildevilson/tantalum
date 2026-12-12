@@ -1,0 +1,653 @@
+// SPDX-FileCopyrightText: 2026 Tantalum Project Contributors
+// SPDX-License-Identifier: MPL-2.0
+//
+// Formatting into a caller's buffer.
+//
+//   n := fmt::to(buf, "{} of {:>4}: {:#x}", name, count, mask) or return
+//
+// The format string of `to` is parsed while compiling: a broken string, a wrong number of
+// arguments or a specification an argument's type does not take is a compile error, and the
+// program only copies the literal pieces and writes the values. `to_rt` takes a format
+// string known only at run time, parses it with the same code and reports the same problems
+// as errors.
+//
+// A replacement field is `{}` or `{index}`, optionally followed by `:spec`, where spec is
+// `[[fill]align][+][#][0][width][type]`:
+//   align  `<` left, `>` right, `^` centre; numbers go right by default, other values left
+//   +      a sign for non-negative numbers too
+//   #      a 0x / 0X / 0b / 0o prefix for the integer types x, X, b, o
+//   0      pad a number with zeros between its sign or prefix and its digits
+//   width  the least number of bytes the field takes
+//   type   integers: d (default), x, X, b, o; strings and other values: s or none
+// `{{` and `}}` stand for `{` and `}`. Fields are numbered automatically or all explicitly,
+// and every argument is used.
+//
+// Values: integers up to 64 bits, `bool`, byte strings `view(u8)`, `error` (its path and the
+// library that declares it), enums (the variant name) and `enum flags` sets (the names of
+// the set flags joined with `|`, then any other bits in hex; `0` for no flag). A class or an
+// enum with a method `fn format(w : ref mut fmt::writer, sp : fmt::spec) : error` is
+// written by that method, which replaces the default form of an enum.
+
+module std/fmt
+
+export v1 {
+  error no_room    // the buffer is too small; its start holds what fit
+  error bad_format // a run-time format string is broken
+  error arg_count  // a run-time format string does not use every argument exactly as given
+
+  // How a value is written: a parsed `:spec`.
+  class spec {
+    fill : u8 = ' '
+    align : u8 = 0   // 0 for the default of the value, or '<', '>', '^'
+    plus : bool = false
+    alt : bool = false
+    zero : bool = false
+    width : usize = 0
+    kind : u8 = 0    // 0 for the default, or 'd', 'x', 'X', 'b', 'o', 's'
+  }
+
+  // The bytes written so far into a caller's buffer.
+  class writer {
+    _out : view(mut u8)
+    _len : usize = 0
+
+    fn len() : usize { return _len }
+
+    // Writes `bytes`; when they do not fit, writes the part that does and fails.
+    mut fn put(bytes : view(u8)) : error {
+      for c := bytes {
+        if _len == _out.len { return no_room }
+        _out[_len] = c
+        _len += 1
+      }
+    }
+
+    // Writes the byte `c`.
+    mut fn byte(c : u8) : error {
+      if _len == _out.len { return no_room }
+      _out[_len] = c
+      _len += 1
+    }
+
+    // Writes `n` copies of `c`.
+    mut fn repeat(c : u8, n : usize) : error {
+      for i := 0..n {
+        if _len == _out.len { return no_room }
+        _out[_len] = c
+        _len += 1
+      }
+    }
+  }
+
+  // Formats `xs` into `out` by the compile-time format string `F`; returns the length written.
+  fn to(out : view(mut u8), F : const view(u8), xs : vaargs any) : variant(usize, error) {
+    w : mut writer = {_out := out}
+    write(w, F, ...xs) or return
+    return w.len()
+  }
+
+  // Formats `xs` by `F` after what `w` holds: for `format` methods that write parts.
+  fn write(w : ref mut writer, F : const view(u8), xs : vaargs any) : error {
+    const if problem(F, xs.len) != "" { ta::compile_error(problem(F, xs.len)) }
+    const for s := 0..segment_count(F) {
+      const if segment_is_arg(F, s) {
+        a := segment_arg(F, s)
+        tc := type_code((meta ta::typeof(xs[a])).name, (meta ta::typeof(xs[a])).is_enum,
+                        (meta ta::typeof(xs[a])).is_flags, (meta ta::typeof(xs[a])).has_method("format"))
+        const if type_problem(tc, segment_kind(F, s)) != "" {
+          ta::compile_error(type_problem(tc, segment_kind(F, s)))
+        }
+        sp : mut spec = {}
+        sp.fill = segment_fill(F, s)
+        sp.align = segment_align(F, s)
+        sp.plus = segment_plus(F, s)
+        sp.alt = segment_alt(F, s)
+        sp.zero = segment_zero(F, s)
+        sp.width = segment_width(F, s)
+        sp.kind = segment_kind(F, s)
+        value(w, xs[a], sp) or return
+      } else {
+        w.put(segment_text(F, s)) or return
+      }
+    }
+  }
+
+  // Formats `xs` into `out` by the format string `f` parsed at run time.
+  fn to_rt(out : view(mut u8), f : view(u8), xs : vaargs any) : variant(usize, error) {
+    if problem_rt(f, xs.len) != 0 { return bad_format }
+    if !uses_all(f, xs.len) { return arg_count }
+    w : mut writer = {_out := out}
+    pos : mut usize = 0
+    next : mut usize = 0
+    while pos < f.len {
+      sg := segment_at(f, pos, next)
+      if sg.is_arg {
+        const for i := 0..xs.len {
+          if sg.arg == i {
+            tc := type_code((meta ta::typeof(xs[i])).name, (meta ta::typeof(xs[i])).is_enum,
+                            (meta ta::typeof(xs[i])).is_flags, (meta ta::typeof(xs[i])).has_method("format"))
+            if !kind_fits(tc, sg.sp.kind) { return bad_format }
+            value(w, xs[i], sg.sp) or return
+          }
+        }
+        next = sg.arg + 1
+      } else {
+        w.put(f.slice(sg.start, sg.end)) or return
+      }
+      pos = sg.next
+    }
+    return w.len()
+  }
+
+  // Writes one value by `sp`: the building block of `to` and of `format` methods.
+  fn value(w : ref mut writer, x : any, sp : spec) : error {
+    tc := type_code((meta ta::typeof(x)).name, (meta ta::typeof(x)).is_enum, (meta ta::typeof(x)).is_flags,
+                    (meta ta::typeof(x)).has_method("format"))
+    const if tc == 7 {
+      x.format(w, sp) or return
+    } else const if tc == 1 {
+      put_int(w, x < 0, magnitude(x), sp) or return
+    } else const if tc == 2 {
+      put_text(w, x ? "true" : "false", sp) or return
+    } else const if tc == 3 {
+      put_text(w, x, sp) or return
+    } else const if tc == 4 {
+      put_error(w, x, sp) or return
+    } else const if tc == 5 {
+      name := ta::enum_name(x)
+      if name.len == 0 {
+        put_int(w, i64(x) < 0, magnitude(i64(x)), sp) or return
+      } else {
+        put_text(w, name, sp) or return
+      }
+    } else const if tc == 6 {
+      put_flags(w, x, sp) or return
+    } else {
+      ta::compile_error(type_problem(tc, 0))
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// The format string, one segment at a time
+
+class segment {
+  is_arg : bool = false
+  start : usize = 0  // a literal: the bytes [start, end) of the format string
+  end : usize = 0
+  arg : usize = 0    // a field: the index of its argument
+  explicit : bool = false
+  sp : spec = {}
+  next : usize = 0   // where the next segment starts
+  bad : u8 = 0       // 0, or why the string is broken here (see `problem_text`)
+}
+
+pure fn is_digit(c : u8) : bool { return c >= '0' && c <= '9' }
+
+pure fn is_align(c : u8) : bool { return c == '<' || c == '>' || c == '^' }
+
+// The segment that starts at `pos`; `auto_arg` is the index an automatic field takes.
+pure fn segment_at(f : view(u8), pos : usize, auto_arg : usize) : segment {
+  sg : mut segment = {start := pos, end := pos, next := pos}
+  c := f[pos]
+  if c == '}' {
+    if pos + 1 < f.len && f[pos + 1] == '}' {
+      sg.end = pos + 1
+      sg.next = pos + 2
+    } else {
+      sg.bad = 2
+    }
+    return sg
+  }
+  if c != '{' {
+    i : mut usize = pos
+    while i < f.len && f[i] != '{' && f[i] != '}' { i += 1 }
+    sg.end = i
+    sg.next = i
+    return sg
+  }
+  if pos + 1 < f.len && f[pos + 1] == '{' {
+    sg.end = pos + 1
+    sg.next = pos + 2
+    return sg
+  }
+  // A field: `{` [index] [`:` spec] `}`
+  sg.is_arg = true
+  sg.arg = auto_arg
+  i : mut usize = pos + 1
+  if i < f.len && is_digit(f[i]) {
+    sg.explicit = true
+    sg.arg = 0
+    while i < f.len && is_digit(f[i]) {
+      if sg.arg > 1000 { sg.bad = 3
+        return sg }
+      sg.arg = sg.arg * 10 + usize(f[i] - '0')
+      i += 1
+    }
+  }
+  if i < f.len && f[i] == ':' {
+    i += 1
+    if i + 1 < f.len && is_align(f[i + 1]) {
+      sg.sp.fill = f[i]
+      sg.sp.align = f[i + 1]
+      i += 2
+    } else if i < f.len && is_align(f[i]) {
+      sg.sp.align = f[i]
+      i += 1
+    }
+    if i < f.len && f[i] == '+' { sg.sp.plus = true
+      i += 1 }
+    if i < f.len && f[i] == '#' { sg.sp.alt = true
+      i += 1 }
+    if i < f.len && f[i] == '0' { sg.sp.zero = true
+      i += 1 }
+    while i < f.len && is_digit(f[i]) {
+      if sg.sp.width > 100000 { sg.bad = 3
+        return sg }
+      sg.sp.width = sg.sp.width * 10 + usize(f[i] - '0')
+      i += 1
+    }
+    if i < f.len && f[i] != '}' {
+      k := f[i]
+      if k != 'd' && k != 'x' && k != 'X' && k != 'b' && k != 'o' && k != 's' { sg.bad = 3
+        return sg }
+      sg.sp.kind = k
+      i += 1
+    }
+  }
+  if i >= f.len { sg.bad = 1
+    return sg }
+  if f[i] != '}' { sg.bad = 3
+    return sg }
+  sg.next = i + 1
+  return sg
+}
+
+// Segment `s` of `f`, counting from 0.
+pure fn nth_segment(f : view(u8), s : usize) : segment {
+  pos : mut usize = 0
+  next : mut usize = 0
+  k : mut usize = 0
+  while true {
+    sg := segment_at(f, pos, next)
+    if k == s || sg.bad != 0 { return sg }
+    if sg.is_arg { next = sg.arg + 1 }
+    pos = sg.next
+    k += 1
+  }
+}
+
+pure fn segment_total(f : view(u8)) : usize {
+  pos : mut usize = 0
+  next : mut usize = 0
+  n : mut usize = 0
+  while pos < f.len {
+    sg := segment_at(f, pos, next)
+    if sg.bad != 0 { return n }
+    if sg.is_arg { next = sg.arg + 1 }
+    pos = sg.next
+    n += 1
+  }
+  return n
+}
+
+// 0 when `f` is a well-formed format string for `count` arguments, else what is wrong:
+// 1 an unclosed `{`, 2 a lone `}`, 3 a bad field, 4 automatic and explicit fields mixed,
+// 5 a field without an argument, 6 an argument no field uses.
+pure fn problem_rt(f : view(u8), count : usize) : u8 {
+  pos : mut usize = 0
+  next : mut usize = 0
+  autos : mut bool = false
+  explicits : mut bool = false
+  while pos < f.len {
+    sg := segment_at(f, pos, next)
+    if sg.bad != 0 { return sg.bad }
+    if sg.is_arg {
+      if sg.explicit { explicits = true } else { autos = true }
+      if sg.arg >= count { return 5 }
+      next = sg.arg + 1
+    }
+    pos = sg.next
+  }
+  if autos && explicits { return 4 }
+  if !uses_all(f, count) { return 6 }
+  return 0
+}
+
+// Whether every argument below `count` has a field (`f` is well formed).
+pure fn uses_all(f : view(u8), count : usize) : bool {
+  for a := 0..count {
+    pos : mut usize = 0
+    next : mut usize = 0
+    found : mut bool = false
+    while pos < f.len && !found {
+      sg := segment_at(f, pos, next)
+      if sg.bad != 0 { return false }
+      if sg.is_arg {
+        if sg.arg == usize(a) { found = true }
+        next = sg.arg + 1
+      }
+      pos = sg.next
+    }
+    if !found { return false }
+  }
+  return true
+}
+
+// The compile-time views of the format string for `to`.
+
+const fn problem(f : view(u8), count : usize) : view(u8) {
+  p := problem_rt(f, count)
+  if p == 1 { return "format string: '{' is not closed" }
+  if p == 2 { return "format string: '}' without '{' (write '}}' for a brace)" }
+  if p == 3 { return "format string: a field is not '{[index][:[[fill]align][+][#][0][width][type]]}'" }
+  if p == 4 { return "format string: fields are numbered automatically and explicitly at once" }
+  if p == 5 { return "format string: a field has no argument" }
+  if p == 6 { return "format string: an argument is not used" }
+  return ""
+}
+
+const fn segment_count(f : view(u8)) : usize { return segment_total(f) }
+const fn segment_is_arg(f : view(u8), s : usize) : bool { return nth_segment(f, s).is_arg }
+const fn segment_arg(f : view(u8), s : usize) : usize { return nth_segment(f, s).arg }
+const fn segment_text(f : view(u8), s : usize) : view(u8) {
+  sg := nth_segment(f, s)
+  return f.slice(sg.start, sg.end)
+}
+const fn segment_fill(f : view(u8), s : usize) : u8 { return nth_segment(f, s).sp.fill }
+const fn segment_align(f : view(u8), s : usize) : u8 { return nth_segment(f, s).sp.align }
+const fn segment_plus(f : view(u8), s : usize) : bool { return nth_segment(f, s).sp.plus }
+const fn segment_alt(f : view(u8), s : usize) : bool { return nth_segment(f, s).sp.alt }
+const fn segment_zero(f : view(u8), s : usize) : bool { return nth_segment(f, s).sp.zero }
+const fn segment_width(f : view(u8), s : usize) : usize { return nth_segment(f, s).sp.width }
+const fn segment_kind(f : view(u8), s : usize) : u8 { return nth_segment(f, s).sp.kind }
+
+// ---------------------------------------------------------------------------
+// Types of values
+
+// What a value of a type is, from its `meta`: 1 integer, 2 bool, 3 byte string, 4 error,
+// 5 enum, 6 `enum flags` or `flags(E)`, 7 a type with its own `format`, 8 a number this
+// library does not write yet, 0 anything else.
+const fn type_code(name : view(u8), is_enum : bool, is_flags : bool, has_format : bool) : u8 {
+  if has_format { return 7 }
+  if is_int_name(name) { return 1 }
+  if name == "bool" { return 2 }
+  if name == "view(u8)" { return 3 }
+  if name == "error" { return 4 }
+  if is_flags || (name.len > 6 && name.slice(0, 6) == "flags(") { return 6 }
+  if is_enum { return 5 }
+  if name == "f32" || name == "f64" || name == "i128" || name == "u128" { return 8 }
+  return 0
+}
+
+const fn is_int_name(n : view(u8)) : bool {
+  return n == "i8" || n == "u8" || n == "i16" || n == "u16" || n == "i32" || n == "u32" ||
+         n == "i64" || n == "u64" || n == "isize" || n == "usize"
+}
+
+// Whether a value of type code `t` takes the spec type `k`.
+pure fn kind_fits(t : u8, k : u8) : bool {
+  if k == 0 || t == 7 { return true }
+  if t == 1 { return k == 'd' || k == 'x' || k == 'X' || k == 'b' || k == 'o' }
+  return k == 's'
+}
+
+// "" when a value of type code `t` can be written with spec type `k`, else the compile error.
+const fn type_problem(t : u8, k : u8) : view(u8) {
+  if t == 8 { return "format: floating-point and 128-bit numbers are not supported yet" }
+  if t == 0 { return "format: this type has no format; give it 'fn format(w : ref mut fmt::writer, sp : fmt::spec) : error'" }
+  if !kind_fits(t, k) { return "format: the field type does not suit its argument" }
+  return ""
+}
+
+// ---------------------------------------------------------------------------
+// Writing values
+
+// |x| as u64, exact for every integer up to 64 bits.
+fn magnitude(x : any) : u64 {
+  const if (meta ta::typeof(x)).name == "u64" || (meta ta::typeof(x)).name == "usize" {
+    return u64(x)
+  } else {
+    v := i64(x)
+    if v >= 0 { return u64(v) }
+    return u64(-(v + 1)) + 1
+  }
+}
+
+// The fill bytes before content of `len` bytes padded to `sp.width`; `right` is the default
+// alignment of the value. The rest of the padding, `gap(len, sp) - before`, goes after it.
+pure fn pad_before(len : usize, sp : spec, right : bool) : usize {
+  g := gap(len, sp)
+  al := sp.align != 0 ? sp.align : (right ? u8('>') : u8('<'))
+  if al == '>' { return g }
+  if al == '^' { return g / 2 }
+  return 0
+}
+
+pure fn gap(len : usize, sp : spec) : usize { return sp.width > len ? sp.width - len : 0 }
+
+fn put_text(w : ref mut writer, s : view(u8), sp : spec) : error {
+  before := pad_before(s.len, sp, false)
+  w.repeat(sp.fill, before) or return
+  w.put(s) or return
+  w.repeat(sp.fill, gap(s.len, sp) - before) or return
+}
+
+fn put_int(w : ref mut writer, neg : bool, mag : u64, sp : spec) : error {
+  base : u64 = sp.kind == 'x' || sp.kind == 'X' ? 16 : (sp.kind == 'b' ? 2 : (sp.kind == 'o' ? 8 : 10))
+  n := digit_count(mag, base)
+  sign : view(u8) = neg ? "-" : (sp.plus ? "+" : "")
+  prefix : view(u8) = !sp.alt ? "" : (sp.kind == 'x' ? "0x" : (sp.kind == 'X' ? "0X" : (sp.kind == 'b' ? "0b" : (sp.kind == 'o' ? "0o" : ""))))
+  len := sign.len + prefix.len + n
+  zeros := sp.zero && sp.align == 0 && sp.width > len ? sp.width - len : 0
+  before := zeros == 0 ? pad_before(len, sp, true) : 0
+  w.repeat(sp.fill, before) or return
+  w.put(sign) or return
+  w.put(prefix) or return
+  w.repeat('0', zeros) or return
+  put_digits(w, mag, base, n, sp.kind == 'X') or return
+  w.repeat(sp.fill, zeros == 0 ? gap(len, sp) - before : 0) or return
+}
+
+pure fn digit_count(v : u64, base : u64) : usize {
+  n : mut usize = 1
+  t : mut u64 = v / base
+  while t != 0 {
+    n += 1
+    t = t / base
+  }
+  return n
+}
+
+// The `n` digits of `v` in `base`, most significant first.
+fn put_digits(w : ref mut writer, v : u64, base : u64, n : usize, upper : bool) : error {
+  digits : view(u8) = upper ? "0123456789ABCDEF" : "0123456789abcdef"
+  scale : mut u64 = 1
+  for i := 1..n { scale = scale * base }
+  while scale != 0 {
+    w.byte(digits[usize((v / scale) % base)]) or return
+    scale = scale / base
+  }
+}
+
+// An error as its path in the module that declares it and that module: `closed (std/io)`.
+fn put_error(w : ref mut writer, e : error, sp : spec) : error {
+  path : view(u8) = e == error(0) ? "no error" : ta::error_str(e)
+  owner : view(u8) = e == error(0) ? "" : ta::error_owner(e)
+  len := owner.len == 0 ? path.len : path.len + owner.len + 3
+  before := pad_before(len, sp, false)
+  w.repeat(sp.fill, before) or return
+  w.put(path) or return
+  if owner.len != 0 {
+    w.put(" (") or return
+    w.put(owner) or return
+    w.put(")") or return
+  }
+  w.repeat(sp.fill, gap(len, sp) - before) or return
+}
+
+// The flags of `x` by name, `|` between them, then the bits no single flag names in hex.
+fn put_flags(w : ref mut writer, x : any, sp : spec) : error {
+  bits := u64(x)
+  named : mut u64 = 0
+  len : mut usize = 0
+  const for v := (meta ta::typeof(x)).variants {
+    const if !v.is_composite {
+      if (bits & u64(v.value)) != 0 {
+        len += (len == 0 ? 0 : 1) + v.name.len
+        named |= u64(v.value)
+      }
+    }
+  }
+  rest := bits & ~named
+  // the other bits as 0x..., or 0 for an empty set
+  hn := bits == 0 ? 1 : (rest != 0 ? 2 + digit_count(rest, 16) : 0)
+  if hn != 0 { len += (len == 0 ? 0 : 1) + hn }
+  before := pad_before(len, sp, false)
+  w.repeat(sp.fill, before) or return
+  first : mut bool = true
+  const for v := (meta ta::typeof(x)).variants {
+    const if !v.is_composite {
+      if (bits & u64(v.value)) != 0 {
+        if !first { w.put("|") or return }
+        w.put(v.name) or return
+        first = false
+      }
+    }
+  }
+  if hn != 0 {
+    if !first { w.put("|") or return }
+    if bits == 0 {
+      w.byte('0') or return
+    } else {
+      w.put("0x") or return
+      put_digits(w, rest, 16, hn - 2, false) or return
+    }
+  }
+  w.repeat(sp.fill, gap(len, sp) - before) or return
+}
+
+// ---------------------------------------------------------------------------
+
+enum test_color { red, green, blue }
+enum test_sparse : i32 { low = -2, high = 9 }
+enum flags test_perm : u16 { read, write, exec, rw = read | write }
+enum test_state { on, off }
+impl test_state {
+  // replaces the default name
+  fn format(w : ref mut writer, sp : spec) : error {
+    put_text(w, this == test_state::on ? "ON" : "OFF", sp) or return
+  }
+}
+class test_point {
+  x : i32 = 0
+  y : i32 = 0
+  fn format(w : ref mut writer, sp : spec) : error {
+    write(w, "({}, {})", x, y) or return
+  }
+}
+error test_err { oops }
+
+// What `to` writes into a buffer of `cap` bytes, as text, or the error path.
+fn check(r : variant(usize, error), out : view(u8), want : view(u8)) : bool {
+  match r {
+    usize {
+      got : view(u8) = out.slice(0, r)
+      return got == want
+    }
+    error { return false }
+  }
+}
+
+fn fails(r : variant(usize, error), want : error) : bool {
+  match r {
+    usize { return false }
+    error { return r == want }
+  }
+}
+
+test "fmt: integers" {
+  b : mut array(u8, 80) = {}
+  assert(check(to(b.view_mut(), "{} {} {} {}", 0, -1, 255, u8(7)), b.view(), "0 -1 255 7"))
+  assert(check(to(b.view_mut(), "{} {}", i64(-9223372036854775807) - 1, u64(18446744073709551615)), b.view(),
+               "-9223372036854775808 18446744073709551615"))
+  assert(check(to(b.view_mut(), "{:x} {:X} {:#x} {:#b} {:o} {:#o}", 255, 255, 255, 5, 8, 8), b.view(),
+               "ff FF 0xff 0b101 10 0o10"))
+  assert(check(to(b.view_mut(), "[{:5}] [{:<5}] [{:^5}] [{:*>5}]", 42, 42, 42, 42), b.view(),
+               "[   42] [42   ] [ 42  ] [***42]"))
+  assert(check(to(b.view_mut(), "[{:05}] [{:+}] [{:+05}] [{:#06x}]", -42, 3, 3, 255), b.view(),
+               "[-0042] [+3] [+0003] [0x00ff]"))
+}
+
+test "fmt: bool, text, braces, explicit indices" {
+  b : mut array(u8, 80) = {}
+  assert(check(to(b.view_mut(), "{} {:>6}|{:<7}|", true, false, "ab"), b.view(), "true  false|ab     |"))
+  assert(check(to(b.view_mut(), "{{{}}}", 1), b.view(), "{1}"))
+  assert(check(to(b.view_mut(), "{1}-{0}-{1}", "a", "b"), b.view(), "b-a-b"))
+  assert(check(to(b.view_mut(), "{:^7s}|", "mid"), b.view(), "  mid  |"))
+}
+
+test "fmt: enums and flags" {
+  b : mut array(u8, 80) = {}
+  assert(check(to(b.view_mut(), "{} {:>6}", test_color::green, test_color::red), b.view(), "green    red"))
+  assert(check(to(b.view_mut(), "{} {}", test_sparse::low, test_sparse::high), b.view(), "low high"))
+  rw : flags(test_perm) = test_perm::read | test_perm::write
+  assert(check(to(b.view_mut(), "{}", rw), b.view(), "read|write"))
+  none : flags(test_perm) = {}
+  assert(check(to(b.view_mut(), "{}", none), b.view(), "0"))
+  odd : flags(test_perm) = flags(test_perm)(u16(0x24))
+  assert(check(to(b.view_mut(), "{}", odd), b.view(), "exec|0x20"))
+  assert(check(to(b.view_mut(), "{} {}", test_state::on, test_state::off), b.view(), "ON OFF"))
+  assert(check(to(b.view_mut(), "<{:>5}>", test_state::on), b.view(), "<   ON>"))
+}
+
+test "fmt: own format of a class" {
+  b : mut array(u8, 80) = {}
+  p : test_point = {x := 3, y := -4}
+  assert(check(to(b.view_mut(), "p={}", p), b.view(), "p=(3, -4)"))
+}
+
+test "fmt: errors" {
+  b : mut array(u8, 80) = {}
+  e : error = test_err::oops
+  assert(check(to(b.view_mut(), "{}", e), b.view(), "test_err::oops (ta.test.std/fmt)"))
+  ok : error = error(0)
+  assert(check(to(b.view_mut(), "[{}]", ok), b.view(), "[no error]"))
+}
+
+test "fmt: a buffer too small keeps what fit" {
+  b : mut array(u8, 4) = {}
+  r := to(b.view_mut(), "abc{}", 1234)
+  match r {
+    usize { assert(false) }
+    error { assert(r == no_room) }
+  }
+  got : view(u8) = b.view()
+  assert(got == "abc1")
+}
+
+test "fmt: run-time format strings" {
+  b : mut array(u8, 80) = {}
+  f : view(u8) = "{1}:{0:>4}"
+  assert(check(to_rt(b.view_mut(), f, 7, "id"), b.view(), "id:   7"))
+  assert(check(to_rt(b.view_mut(), "{} {:#x} {}", true, 255, test_color::blue), b.view(), "true 0xff blue"))
+  assert(fails(to_rt(b.view_mut(), "{", 1), bad_format))
+  assert(fails(to_rt(b.view_mut(), "}", 1), bad_format))
+  assert(fails(to_rt(b.view_mut(), "{:q}", 1), bad_format))
+  assert(fails(to_rt(b.view_mut(), "{:x}", "s"), bad_format))
+  assert(fails(to_rt(b.view_mut(), "{} {}", 1), bad_format))
+  assert(fails(to_rt(b.view_mut(), "{}", 1, 2), bad_format))
+}
+
+test "fmt: the parser" {
+  assert(problem_rt("a{}b", 1) == 0)
+  assert(problem_rt("{0}{0}", 1) == 0)
+  assert(problem_rt("{", 0) == 1)
+  assert(problem_rt("a}", 0) == 2)
+  assert(problem_rt("{:>>}", 1) == 0)
+  assert(problem_rt("{x}", 1) == 3)
+  assert(problem_rt("{}{1}", 2) == 4)
+  assert(problem_rt("{2}", 1) == 5)
+  assert(problem_rt("{0}", 2) == 6)
+  assert(segment_count("a{}b{{") == 4)
+}

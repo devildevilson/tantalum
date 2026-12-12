@@ -312,8 +312,23 @@ sema_result analyzer::run() {
     const auto &im = *im_p;
     if (!im.template_params.empty()) continue;
     auto tit = named_types_.find(im.class_name);
-    if (tit == named_types_.end() || res_.types[tit->second].kind != sem_type_kind::class_t) {
-      fail(im.loc, "impl for unknown class: " + im.class_name);
+    if (im.class_name.rfind("flags(", 0) == 0 && im.class_name.back() == ')') {
+      // `impl flags(E)`: the set type of E's flags
+      auto eit = named_types_.find(im.class_name.substr(6, im.class_name.size() - 7));
+      if (eit != named_types_.end() && res_.types[eit->second].kind == sem_type_kind::enum_t &&
+          res_.types[eit->second].is_flags_enum) {
+        uint32_t ftid = intern_flags_type(eit->second, im.loc);
+        if (!ok()) return std::move(res_);
+        named_types_[res_.types[ftid].name] = ftid;
+        tit = named_types_.find(res_.types[ftid].name);
+      }
+    }
+    // A class, an enum or a set of flags: its methods take the value as `this`
+    // (`impl perm { fn format(...) }`).
+    if (tit == named_types_.end() || (res_.types[tit->second].kind != sem_type_kind::class_t &&
+                                      res_.types[tit->second].kind != sem_type_kind::enum_t &&
+                                      res_.types[tit->second].kind != sem_type_kind::flags_t)) {
+      fail(im.loc, "impl for unknown class or enum: " + im.class_name);
       return std::move(res_);
     }
     std::string canonical_cname = res_.types[tit->second].name;
@@ -434,6 +449,26 @@ sema_result analyzer::run() {
     }
   }
 
+  // 7.4. Methods of an exported class are part of its export block: `Class.method` in the
+  // binary contract, with the receiver first. Special operations stay with the class.
+  for (auto &sf : res_.functions) {
+    if (sf.owner_class.empty() || !sf.export_block.empty() || sf.is_extern || sf.is_ctor || sf.is_copy ||
+        sf.is_move || sf.is_swap || sf.is_fn_thunk || sf.is_const_fn || sf.is_test || sf.params.empty() ||
+        !sf.params[0].is_this) {
+      continue;
+    }
+    auto tit = named_types_.find(sf.owner_class);
+    if (tit == named_types_.end()) continue;
+    const auto &ct = res_.types[tit->second];
+    if (ct.kind != sem_type_kind::class_t || ct.export_block.empty() || ct.export_block == "ta_test") continue;
+    const std::string mname = sf.source_name.substr(sf.owner_class.size() + 2);
+    if (mname == "__dtor" || mname == "operator()" || mname.find("::") != std::string::npos) continue;
+    sf.export_block = ct.export_block;
+    sf.export_abi = ct.abi_profile.empty() || ct.abi_profile == "native" ? "std" : ct.abi_profile;
+    sf.export_name = (ct.export_name.empty() ? ct.name : ct.export_name) + "." + mname;
+    sf.is_method_export = true;
+  }
+
   // 7.5. Verify export ABI rules (no abi(native) crosses a public export boundary)
   if (!verify_export_abis()) return std::move(res_);
 
@@ -469,8 +504,23 @@ sema_result analyzer::run() {
     }
   }
   for (size_t idx = 0; idx < res_.functions.size(); ++idx) {
-    if (res_.functions[idx].is_extern || res_.functions[idx].is_fn_thunk) continue;
+    if ((res_.functions[idx].is_extern && !res_.functions[idx].check_extern_body) ||
+        res_.functions[idx].is_fn_thunk) continue;
     if (checked_fn_syms_.count(res_.functions[idx].elf_symbol)) continue;
+    if (res_.functions[idx].check_extern_body) {
+      // An imported `pure fn`, checked here only so that `const fn`s can run it. A body this
+      // module cannot read (it names its module's own imports) leaves it callable at run time
+      // only; the module's own compilation checks it.
+      if (!check_function_body(idx)) {
+        res_.error.clear();
+        res_.error_file.clear();
+        res_.error_line = res_.error_col = 0;
+        res_.fn_expr_info.erase(res_.functions[idx].elf_symbol);
+        res_.functions[idx].check_extern_body = false;
+        res_.functions[idx].body = nullptr;
+      }
+      continue;
+    }
     if (!check_function_body(idx)) return std::move(res_);
   }
 
@@ -495,16 +545,32 @@ sema_result analyzer::run() {
 bool analyzer::ok() const { return res_.error.empty(); }
 
 
+std::string analyzer::loc_file(source_loc loc) const {
+  const std::vector<std::string> &files =
+      cur_src_scope_ < src_scope_files_.size() ? *src_scope_files_[cur_src_scope_] : ast_.source_files;
+  if (loc.file_id < files.size()) return files[loc.file_id];
+  return cur_src_scope_ < src_scope_files_.size() ? src_scopes_[cur_src_scope_] : ctx_.source_name;
+}
+
 void analyzer::fail(source_loc loc, const std::string &msg) {
   if (res_.error.empty()) {
     res_.error_line = loc.line;
     res_.error_col = loc.col;
-    if (loc.file_id < ast_.source_files.size()) {
-      res_.error_file = ast_.source_files[loc.file_id];
-    } else {
-      res_.error_file = ctx_.source_name;
-    }
+    res_.error_file = loc_file(loc);
     res_.error = std::to_string(loc.line) + ":" + std::to_string(loc.col) + ": " + msg;
+    // In a template instance: the calls that asked for it, up to the code that is not one.
+    std::string sym = cur_fn_sym_;
+    for (int depth = 0; depth < 16 && !sym.empty(); ++depth) {
+      sym = sym.substr(0, sym.find('#')); // an iteration of `const for` checks under `fn#...`
+      const sem_fn *inst = nullptr;
+      for (const auto &f : res_.functions) {
+        if (f.elf_symbol == sym) { inst = &f; break; }
+      }
+      if (!inst || inst->inst_name.empty()) break;
+      res_.error += "\n  note: in '" + inst->inst_name + "' called at " + inst->inst_file + ":" +
+                    std::to_string(inst->inst_loc.line) + ":" + std::to_string(inst->inst_loc.col);
+      sym = inst->inst_caller;
+    }
   }
 }
 

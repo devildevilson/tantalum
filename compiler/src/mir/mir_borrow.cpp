@@ -34,6 +34,81 @@ bool may_hold_loans(const sema_result &sema, uint32_t tid) {
   return holds_refs(sema, tid) || (tid < sema.types.size() && sema.types[tid].needs_drop);
 }
 
+// What memory of type `tid` can keep a reference to: each (pointee type, is mutable) of the refs
+// and views it holds, through its fields, elements, alternatives and what it owns. `any` is set
+// when it holds something whose pointee is not known (an interface object, a raw pointer).
+struct held_refs {
+  std::vector<std::pair<uint32_t, bool>> to;
+  bool any = false;
+};
+
+void collect_held(const sema_result &sema, uint32_t tid, held_refs &out, std::set<uint32_t> &seen) {
+  if (tid >= sema.types.size() || !seen.insert(tid).second) return;
+  const auto &t = sema.types[tid];
+  switch (t.kind) {
+    case sem_type_kind::ref_t: out.to.push_back({t.elem_type_id, t.is_mut_ref}); return;
+    case sem_type_kind::view_t: out.to.push_back({t.elem_type_id, t.is_mut_view}); return;
+    case sem_type_kind::runtime_iface_t:
+    case sem_type_kind::pointer:
+    case sem_type_kind::fn_ptr_t: out.any = true; return;
+    case sem_type_kind::array_t:
+    case sem_type_kind::unique_t:
+    case sem_type_kind::shared_t: collect_held(sema, t.elem_type_id, out, seen); return;
+    case sem_type_kind::variant_t:
+      for (uint32_t a : t.variant_alts) collect_held(sema, a, out, seen);
+      return;
+    case sem_type_kind::class_t:
+    case sem_type_kind::union_t:
+    case sem_type_kind::tuple_t:
+      if (t.has_ref_capture) out.any = true;
+      for (const auto &f : t.fields) collect_held(sema, f.type_id, out, seen);
+      return;
+    default: return;
+  }
+}
+
+// Whether a reference to memory of type `inner` can be made from one to `outer`: the same type,
+// or a field, element or alternative inside it.
+bool derivable(const sema_result &sema, uint32_t outer, uint32_t inner, std::set<uint32_t> &seen) {
+  if (outer == inner) return true;
+  if (outer >= sema.types.size() || !seen.insert(outer).second) return false;
+  const auto &t = sema.types[outer];
+  switch (t.kind) {
+    case sem_type_kind::array_t:
+    case sem_type_kind::unique_t:
+    case sem_type_kind::shared_t: return derivable(sema, t.elem_type_id, inner, seen);
+    case sem_type_kind::variant_t:
+      for (uint32_t a : t.variant_alts) {
+        if (derivable(sema, a, inner, seen)) return true;
+      }
+      return false;
+    case sem_type_kind::class_t:
+    case sem_type_kind::union_t:
+    case sem_type_kind::tuple_t:
+      for (const auto &f : t.fields) {
+        if (derivable(sema, f.type_id, inner, seen)) return true;
+      }
+      return false;
+    default: return false;
+  }
+}
+
+// Whether memory of type `holder` can keep a reference to `pointee` taken for writing (`mut`) or
+// for reading. A pointee that holds references itself may pass them on: that counts as yes.
+bool can_keep(const sema_result &sema, uint32_t holder, uint32_t pointee, bool mut) {
+  if (holds_refs(sema, pointee)) return true;
+  held_refs h;
+  std::set<uint32_t> seen;
+  collect_held(sema, holder, h, seen);
+  if (h.any) return true;
+  for (const auto &[to, to_mut] : h.to) {
+    if (to_mut && !mut) continue;
+    std::set<uint32_t> s2;
+    if (derivable(sema, pointee, to, s2)) return true;
+  }
+  return false;
+}
+
 bool is_borrow_type(const sema_result &sema, uint32_t tid) {
   if (tid >= sema.types.size()) return false;
   auto k = sema.types[tid].kind;
@@ -718,7 +793,9 @@ private:
         struct target {
           size_t arg;
           bool by_ptr;
+          uint32_t holder; // the type of the memory the callee may write
         };
+        std::vector<uint32_t> arg_type(n, UINT32_MAX);
         std::vector<target> targets;
         for (size_t i = 0; i < n; ++i) {
           const auto &a = t.args[i];
@@ -761,7 +838,8 @@ private:
               if (o >= 0) per[i].origins.push_back(static_cast<uint32_t>(o));
             }
             call_loans = addr[i].loans;
-            if (is_mut && holds_refs(sema_, place_type(b_, sema_, a.p))) targets.push_back({i, true});
+            arg_type[i] = place_type(b_, sema_, a.p);
+            if (is_mut && holds_refs(sema_, arg_type[i])) targets.push_back({i, true, arg_type[i]});
           } else {
             if (reborrows(a) && pty != UINT32_MAX) {
               reborrow_into(per[i], a, mut_pointer_type(pty), pt, t.loc);
@@ -774,18 +852,30 @@ private:
               const auto &ptt = sema_.types[pty];
               bool mut_ptr = (ptt.kind == sem_type_kind::ref_t && ptt.is_mut_ref) ||
                              (ptt.kind == sem_type_kind::view_t && ptt.is_mut_view);
-              if (mut_ptr && holds_refs(sema_, ptt.elem_type_id)) targets.push_back({i, false});
+              if (mut_ptr && holds_refs(sema_, ptt.elem_type_id)) targets.push_back({i, false, ptt.elem_type_id});
             }
           }
           call.origins.push_back(std::move(call_origins));
           call.loans.push_back(std::move(call_loans));
         }
         f_.call_args.push_back(std::move(call));
-        // An argument the callee may write and that can hold borrows receives the others.
+        // An argument the callee may write and that can hold borrows receives the others, those
+        // its type can keep: a writer of bytes does not keep a reference to a point it is given.
         for (const auto &tg : targets) {
           value others;
           for (size_t j = 0; j < n; ++j) {
             if (j == tg.arg) continue;
+            uint32_t aty = by_ptr_arg[j] ? arg_type[j] : operand_type(b_, sema_, t.args[j]);
+            bool keeps = true;
+            if (by_ptr_arg[j] && !special) {
+              keeps = can_keep(sema_, tg.holder, aty, mut_arg[j]);
+            } else if (aty < sema_.types.size() && (sema_.types[aty].kind == sem_type_kind::ref_t ||
+                                                    sema_.types[aty].kind == sem_type_kind::view_t)) {
+              const auto &at = sema_.types[aty];
+              keeps = can_keep(sema_, tg.holder, at.elem_type_id,
+                               at.kind == sem_type_kind::ref_t ? at.is_mut_ref : at.is_mut_view);
+            }
+            if (!keeps) continue;
             others.add(per[j]);
             if (!special) others.add(addr[j]);
           }
@@ -1126,6 +1216,12 @@ private:
         } else if (held_by_result(st, inv->loan)) {
           report(flow_check::borrow_escape, p, inv->loan, inv->loc,
                  "cannot return " + what_borrowed(inv->loan) + " (taken at " + at(ln.loc) + ")", true);
+        } else if (internal_loan(inv->loan)) {
+          // A temporary lives to the end of its full expression.
+          report(flow_check::borrow_escape, p, inv->loan, inv->loc,
+                 "a temporary does not live long enough: it is borrowed at " + at(ln.loc) +
+                     (by.empty() ? std::string(" and the borrow is used after the end of its statement")
+                                 : " by '" + by + "', used after the end of its statement"), true);
         } else {
           report(flow_check::borrow_escape, p, inv->loan, inv->loc,
                  "'" + loan_name(inv->loan) + "' does not live long enough: it is borrowed at " + at(ln.loc) +

@@ -47,6 +47,8 @@ struct ct_const_val {
   int64_t int_val = 0;
   double float_val = 0.0;
   bool bool_val = false;
+  bool is_str = false;  // a byte string: `F : const view(u8)`
+  std::string str_val;
 };
 
 struct sem_enum_variant {
@@ -156,6 +158,12 @@ struct sem_param {
 struct sem_fn {
   std::string source_name;  // logical name
   std::string elf_symbol;   // unique ELF symbol name
+  uint32_t src_scope = UINT32_MAX; // declared in an imported source module: its scope there
+  bool check_extern_body = false;  // an imported `pure fn`: its body is checked to run at compile time
+  std::string inst_name;    // a template instance: the template's name
+  std::string inst_caller;  // ... the function whose call first asked for it, and where
+  source_loc inst_loc{};
+  std::string inst_file;
   std::string export_block; // non-empty if exported (e.g. "v1")
   std::string export_abi;   // e.g. "std", "C"
   std::string export_name;  // name inside export block
@@ -178,6 +186,7 @@ struct sem_fn {
   std::vector<bool> ctor_field_auto_default; // fields pre-initialized from default_expr before ctor body
   bool is_extern = false;
   bool is_lib_import = false;
+  bool is_method_export = false;      // a method exported as `Class.method` (TA_FN_FLAG_METHOD)
   bool is_used = false;
   bool is_forward_decl = false;
   std::string import_alias;
@@ -191,9 +200,11 @@ struct sem_fn {
 
 struct sem_error_def {
   std::string source_name;
-  std::string path;
+  std::string path;          // inside the module declaring it: the name a program prints
   std::string export_block;
   std::string slot_symbol;
+  std::string decl_module;   // declared by a module imported from its source
+  std::string decl_alias;    // declared by a library imported through its .taexp, bound by this alias
 };
 
 struct sem_link_id_req {

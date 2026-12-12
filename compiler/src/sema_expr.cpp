@@ -915,6 +915,10 @@ expr_info analyzer::check_expr(const expr *e, uint32_t expected_tid) {
           ti = check_expr(e->rhs.get(), fi.type_id);
         } else if (e->rhs->kind == expr_kind::float_lit && is_float_type(res_.types[fi.type_id].kind)) {
           ti = check_expr(e->rhs.get(), fi.type_id);
+        } else if (e->else_expr->kind == expr_kind::int_lit && is_int_type(res_.types[ti.type_id].kind)) {
+          fi = check_expr(e->else_expr.get(), ti.type_id);
+        } else if (e->else_expr->kind == expr_kind::float_lit && is_float_type(res_.types[ti.type_id].kind)) {
+          fi = check_expr(e->else_expr.get(), ti.type_id);
         } else if (expected_tid != UINT32_MAX &&
                    types_assignable(ti.type_id, expected_tid) &&
                    types_assignable(fi.type_id, expected_tid)) {
@@ -1626,6 +1630,14 @@ expr_info analyzer::check_expr(const expr *e, uint32_t expected_tid) {
       const auto &lt = res_.types[eff_ltid];
       // Compile-time `.len` on array(T, N) or ANY tuple (homogeneous, vaargs, args, ...)
       if (e->text == "len") {
+        if (li.is_const_str && lt.kind == sem_type_kind::view_t && res_.types[lt.elem_type_id].size == 1) {
+          // a compile-time byte string: `(meta T).name.len`, `F.len` for `F : const view(u8)`
+          ei.type_id = tid_usize_;
+          ei.is_const_int = true;
+          ei.const_int = static_cast<int64_t>(li.const_str.size());
+          ei.is_const_field = true;
+          return record_expr(e, ei);
+        }
         if (lt.kind == sem_type_kind::array_t) {
           ei.type_id = tid_usize_;
           ei.is_const_int = true;
@@ -1740,6 +1752,29 @@ expr_info analyzer::check_expr(const expr *e, uint32_t expected_tid) {
           std::string saved_err = res_.error;
           bool is_fm = eval_meta_expr(e->lhs->lhs.get(), fmv);
           if (!ok()) return ei;
+          if (is_fm && fmv.kind == ct_meta_kind::type_meta && e->lhs->text == "has_method") {
+            // `(meta T).has_method("name")`: a compile-time bool, for `const if`
+            if (e->elems.size() != 1) {
+              fail(e->loc, "(meta T).has_method(name) expects 1 argument");
+              return ei;
+            }
+            expr_info ni = check_expr(e->elems[0].get(), UINT32_MAX);
+            if (!ok()) return ei;
+            if (!ni.is_const_str) {
+              fail(e->elems[0]->loc, "(meta T).has_method(name) needs a compile-time string");
+              return ei;
+            }
+            bool found = false;
+            for (size_t mi : collect_class_methods(fmv.target_tid)) {
+              const std::string &sn = res_.functions[mi].source_name;
+              const std::string suffix = "::" + ni.const_str;
+              found = found || (sn.size() > suffix.size() && sn.compare(sn.size() - suffix.size(), suffix.size(), suffix) == 0);
+            }
+            ei.type_id = tid_bool_;
+            ei.is_const_bool = true;
+            ei.const_bool = found;
+            return record_expr(e, ei);
+          }
           if (is_fm) {
             if (fmv.kind != ct_meta_kind::field_meta) {
               fail(e->loc, "method '." + e->lhs->text + "()' is only valid on a meta field descriptor");
@@ -1958,7 +1993,7 @@ expr_info analyzer::check_expr(const expr *e, uint32_t expected_tid) {
               fail(e->elems[i]->loc, "argument type mismatch calling '" + ifc.name + "::" + mname + "'");
               return ei;
             }
-            if (!prepare_assignment_coercion(e->elems[i].get(), ai.type_id, pt)) return ei;
+            if (!prepare_arg_coercion(e->elems[i].get(), ai.type_id, pt)) return ei;
             ei.runtime_arg_indices.push_back(static_cast<uint32_t>(i));
             ei.runtime_arg_is_mut.push_back(false);
           }
@@ -2075,7 +2110,7 @@ expr_info analyzer::check_expr(const expr *e, uint32_t expected_tid) {
             }
             bool by_ptr = param_passed_by_ptr(sm.params[i + 1], sm);
             if (!by_ptr) {
-              if (!prepare_assignment_coercion(e->elems[i].get(), ai.type_id, pt)) return ei;
+              if (!prepare_arg_coercion(e->elems[i].get(), ai.type_id, pt)) return ei;
             }
             ei.runtime_arg_indices.push_back(static_cast<uint32_t>(i));
             ei.runtime_arg_is_mut.push_back(by_ptr);
@@ -2091,7 +2126,8 @@ expr_info analyzer::check_expr(const expr *e, uint32_t expected_tid) {
         if (ot.kind == sem_type_kind::tuple_t) {
           return check_callable_invoke(e, e->lhs.get());
         }
-        if (ot.kind != sem_type_kind::class_t) {
+        if (ot.kind != sem_type_kind::class_t && ot.kind != sem_type_kind::enum_t &&
+            ot.kind != sem_type_kind::flags_t) {
           fail(e->loc, "method call on non-class type " + ot.name);
           return ei;
         }
@@ -2121,7 +2157,7 @@ expr_info analyzer::check_expr(const expr *e, uint32_t expected_tid) {
           fail(e->loc, "internal error: method missing receiver");
           return ei;
         }
-        if (sm.params[0].is_mut && !check_lvalue_mutable(e->lhs->lhs.get())) {
+        if (sm.params[0].is_mut && !check_mutable_operand(e->lhs->lhs.get())) {
           return ei;
         }
         // The receiver and the arguments, for the allocator a result is bound to.
@@ -2174,7 +2210,7 @@ expr_info analyzer::check_expr(const expr *e, uint32_t expected_tid) {
                 return ei;
               }
               if (!by_ptr) {
-                if (!prepare_assignment_coercion(ea.ast_expr, ai.type_id, pt)) return ei;
+                if (!prepare_arg_coercion(ea.ast_expr, ai.type_id, pt)) return ei;
               }
               meffects.push_back({ea.ast_expr, pt,
                                   want_rm ||

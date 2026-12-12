@@ -7,10 +7,13 @@
 // (sign-extended to 128 bits for signed types, zero-extended for unsigned), so wrapping,
 // shifts, casts and comparisons give what the generated code gives. A float is a double,
 // rounded to single precision after every operation on `f32`. Aggregates (tuples, classes,
-// arrays, variants) hold their elements; a reference is a path into a local's value.
+// arrays, variants) hold their elements; a reference is a path into a local's value. A view
+// is `{data, len}` like at run time: `data` points at the aggregate holding the elements and
+// carries the index of the first one in `i`; a string literal is an array of its own.
 //
 // The same MIR the backend compiles runs here, checks and traps included: a trap is a compile
-// error at its position. Calls go to other `const fn` instances only, lowered on first use.
+// error at its position. Calls go to other `const fn` instances and to `pure fn`s, lowered on
+// first use.
 
 #include "mir.hpp"
 
@@ -153,8 +156,49 @@ struct interp {
       if (!t.variant_alts.empty()) v.elems.push_back(zero(t.variant_alts[0]));
     } else if (k == sem_type_kind::ref_t) {
       v.k = ct_value::kind::ptr;
+    } else if (k == sem_type_kind::view_t) {
+      ct_value data;
+      data.k = ct_value::kind::ptr;
+      v.k = ct_value::kind::agg;
+      v.elems.push_back(std::move(data));
+      v.elems.push_back(make_int(0, usize_tid()));
     }
     return v;
+  }
+
+  uint32_t usize_tid() const {
+    for (uint32_t t = 0; t < sema.types.size(); ++t) {
+      if (sema.types[t].kind == sem_type_kind::usize) return t;
+    }
+    return 0;
+  }
+
+  bool is_view(const ct_value &v) const {
+    return v.k == ct_value::kind::agg && v.type_id < sema.types.size() &&
+           sema.types[v.type_id].kind == sem_type_kind::view_t && v.elems.size() == 2;
+  }
+
+  // A view of `tid` over the elements [start, start + len) of the aggregate at `root`/`path`.
+  ct_value make_view_value(uint32_t tid, std::shared_ptr<ct_value> root, std::vector<uint32_t> path, uwide start,
+                           uwide len) const {
+    ct_value data;
+    data.k = ct_value::kind::ptr;
+    data.root = std::move(root);
+    data.path = std::move(path);
+    data.i = start;
+    ct_value v;
+    v.k = ct_value::kind::agg;
+    v.type_id = tid;
+    v.elems.push_back(std::move(data));
+    v.elems.push_back(make_int(len, usize_tid()));
+    return v;
+  }
+
+  // Element `k` of view `v`.
+  slot view_elem(const ct_value &v, uwide k) const {
+    slot s{v.elems[0].root, v.elems[0].path};
+    s.path.push_back(static_cast<uint32_t>(v.elems[0].i + k));
+    return s;
   }
 
   // ------------------------------------------------------------------------
@@ -191,6 +235,11 @@ struct interp {
         case proj_kind::index: {
           if (e.a >= fr.locals.size()) return fail(loc, "internal error: bad index local in const fn");
           const ct_value &iv = *fr.locals[e.a];
+          if (is_view(*v) && iv.k == ct_value::kind::int_) {
+            if (iv.i >= v->elems[1].i || !v->elems[0].root) return fail(loc, "index out of range in const fn '" + fn_name(fn) + "'");
+            out = view_elem(*v, iv.i);
+            break;
+          }
           if (v->k != ct_value::kind::agg || iv.k != ct_value::kind::int_ || iv.i >= v->elems.size()) {
             return fail(loc, "index out of range in const fn '" + fn_name(fn) + "'");
           }
@@ -258,7 +307,17 @@ struct interp {
       case const_kind::bool_: out = make_bool(c.b); out.type_id = c.type_id; return true;
       case const_kind::unit: out = zero(c.type_id); return true;
       case const_kind::zero: out = zero(c.type_id); return true;
-      case const_kind::str: return unsupported(loc, "string literal", fn);
+      case const_kind::str: {
+        // The bytes as an array of their own, viewed whole.
+        const auto &vt = sema.types[c.type_id];
+        if (vt.kind != sem_type_kind::view_t) return unsupported(loc, "string literal", fn);
+        auto arr = std::make_shared<ct_value>();
+        arr->k = ct_value::kind::agg;
+        arr->type_id = c.type_id;
+        for (unsigned char ch : c.s) arr->elems.push_back(make_int(ch, vt.elem_type_id));
+        out = make_view_value(c.type_id, std::move(arr), {}, 0, c.s.size());
+        return true;
+      }
       default: return unsupported(loc, "this constant", fn);
     }
   }
@@ -444,6 +503,12 @@ struct interp {
       }
       case rvalue_kind::len: {
         const uint32_t pt = place_type(*fr.b, sema, rv.p);
+        if (pt != UINT32_MAX && sema.types[pt].kind == sem_type_kind::view_t) {
+          ct_value v;
+          if (!read_place(fr, fn, rv.p, loc, v)) return false;
+          out = make_int(v.elems[1].i, rv.type_id);
+          return true;
+        }
         if (pt == UINT32_MAX || sema.types[pt].kind != sem_type_kind::array_t) return unsupported(loc, "length of a view", fn);
         out = make_int(static_cast<uwide>(sema.types[pt].array_len), rv.type_id);
         return true;
@@ -466,11 +531,43 @@ struct interp {
       }
       case rvalue_kind::size_of: out = make_int(sema.types[rv.aux].size, rv.type_id); return true;
       case rvalue_kind::align_of: out = make_int(sema.types[rv.aux].align, rv.type_id); return true;
-      case rvalue_kind::make_view: return unsupported(loc, "view", fn);
+      case rvalue_kind::make_view: {
+        slot s;
+        if (!resolve(fr, fn, rv.p, loc, s)) return false;
+        const ct_value *a = at(s);
+        if (!a || a->k != ct_value::kind::agg) return unsupported(loc, "view", fn);
+        out = make_view_value(rv.type_id, s.root, s.path, 0, a->elems.size());
+        return true;
+      }
       case rvalue_kind::make_runtime: return unsupported(loc, "runtime interface value", fn);
       case rvalue_kind::error_slot: return unsupported(loc, "error value", fn);
       case rvalue_kind::link_id: return unsupported(loc, "link id", fn);
-      case rvalue_kind::intrinsic: return unsupported(loc, intrinsic_name(static_cast<intrinsic_id>(rv.aux)), fn);
+      case rvalue_kind::intrinsic: {
+        const auto id = static_cast<intrinsic_id>(rv.aux);
+        if (id == intrinsic_id::view_ro && is_view(ops[0])) {
+          out = std::move(ops[0]);
+          out.type_id = rv.type_id;
+          return true;
+        }
+        if (id == intrinsic_id::view_sub && is_view(ops[0])) {
+          out = std::move(ops[0]); // start <= end <= len is checked before
+          out.elems[0].i += ops[1].i;
+          out.elems[1] = make_int(ops[2].i - ops[1].i, usize_tid());
+          return true;
+        }
+        if (id == intrinsic_id::str_eq && is_view(ops[0]) && is_view(ops[1])) {
+          bool eq = ops[0].elems[1].i == ops[1].elems[1].i;
+          for (uwide k = 0; eq && k < ops[0].elems[1].i; ++k) {
+            const ct_value *x = at(view_elem(ops[0], k));
+            const ct_value *y = at(view_elem(ops[1], k));
+            if (!x || !y) return fail(loc, "internal error: bad view in const fn '" + fn_name(fn) + "'");
+            eq = x->i == y->i;
+          }
+          out = make_bool(eq);
+          return true;
+        }
+        return unsupported(loc, intrinsic_name(id), fn);
+      }
     }
     return unsupported(loc, "rvalue", fn);
   }
@@ -515,8 +612,10 @@ struct interp {
 
   bool call(uint32_t fn, std::vector<ct_value> args, int depth, source_loc loc, ct_value &out) {
     if (depth > k_depth_limit) return fail(loc, "const fn recursion depth exceeded for '" + fn_name(fn) + "'");
-    if (!sema.functions[fn].is_const_fn) {
-      return fail(loc, "cannot call non-const function '" + fn_name(fn) + "' inside const fn");
+    // A `pure fn` has no effects outside its arguments and result, so it runs here as it would
+    // at run time: one parser serves both a compile-time format string and a run-time one.
+    if (!sema.functions[fn].is_const_fn && !sema.functions[fn].is_pure) {
+      return fail(loc, "cannot call non-const, non-pure function '" + fn_name(fn) + "' inside const fn");
     }
     const body *b = body_of(fn, loc);
     if (!b) return false;

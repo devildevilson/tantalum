@@ -8,7 +8,10 @@
 
 namespace ta_tools {
 
-// Assembled by ta link. The linker appends the read-only error message table.
+// Assembled by ta link. The linker appends the read-only error tables: the message for an error
+// out of `main`, and the path and owner `ta::error_str` / `ta::error_owner` give. Each object
+// that uses those built-ins holds a `{registry, error_str, error_owner}` hook triple; the linker
+// gathers them into the `ta_rt_hooks` section, and `_start` fills every triple before `main`.
 inline constexpr char exe_start_asm[] = R"asm(
 .set SYS_write, 1
 .set SYS_mmap, 9
@@ -27,6 +30,20 @@ inline constexpr char exe_start_asm[] = R"asm(
 _start:
     xorl %ebp, %ebp
     cld
+    movabsq $__start_ta_rt_hooks, %rax
+    movabsq $__stop_ta_rt_hooks, %rcx
+    leaq .Lerror_paths(%rip), %rdx
+    leaq .Lerror_str(%rip), %rsi
+    leaq .Lerror_owner(%rip), %rdi
+.Lfill_hooks:
+    cmpq %rcx, %rax
+    jae .Lhooks_done
+    movq %rdx, (%rax)
+    movq %rsi, 8(%rax)
+    movq %rdi, 16(%rax)
+    addq $24, %rax
+    jmp .Lfill_hooks
+.Lhooks_done:
     movq (%rsp), %r12
     leaq 8(%rsp), %r13
 
@@ -139,6 +156,29 @@ _start:
     syscall
     ud2
 .size _start, . - _start
+
+# The path or the owner of error `id` (%esi) as a byte view in %rax:%rdx; empty for no error
+# and for an id that no linked object declares.
+.Lerror_str:
+    leaq .Lerror_paths(%rip), %rax
+    jmp .Lerror_view
+.Lerror_owner:
+    leaq .Lerror_owners(%rip), %rax
+.Lerror_view:
+    movl %esi, %esi
+    cmpq $.Lerror_count, %rsi
+    ja .Lno_error
+    shlq $4, %rsi
+    movq 8(%rax,%rsi), %rdx
+    movq (%rax,%rsi), %rax
+    ret
+.Lno_error:
+    xorl %eax, %eax
+    xorl %edx, %edx
+    ret
+
+.weak __start_ta_rt_hooks
+.weak __stop_ta_rt_hooks
 
 .section .note.GNU-stack,"",@progbits
 .section .rodata

@@ -366,6 +366,7 @@ void ta_export_view_free(ta_export_view_t *view) {
             free(view->types[i].alt_type_ids);
             free(view->types[i].fn_params);
             free(view->types[i].variants);
+            free(view->types[i].impl_ifaces);
         }
     }
     if (view->consts) {
@@ -544,10 +545,19 @@ ta_status_t ta_parse_export_block(const uint8_t *data, size_t len,
                         out_view->types[i].fields[k].offset = off;
                         out_view->types[i].fields[k].default_const = dflt;
                     }
+                    if (i_cnt > 0) {
+                        if ((uint64_t)i_cnt * 4u > (len - c.pos)) { st = TA_ERR_TRUNCATED; goto fail; }
+                        out_view->types[i].impl_ifaces = calloc(i_cnt, sizeof(uint32_t));
+                        if (!out_view->types[i].impl_ifaces) { st = TA_ERR_OUT_OF_MEMORY; goto fail; }
+                        out_view->types[i].impl_iface_count = i_cnt;
+                    }
                     for (uint32_t k = 0; k < i_cnt; ++k) {
                         uint32_t if_idx = 0;
                         if (!cur_read_u32(&c, &if_idx)) { st = TA_ERR_TRUNCATED; goto fail; }
                         if (if_idx >= h->iface_count) { st = TA_ERR_INVALID_INDEX; goto fail; }
+                        /* canonical: strictly increasing */
+                        if (k > 0 && if_idx <= out_view->types[i].impl_ifaces[k - 1]) { st = TA_ERR_UNSORTED_TABLE; goto fail; }
+                        out_view->types[i].impl_ifaces[k] = if_idx;
                     }
                     break;
                 }
@@ -945,6 +955,17 @@ ta_status_t ta_parse_export_block(const uint8_t *data, size_t len,
         }
     }
 
+    /* A method: `Class.method`, its receiver first. */
+    for (uint32_t i = 0; i < h->fn_count; ++i) {
+        const ta_export_fn_info_t *fn = &out_view->fns[i];
+        if ((fn->flags & TA_FN_FLAG_METHOD) == 0) continue;
+        if (fn->param_count == 0 || fn->params[0].type_id < TA_TYPE_USER_BASE ||
+            (fn->params[0].pass_mode != TA_PASS_VALUE && fn->params[0].pass_mode != TA_PASS_MUT_VALUE)) {
+            st = TA_ERR_INVALID_KIND;
+            goto fail;
+        }
+    }
+
     /* 5. PubErrorDef[] */
     if (h->pub_error_count > 0) {
         if ((uint64_t)h->pub_error_count * TA_WIRE_PUB_ERROR_DEF_SIZE > (len - c.pos)) {
@@ -1071,6 +1092,19 @@ ta_status_t ta_parse_export_block(const uint8_t *data, size_t len,
         if (i > 0 && out_view->fns[i - 1].name_str >= s) {
             st = TA_ERR_UNSORTED_TABLE;
             goto fail;
+        }
+        /* A method is named `<class>.<method>` after the CLASS of its receiver. */
+        if (out_view->fns[i].flags & TA_FN_FLAG_METHOD) {
+            const ta_export_type_info_t *rt = &out_view->types[out_view->fns[i].params[0].type_id - TA_TYPE_USER_BASE];
+            ta_str_slice_t fs, cs;
+            if (rt->kind != TA_TYPE_KIND_CLASS ||
+                !ta_strpool_get(&out_view->strings, s, &fs) ||
+                !ta_strpool_get(&out_view->strings, rt->name_str, &cs) ||
+                fs.len <= cs.len + 1u || memcmp(fs.ptr, cs.ptr, cs.len) != 0 || fs.ptr[cs.len] != '.' ||
+                memchr(fs.ptr + cs.len + 1u, '.', fs.len - cs.len - 1u) != NULL) {
+                st = TA_ERR_INVALID_KIND;
+                goto fail;
+            }
         }
     }
     for (uint32_t i = 0; i < h->pub_error_count; ++i) {
@@ -1941,6 +1975,13 @@ ta_status_t ta_build_export_block(const ta_export_build_input_t *in,
                     }
                 }
             }
+            if (t->impl_iface_count != 0 && (t->kind != TA_TYPE_KIND_CLASS || !t->impl_ifaces)) {
+                st = TA_ERR_INVALID_ARG; goto fail;
+            }
+            for (uint32_t k = 0; k < t->impl_iface_count; ++k) {
+                if (t->impl_ifaces[k] >= in->iface_count) { st = TA_ERR_INVALID_INDEX; goto fail; }
+                if (k > 0 && t->impl_ifaces[k] <= t->impl_ifaces[k - 1]) { st = TA_ERR_UNSORTED_TABLE; goto fail; }
+            }
             if (t->kind == TA_TYPE_KIND_CLASS && t->abi_profile && t->abi_profile[0] != '\0') {
                 if (strcmp(t->abi_profile, TA_ABI_PROFILE_NATIVE) == 0) {
                     st = TA_ERR_BAD_ABI_PROFILE; goto fail;
@@ -2101,7 +2142,7 @@ ta_status_t ta_build_export_block(const ta_export_build_input_t *in,
                 !buf_push_u32(out_buf, 0) || /* flags */
                 !buf_push_u32(out_buf, 0) || /* parent_cnt */
                 !buf_push_u32(out_buf, t->field_count) ||
-                !buf_push_u32(out_buf, 0)) { /* iface_cnt */
+                !buf_push_u32(out_buf, t->impl_iface_count)) {
                 st = TA_ERR_OUT_OF_MEMORY;
                 goto fail;
             }
@@ -2111,6 +2152,12 @@ ta_status_t ta_build_export_block(const ta_export_build_input_t *in,
                     !buf_push_u32(out_buf, t->fields[k].type_id) ||
                     !buf_push_u32(out_buf, t->fields[k].offset) ||
                     !buf_push_u32(out_buf, t->fields[k].default_const)) {
+                    st = TA_ERR_OUT_OF_MEMORY;
+                    goto fail;
+                }
+            }
+            for (uint32_t k = 0; k < t->impl_iface_count; ++k) {
+                if (!buf_push_u32(out_buf, t->impl_ifaces[k])) {
                     st = TA_ERR_OUT_OF_MEMORY;
                     goto fail;
                 }

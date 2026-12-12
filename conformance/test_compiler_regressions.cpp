@@ -15,7 +15,11 @@
 //     object; a narrowed variant cannot be retyped through a `ref mut` alias or a `mut` call;
 //   - `&&` / `||` evaluate the right operand only when the left one does not decide the result;
 //   - a failed `assert` outside a test body stops the program (it is not undefined behaviour);
-//   - `==` / `!=` of a variant and one of its alternatives is rejected (only `flags(E)` and `E` mix).
+//   - `==` / `!=` of a variant and one of its alternatives is rejected (only `flags(E)` and `E` mix);
+//   - compile-time strings in `const fn`s and `const view(u8)` parameters, `const for` over a
+//     range, `pure fn`s run at compile time, methods of enums and flag sets, a `pure fn` that
+//     returns a class through memory, and what a callee writing an argument may keep of others;
+//     an error inside a template instance names the calls that asked for it.
 //
 // Usage: test_compiler_regressions <path/to/ta> <fixtures/regressions>
 
@@ -337,6 +341,52 @@ void test_assert_outside_test(const std::string &ta, const fs::path &fixtures) {
   }
 }
 
+void test_compile_time_strings(const std::string &ta, const fs::path &fixtures) {
+  expect_fixture_tests_pass(ta, fixtures / "ct_strings_methods.ta", __LINE__);
+  const std::string tmpl = "module m\nfn f(xs : vaargs any) : i64 {\n  r : mut i64 = 0\n";
+  expect_compile_fail("module m\nfn f(n : usize) : i64 {\n  r : mut i64 = 0\n"
+                      "  const for i := 0..n { r += 1 }\n  return r\n}\n",
+                      "range bounds must be compile-time integers", __LINE__);
+  expect_compile_fail(tmpl + "  const for mut i := 0..2 { r += 1 }\n  return r\n}\n"
+                             "fn g() : i64 { return f(1) }\n",
+                      "mut", __LINE__);
+  expect_compile_fail(tmpl + "  const for i := 0..5000 { r += 1 }\n  return r\n}\n"
+                             "fn g() : i64 { return f(1) }\n",
+                      "4096", __LINE__);
+  // What the callee's argument type can refer to still flows into it.
+  expect_compile_fail("module m\nclass keep { v : view(u8) }\n"
+                      "fn put(k : ref mut keep, s : view(u8)) { k.v = s }\n"
+                      "fn f(k : ref mut keep) {\n  a : array(u8, 2) = {1, 2}\n  put(k, a.view())\n}\n",
+                      "outlives it", __LINE__);
+  expect_compile_fail("module m\nconst fn bad() : i32 { return plain() }\nfn plain() : i32 { return 1 }\n"
+                      "k : const i32 = bad()\n",
+                      "non-const", __LINE__);
+  // A compile error inside an instance points back at the call in the caller.
+  expect_compile_fail("module m\nfn need(F : const view(u8)) : i32 {\n"
+                      "  const if F.len == 0 { ta::compile_error(\"empty\") }\n  return 1\n}\n"
+                      "fn g() : i32 { return need(\"\") }\n",
+                      "note: in 'need' called at", __LINE__);
+}
+
+// A temporary may be changed by the call it is passed to, but a borrow of it ends with its
+// statement.
+void test_temporary_mut_args(const std::string &ta, const fs::path &fixtures) {
+  expect_fixture_tests_pass(ta, fixtures / "temp_mut_args.ta", __LINE__);
+  const std::string head = "module m\ninterface sink { mut fn put(x : i32) : i32 }\n"
+                           "class acc : sink {\n  n : i32 = 0\n  mut fn put(x : i32) : i32 { n += x; return n }\n"
+                           "  mut fn slot() : ref mut i32 { return n }\n}\n"
+                           "fn make() : acc { return {n := 5} }\n"
+                           "fn pick(a : ref mut acc) : ref mut i32 { return a.n }\n"
+                           "fn keep(s : runtime mut sink) : runtime mut sink { return s }\n";
+  for (const char *body : {"  r := pick(make())\n  r += 1\n", "  r := make().slot()\n  r += 1\n",
+                           "  k := keep(make())\n  k.put(1)\n"}) {
+    expect_compile_fail(head + "fn f() {\n" + body + "}\n", "a temporary does not live long enough", __LINE__);
+  }
+  // A binding is not a call argument: it still needs a place.
+  expect_compile_fail(head + "fn f() {\n  r : ref mut acc = make()\n  r.put(1)\n}\n",
+                      "temporary", __LINE__);
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -356,6 +406,8 @@ int main(int argc, char **argv) {
   test_assert_outside_test(ta, fixtures);
   test_variant_equality(ta, fixtures);
   test_value_and_borrow_rules();
+  test_compile_time_strings(ta, fixtures);
+  test_temporary_mut_args(ta, fixtures);
 
   if (g_failures == 0) {
     std::cout << "COMPILER REGRESSION TESTS PASSED\n";

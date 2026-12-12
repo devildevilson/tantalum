@@ -294,11 +294,24 @@ compile_output llvm_emitter::emit() {
     imps.push_back(r);
   }
 
+  // An error is the error of the module declaring it: a declared one names its path in this
+  // module; one from a module imported from its source names that module and its path there;
+  // one from a library imported through its .taexp names the alias it is bound by.
   std::vector<ta_obj_link_id_req_spec_t> err_lids;
+  std::deque<std::string> err_keys;
   for (const auto &ed : sema_.errors) {
     ta_obj_link_id_req_spec_t lr{};
-    lr.domain_key = ed.export_block.empty() ? "__ta_err_int" : "__ta_err_own";
-    lr.entity_key = ed.path.c_str();
+    const bool own = !ed.export_block.empty();
+    if (!ed.decl_alias.empty()) {
+      lr.domain_key = "__ta_err_lib";
+      lr.entity_key = err_keys.emplace_back(ed.decl_alias + " " + ed.path).c_str();
+    } else if (!ed.decl_module.empty()) {
+      lr.domain_key = own ? "__ta_err_src_own" : "__ta_err_src_int";
+      lr.entity_key = err_keys.emplace_back(ed.decl_module + " " + ed.path).c_str();
+    } else {
+      lr.domain_key = own ? "__ta_err_own" : "__ta_err_int";
+      lr.entity_key = ed.path.c_str();
+    }
     lr.target_sym = ed.slot_symbol.c_str();
     lr.target_offset = 0;
     lr.is_domain_count = 0;
@@ -927,6 +940,8 @@ void llvm_emitter::declare_functions() {
     if (sf.is_pure) {
       if (memory_kind != 0 && !fn_pure_has_mut_param(sf)) {
         uint64_t mem_bits = fn_pure_reads_memory(sf) ? 0x555ULL : 0ULL;
+        // A result returned through a pointer is written there: argmem readwrite.
+        if (abi.ret.mode == abi_slot_desc::mode_t::indirect_sret) mem_bits |= 0x3ULL;
         LLVMAddAttributeAtIndex(fn, LLVMAttributeFunctionIndex,
                                 LLVMCreateEnumAttribute(ctx_, memory_kind, mem_bits));
       }
@@ -1196,6 +1211,7 @@ bool llvm_emitter::build_exported_taexps(std::vector<emitted_export_block> &out_
     std::vector<std::vector<uint32_t>> alt_storage(named_types.size());
     std::vector<std::vector<ta_fn_param_spec_t>> fnptr_param_storage(named_types.size());
     std::vector<std::vector<ta_enum_variant_spec_t>> variant_storage(named_types.size());
+    std::vector<std::vector<uint32_t>> impl_storage(named_types.size());
     std::vector<ta_type_spec_t> type_specs(named_types.size());
     for (size_t i = 0; i < named_types.size(); ++i) {
       const auto &t = sema_.types[named_types[i].second];
@@ -1309,6 +1325,19 @@ bool llvm_emitter::build_exported_taexps(std::vector<emitted_export_block> &out_
                         map_tid(f.type_id), f.offset, dflt});
         }
         ts.kind = (t.kind == sem_type_kind::class_t) ? TA_TYPE_KIND_CLASS : TA_TYPE_KIND_TUPLE;
+        if (t.kind == sem_type_kind::class_t) {
+          // The interfaces of the block it implements, by wire index.
+          auto &is = impl_storage[i];
+          for (uint32_t iidx = 0; iidx < sema_.ifaces.size(); ++iidx) {
+            auto wit = local_iface_to_wire.find(iidx);
+            if (wit != local_iface_to_wire.end() && t.implemented_ifaces.count(sema_.ifaces[iidx].name)) {
+              is.push_back(wit->second);
+            }
+          }
+          std::sort(is.begin(), is.end());
+          ts.impl_ifaces = is.empty() ? nullptr : is.data();
+          ts.impl_iface_count = static_cast<uint32_t>(is.size());
+        }
         ts.abi_profile = (t.kind == sem_type_kind::class_t && !t.abi_profile.empty())
                              ? t.abi_profile.c_str()
                              : nullptr;
@@ -1381,7 +1410,8 @@ bool llvm_emitter::build_exported_taexps(std::vector<emitted_export_block> &out_
       fs.name = sf->export_name.c_str();
       fs.calling_conv = nullptr;
       fs.flags = (sf->is_pure ? TA_FN_FLAG_PURE : 0) |
-                 (sf->is_unsafe ? TA_FN_FLAG_UNSAFE_BOUNDARY : 0);
+                 (sf->is_unsafe ? TA_FN_FLAG_UNSAFE_BOUNDARY : 0) |
+                 (sf->is_method_export ? TA_FN_FLAG_METHOD : 0);
       fs.ret_type_id = map_tid(sf->ret_type_id);
       fs.params = ps.empty() ? nullptr : ps.data();
       fs.param_count = static_cast<uint32_t>(ps.size());

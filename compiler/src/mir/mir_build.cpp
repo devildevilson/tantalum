@@ -179,6 +179,7 @@ private:
   struct full_expr {
     size_t id = 0;
     size_t depth = 0;
+    std::vector<local_id> held; // temporaries borrowed in it: their storage ends with it
   };
   std::vector<full_expr> full_;
   size_t next_full_ = 0;
@@ -774,7 +775,7 @@ private:
     return f;
   }
 
-  void begin_full() { full_.push_back({++next_full_, scopes_.size()}); }
+  void begin_full() { full_.push_back({++next_full_, scopes_.size(), {}}); }
 
   // The end of a full expression: its temporaries are dropped (on the paths that leave it early,
   // `unwind` drops them).
@@ -793,12 +794,16 @@ private:
     }
     if (terminated()) return;
     for (size_t i = mine.size(); i > 0; --i) drop_flagged(mine[i - 1].p, mine[i - 1].flag, loc);
+    // A borrow of a temporary that is still used after this point outlives it.
+    for (size_t i = f.held.size(); i > 0; --i) storage(statement_kind::storage_dead, f.held[i - 1], loc);
   }
 
   // A temporary holding `e`. One with a destructor lives to the end of the full expression.
   place hold_temp(const expr *e, uint32_t tid) {
     local_id t = new_temp(tid, e->loc);
     lower_into(e, place::local(t));
+    // (A zero-sized one, the functor of a named function, holds nothing to outlive.)
+    if (!full_.empty() && sema_.types[tid].size != 0) full_.back().held.push_back(t);
     if (!needs_drop(tid)) return place::local(t);
     if (full_.empty()) throw unsupported{"temporary with a destructor outside a statement", e->loc};
     // The flag is clear from the entry: a path that skips the temporary leaves it clear.
@@ -1583,7 +1588,8 @@ private:
       p = std::move(*pl);
       deref_all(p);
     } else {
-      throw unsupported{"reference to a temporary", e->loc};
+      // A temporary argument: it lives to the end of the full expression.
+      p = hold_temp(e, info(e).type_id);
     }
     if (!as_type(p, wt.elem_type_id)) throw unsupported{"reference conversion", e->loc};
     rvalue rv;
@@ -3293,6 +3299,7 @@ private:
           lower_into(es[i], place::local(t));
           a = place::local(t);
           if (needs_drop(rt)) temps.push_back(*a);
+          else if (!full_.empty() && sema_.types[rt].size != 0) full_.back().held.push_back(t);
         }
         if (!as_type(*a, p.type_id)) throw unsupported{"receiver of type " + sema_.types[place_type(b_, sema_, *a)].name, loc};
         out.push_back(operand::copy_of(std::move(*a)));
@@ -3910,6 +3917,10 @@ private:
   void lower_for_range(const stmt *s) {
     const stmt_info *si = sinfo(s);
     if (!si) throw unsupported{"range loop without semantic info", s->loc};
+    if (s->is_const_for) {
+      lower_for_const(s, *si); // `i` is a constant in each unrolled iteration
+      return;
+    }
     uint32_t tid = si->var_type_id;
     if (!is_scalar(tid)) throw unsupported{"range of " + sema_.types[tid].name, s->loc};
     local_id idx = new_temp(tid, s->loc);

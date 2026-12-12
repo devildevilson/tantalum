@@ -27,6 +27,7 @@
 #include <fstream>
 #include <iostream>
 #include <tuple>
+#include <functional>
 #include <map>
 #include <set>
 #include <sstream>
@@ -177,6 +178,7 @@ struct LoadedObj {
     std::string                 target_triplet;
     std::string                 compiler_id;
     std::string                 id;
+    std::string                 module;  /* the id its metadata names, before any --id renaming */
     std::vector<OwnedExportFrag> exports;
     std::vector<OwnedImportReq>  imports;
     std::vector<OwnedLinkIdReq>  link_ids;
@@ -263,6 +265,7 @@ bool load_and_verify_obj(const std::string &path,
     out.target_triplet = vres.meta.header.target_triplet;
     out.compiler_id = vres.meta.header.compiler_id;
     out.id = pool_str(vres.meta.strings, vres.meta.header.module_or_lib_str);
+    out.module = out.id;
 
     for (uint32_t i = 0; i < vres.meta.header.export_frag_count; ++i) {
         const auto &e = vres.meta.export_frags[i];
@@ -302,32 +305,137 @@ bool load_and_verify_obj(const std::string &path,
     return load_contracts(out);
 }
 
-bool write_exe_start(const fs::path &path, const std::vector<OwnedLinkIdReq> &errors) {
+bool write_exe_start(const fs::path &path, const std::vector<OwnedLinkIdReq> &errors,
+                     const std::vector<std::string> &owners) {
     std::ofstream out(path);
     out << exe_start_asm
         << ".set .Lerror_status, " << TA_EXE_ERROR_STATUS << '\n'
         << ".set .Lerror_count, " << errors.size() << '\n';
+    // Three tables indexed by the error id; entry 0 is for an id nothing declares.
     std::vector<std::string> messages{"error: unknown program error\n"};
-    for (const auto &error : errors) {
-        messages.push_back("error: " + error.entity_key + "\n");
+    std::vector<std::string> paths{""};
+    for (size_t i = 0; i < errors.size(); ++i) {
+        messages.push_back("error: " + errors[i].entity_key + " (" + owners[i] + ")\n");
+        paths.push_back(errors[i].entity_key);
     }
+    std::vector<std::string> owner_names{""};
+    owner_names.insert(owner_names.end(), owners.begin(), owners.end());
     // Emit bytes rather than interpolating object metadata into assembler strings.
-    for (size_t id = 0; id < messages.size(); ++id) {
-        out << ".Lmessage_" << id << ":\n";
-        for (unsigned char byte : messages[id]) {
-            out << ".byte " << static_cast<unsigned>(byte) << '\n';
+    auto table = [&](const char *name, const std::vector<std::string> &texts) {
+        for (size_t id = 0; id < texts.size(); ++id) {
+            out << name << "_" << id << ":\n";
+            for (unsigned char byte : texts[id]) out << ".byte " << static_cast<unsigned>(byte) << '\n';
         }
-    }
-    out << ".p2align 3\n.Lerrors:\n";
-    for (size_t id = 0; id < messages.size(); ++id) {
-        out << ".quad .Lmessage_" << id << ", " << messages[id].size() << '\n';
-    }
+        out << ".p2align 3\n" << name << ":\n";
+        for (size_t id = 0; id < texts.size(); ++id) {
+            if (texts[id].empty()) out << ".quad 0, 0\n";
+            else out << ".quad " << name << "_" << id << ", " << texts[id].size() << '\n';
+        }
+    };
+    table(".Lerrors", messages);
+    table(".Lerror_paths", paths);
+    table(".Lerror_owners", owner_names);
     out.close();
     return static_cast<bool>(out);
 }
 
-bool prepare_executable(std::vector<LoadedObj> &objects, const std::string &id,
-                        std::vector<OwnedLinkIdReq> &errors) {
+bool is_error_domain(const std::string &domain) {
+    return domain == "__ta_err_int" || domain == "__ta_err_own" || domain == "__ta_err_src_int" ||
+           domain == "__ta_err_src_own" || domain == "__ta_err_lib";
+}
+
+/* Splits the entity key `<module or alias> <path>` of an error a module names but does not declare. */
+bool split_error_key(const std::string &key, std::string &scope, std::string &path) {
+    const size_t sp = key.find(' ');
+    if (sp == std::string::npos || sp == 0 || sp + 1 == key.size()) return false;
+    scope = key.substr(0, sp);
+    path = key.substr(sp + 1);
+    return true;
+}
+
+/* The error ids of an executable, 1.. in order of first use. An error is one per module declaring
+ * it and its path there: the declaring object, the objects importing that module from its source
+ * and those importing its library through a .taexp (by the provider bound to their alias) name
+ * the same one. Its owner is the declaring module. */
+bool assign_executable_errors(std::vector<LoadedObj> &objects,
+                              const std::function<const LoadedObj *(const LoadedObj &, const std::string &)> &provider_of,
+                              std::vector<OwnedLinkIdReq> &errors, std::vector<std::string> &owners) {
+    std::map<std::pair<std::string, std::string>, uint32_t> ids; // (module, path) -> id
+    std::map<std::pair<std::string, std::string>, bool> declared; // (module, path) -> exported
+    for (const auto &object : objects) {
+        for (const auto &request : object.link_ids) {
+            if (request.domain_key == "__ta_err_own" || request.domain_key == "__ta_err_int") {
+                declared[{object.module, request.entity_key}] = request.domain_key == "__ta_err_own";
+            }
+        }
+    }
+    for (auto &object : objects) {
+        size_t object_slots = 0;
+        for (const auto &request : object.link_ids) {
+            if (!is_error_domain(request.domain_key)) continue;
+            if (request.is_domain_count || request.target_offset != 0 || request.entity_key.empty()) {
+                std::cerr << "error: invalid executable error slot request\n";
+                return false;
+            }
+            ++object_slots;
+            std::string module = object.module, path = request.entity_key;
+            if (request.domain_key == "__ta_err_src_own" || request.domain_key == "__ta_err_src_int") {
+                if (!split_error_key(request.entity_key, module, path)) {
+                    std::cerr << "error: invalid error reference in '" << object.id << "'\n";
+                    return false;
+                }
+                auto dit = declared.find({module, path});
+                if (dit == declared.end() || dit->second != (request.domain_key == "__ta_err_src_own")) {
+                    std::cerr << "error: '" << object.id << "' names error '" << path << "' of module '" << module
+                              << "', which no linked object of that module declares\n";
+                    return false;
+                }
+            } else if (request.domain_key == "__ta_err_lib") {
+                std::string alias;
+                if (!split_error_key(request.entity_key, alias, path)) {
+                    std::cerr << "error: invalid error reference in '" << object.id << "'\n";
+                    return false;
+                }
+                const LoadedObj *provider = provider_of(object, alias);
+                if (!provider) {
+                    std::cerr << "error: unresolved error import '" << alias << "::" << path << "' for '"
+                              << object.id << "'\n";
+                    return false;
+                }
+                module = provider->module;
+                auto dit = declared.find({module, path});
+                if (dit == declared.end() || !dit->second) {
+                    std::cerr << "error: provider '" << provider->id << "' bound to '" << object.id << ":" << alias
+                              << "' does not export error '" << path << "'\n";
+                    return false;
+                }
+            }
+            uint32_t id = static_cast<uint32_t>(errors.size() + 1);
+            auto [it, fresh] = ids.try_emplace({module, path}, id);
+            id = it->second;
+            std::string error;
+            if (!elf_assign_error_slot(object.raw, request.target_sym, id, error)) {
+                std::cerr << "error: " << error << '\n';
+                return false;
+            }
+            if (fresh) {
+                OwnedLinkIdReq named = request;
+                named.entity_key = path;
+                errors.push_back(std::move(named));
+                owners.push_back(module);
+            }
+        }
+        uint64_t address = 0, size = 0;
+        find_elf_section_addr_size(object.raw, TA_SEC_ERROR_SLOTS, address, size);
+        if (size != object_slots * sizeof(uint32_t)) {
+            std::cerr << "error: executable error slots do not match the object metadata\n";
+            return false;
+        }
+    }
+    return true;
+}
+
+bool prepare_executable(std::vector<LoadedObj> &objects, const std::string &id) {
     LoadedObj *entry = nullptr;
     for (auto &object : objects) {
         uint64_t address = 0, size = 0;
@@ -342,30 +450,8 @@ bool prepare_executable(std::vector<LoadedObj> &objects, const std::string &id,
             }
             entry = &object;
         }
-        if (find_elf_section_addr_size(object.raw, TA_SEC_RT_HOOKS, address, size) ||
-            find_elf_section_addr_size(object.raw, TA_SEC_IMPORT_SLOTS, address, size)) {
-            std::cerr << "error: link --exe cannot link inputs with runtime import slots or hooks\n";
-            return false;
-        }
-
-        const size_t previous_errors = errors.size();
-        for (const auto &request : object.link_ids) {
-            if (request.domain_key != "__ta_err_int" && request.domain_key != "__ta_err_own") continue;
-            if (request.is_domain_count || request.target_offset != 0 || request.entity_key.empty()) {
-                std::cerr << "error: invalid executable error slot request\n";
-                return false;
-            }
-            std::string error;
-            if (!elf_assign_error_slot(object.raw, request.target_sym, static_cast<uint32_t>(errors.size() + 1), error)) {
-                std::cerr << "error: " << error << '\n';
-                return false;
-            }
-            errors.push_back(request);
-        }
-        size = 0;
-        find_elf_section_addr_size(object.raw, TA_SEC_ERROR_SLOTS, address, size);
-        if (size != (errors.size() - previous_errors) * sizeof(uint32_t)) {
-            std::cerr << "error: executable error slots do not match the object metadata\n";
+        if (find_elf_section_addr_size(object.raw, TA_SEC_IMPORT_SLOTS, address, size)) {
+            std::cerr << "error: link --exe cannot link inputs with runtime import slots\n";
             return false;
         }
     }
@@ -1105,7 +1191,8 @@ int cmd_link(int argc, char **argv) {
     }
     ta_trust_store_destroy(store);
     std::vector<OwnedLinkIdReq> executable_errors;
-    if (executable && !prepare_executable(objs, lib_id, executable_errors)) return 1;
+    std::vector<std::string> executable_error_owners;
+    if (executable && !prepare_executable(objs, lib_id)) return 1;
 
     /* Resolve --provider-exp declarations from .taexp contracts + loaded provider objects */
     for (const auto &ps : provider_exps) {
@@ -1206,6 +1293,21 @@ int cmd_link(int argc, char **argv) {
         }
     }
 
+    if (executable) {
+        auto provider_of = [&](const LoadedObj &o, const std::string &alias) -> const LoadedObj * {
+            auto bit = effective_binds.find({o.id, alias});
+            if (bit == effective_binds.end()) return nullptr;
+            for (const auto &ps : provider_exps) {
+                if (ps.prov_name != bit->second) continue;
+                for (const auto &p : objs) {
+                    if (p.id == ps.obj_id) return &p;
+                }
+            }
+            return nullptr;
+        };
+        if (!assign_executable_errors(objs, provider_of, executable_errors, executable_error_owners)) return 1;
+    }
+
     /* Prepare rewritten scratch objects: rebind service imports & unique link-id targets */
     std::error_code output_error;
     const auto destination = executable ? fs::absolute(out_path, output_error) : fs::path{};
@@ -1222,7 +1324,7 @@ int cmd_link(int argc, char **argv) {
     if (executable) {
         const auto source = scratch / "start.s";
         const auto start = (scratch / "start.o").string();
-        if (!write_exe_start(source, executable_errors) ||
+        if (!write_exe_start(source, executable_errors, executable_error_owners) ||
             run_exec({"as", "--64", "-o", start, source.string()}) != 0) {
             std::cerr << "error: cannot assemble the executable bootstrap\n";
             return 1;
@@ -1268,6 +1370,11 @@ int cmd_link(int argc, char **argv) {
         if (executable && find_elf_section_addr_size(o.raw, TA_SEC_ERROR_SLOTS, error_section_address,
                                                      error_section_size) && error_section_size != 0) {
             oc_args.push_back("--set-section-flags=" TA_SEC_ERROR_SLOTS "=alloc,load,readonly,data,contents");
+        }
+        uint64_t hooks_address = 0, hooks_size = 0;
+        if (executable && find_elf_section_addr_size(o.raw, TA_SEC_RT_HOOKS, hooks_address, hooks_size)) {
+            // A C-identifier name makes ld define __start_/__stop_ta_rt_hooks for _start.
+            oc_args.push_back("--rename-section=" TA_SEC_RT_HOOKS "=ta_rt_hooks");
         }
 
         /* Validate & rebind every service import of this object */
@@ -1322,8 +1429,21 @@ int cmd_link(int argc, char **argv) {
             } else {
                 usym = rit->second;
             }
-            if (l.domain_key == "__ta_err_own" || l.domain_key == "__ta_err_int") {
-                if (!executable) pending_errors.push_back({l.domain_key == "__ta_err_own", l.entity_key, usym});
+            if (is_error_domain(l.domain_key)) {
+                // In a .tadyn an error is keyed by its path: one a module imports names the
+                // path the declaring module gives it; one of a library bound statically, the
+                // path that library exports.
+                if (!executable) {
+                    std::string scope, path = l.entity_key;
+                    if (l.domain_key != "__ta_err_own" && l.domain_key != "__ta_err_int" &&
+                        !split_error_key(l.entity_key, scope, path)) {
+                        std::cerr << "error: invalid error reference in '" << o.id << "'\n";
+                        return 1;
+                    }
+                    const bool own = l.domain_key == "__ta_err_own" || l.domain_key == "__ta_err_src_own" ||
+                                     l.domain_key == "__ta_err_lib";
+                    pending_errors.push_back({own, path, usym});
+                }
                 continue;
             }
             if (!l.is_domain_count) {

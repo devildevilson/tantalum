@@ -21,7 +21,7 @@ extern "C" {
  * ============================================================================ */
 
 #define TA_FORMAT_VERSION_V1 1u
-#define TA_EXPORT_FORMAT_VERSION 3u
+#define TA_EXPORT_FORMAT_VERSION 4u
 
 /* 4-byte section/file magics */
 #define TA_MAGIC_LEN 4u
@@ -184,7 +184,8 @@ typedef enum ta_fn_flags_e {
     TA_FN_FLAG_PURE            = 1u << 0,
     TA_FN_FLAG_UNSAFE_BOUNDARY = 1u << 1,
     TA_FN_FLAG_DROP_HAS_ERROR  = 1u << 2,
-    TA_FN_FLAGS_KNOWN_MASK     = 0x0007u
+    TA_FN_FLAG_METHOD          = 1u << 3, /* `Class.method`: params[0] is the receiver (CLASS) */
+    TA_FN_FLAGS_KNOWN_MASK     = 0x000Fu
 } ta_fn_flags_t;
 
 /* ImportLib.policy_kind */

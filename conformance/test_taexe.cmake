@@ -71,7 +71,7 @@ fn main(args : view(view(u8))) : variant(i32, error) {
 }
 ]=])
   build_program(result -O2)
-  check_run(result 16 "error: hello_world\n")
+  check_run(result 16 "error: hello_world (main)\n")
   # hello_world is the sole declared error and receives ID 1.
   check_run(result 1 "" number)
   check_run(result 1 "error: invalid or reserved exit status\n" reserved code)
@@ -214,6 +214,108 @@ export v1 {
   if(NOT status STREQUAL "1" OR NOT stderr MATCHES "4:25: default of field 'v' of exported class 'inner' is not a constant")
     message(FATAL_ERROR "non-constant default: exit ${status}, stderr [${stderr}]")
   endif()
+elseif(CASE STREQUAL "stdio" OR CASE STREQUAL "stdio_lib")
+  # std/io from stdlib/: imported from its source with its object linked in (stdio), or through
+  # its binary contract from a library (stdio_lib). Copies the input through a small buffer; a
+  # writer into memory takes the same `write_all`, and so does `fd` as `runtime mut io::output`.
+  file(WRITE "${WORK}/app.ta" [=[
+import std/io::v1 as io
+
+class memory : io::output {
+  _buf : view(mut u8)
+  _len : usize = 0
+  mut fn write(bytes : view(u8)) : variant(usize, error) {
+    n : mut usize = 0
+    while n < bytes.len && _len < _buf.len {
+      _buf[_len] = bytes[n]
+      _len += 1
+      n += 1
+    }
+    if n == 0 && bytes.len != 0 { return io::no_space }
+    return n
+  }
+}
+
+fn main(args : view(view(u8))) : variant(i32, error) {
+  store : mut array(u8, 4) = {}
+  m : mut memory = {_buf := store.view_mut()}
+  io::write_all(m, "abc") or return
+  if io::write_all(m, "de") != io::no_space || m._len != 4 { return 7 }
+
+  buf : mut array(u8, 5) = {}
+  b := buf.view_mut()
+  input : mut io::fd = io::stdin()
+  out : mut io::fd = io::stdout()
+  total : mut usize = 0
+  while true {
+    n := input.read(b) or return
+    if n == 0 { break }
+    io::write_all(out, b.slice(0, n)) or return
+    total += n
+  }
+  if total == 0 { report(io::stderr()) or return }
+  if out.number() != 1 { return 8 }
+  return 0
+}
+
+fn report(o : runtime mut io::output) : error {
+  return io::write_all(o, "empty\n")
+}
+]=])
+  if(CASE STREQUAL "stdio")
+    set(steps
+        "compile|${STDLIB}/std/io/io.ta|-o|${WORK}/io.taobj"
+        "compile|--exe|${WORK}/app.ta|-I|${STDLIB}|-o|${WORK}/app.taobj"
+        "link|--exe|--in|${WORK}/app.taobj|--in|${WORK}/io.taobj|--out|${WORK}/app")
+  else()
+    set(steps
+        "compile|${STDLIB}/std/io/io.ta|-o|${WORK}/io.taobj|--emit-exp|v1=${WORK}/io.taexp"
+        "lib-pack|--in|${WORK}/io.taobj|--out|${WORK}/io.talib|--id|std/io"
+        "compile|--exe|${WORK}/app.ta|-o|${WORK}/app.taobj|--import-exp|std/io::v1=${WORK}/io.taexp"
+        "link|--exe|--in|${WORK}/app.taobj|--in-lib|${WORK}/io.talib|--provider-exp|std/io=${WORK}/io.taexp:std/io:v1|--bind|main:io=std/io|--out|${WORK}/app")
+  endif()
+  # Steps are `|`-separated: a list of lists would flatten.
+  foreach(step IN LISTS steps)
+    string(REPLACE "|" ";" step "${step}")
+    execute_process(COMMAND "${TA}" ${step} OUTPUT_QUIET COMMAND_ERROR_IS_FATAL ANY)
+  endforeach()
+  if(CASE STREQUAL "stdio_lib")
+    # The contract carries the methods of `fd` and the interfaces it implements.
+    execute_process(COMMAND "${TA}" inspect "${WORK}/io.taexp" OUTPUT_VARIABLE dump COMMAND_ERROR_IS_FATAL ANY)
+    foreach(line "Class fd \\(size=4\\) : input, output" "fd\\.read \\(params=2, ret_tid=[0-9]+\\) method"
+                 "fd\\.write \\(params=2, ret_tid=[0-9]+\\) method" "  \\[[0-9]\\] closed\n")
+      if(NOT dump MATCHES "${line}")
+        message(FATAL_ERROR "inspect of io.taexp lacks [${line}]:\n${dump}")
+      endif()
+    endforeach()
+  endif()
+
+  set(input "")
+  foreach(index RANGE 1 200)
+    string(APPEND input "строка ${index}\n")
+  endforeach()
+  file(WRITE "${WORK}/input.txt" "${input}")
+  execute_process(COMMAND "${WORK}/app" INPUT_FILE "${WORK}/input.txt"
+                  RESULT_VARIABLE status OUTPUT_VARIABLE stdout ERROR_VARIABLE stderr)
+  if(NOT status STREQUAL "0" OR NOT stdout STREQUAL "${input}" OR NOT stderr STREQUAL "")
+    message(FATAL_ERROR "copy: exit ${status}, stderr [${stderr}]")
+  endif()
+  execute_process(COMMAND "${WORK}/app" INPUT_FILE /dev/null
+                  RESULT_VARIABLE status OUTPUT_VARIABLE stdout ERROR_VARIABLE stderr)
+  if(NOT status STREQUAL "0" OR NOT stdout STREQUAL "" OR NOT stderr STREQUAL "empty\n")
+    message(FATAL_ERROR "empty input: exit ${status}, stdout [${stdout}], stderr [${stderr}]")
+  endif()
+
+  # Failures of the output stream reach `main` as errors of std/io.
+  foreach(redirect_key "&-;closed (std/io)" "/dev/full;no_space (std/io)")
+    list(GET redirect_key 0 redirect)
+    list(GET redirect_key 1 key)
+    execute_process(COMMAND sh -c "exec \"$0\" <\"$1\" >${redirect}" "${WORK}/app" "${WORK}/input.txt"
+                    RESULT_VARIABLE status ERROR_VARIABLE stderr)
+    if(NOT status STREQUAL "16" OR NOT stderr STREQUAL "error: ${key}\n")
+      message(FATAL_ERROR "output ${redirect}: exit ${status}, stderr [${stderr}]")
+    endif()
+  endforeach()
 else()
   message(FATAL_ERROR "unknown taexe test case [${CASE}]")
 endif()

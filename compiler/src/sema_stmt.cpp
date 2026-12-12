@@ -32,6 +32,7 @@ bool analyzer::check_function_body_nested(size_t fn_idx) {
 
 
 bool analyzer::check_function_body(size_t fn_idx) {
+  src_scope_guard g_src(*this, res_.functions[fn_idx].src_scope);
   // Copy metadata fields before body checking (res_.functions may reallocate on mono!)
   cur_fn_sym_ = res_.functions[fn_idx].elf_symbol;
   checked_fn_syms_.insert(cur_fn_sym_);
@@ -81,6 +82,7 @@ bool analyzer::check_function_body(size_t fn_idx) {
     if (is_int_type(tk)) { vb.is_const_int = true; vb.const_int = cv.int_val; }
     else if (is_float_type(tk)) { vb.is_const_float = true; vb.const_float = cv.float_val; }
     else if (tk == sem_type_kind::bool_t) { vb.is_const_bool = true; vb.const_bool = cv.bool_val; }
+    else if (cv.is_str) { vb.is_const_str = true; vb.const_str = cv.str_val; }
     scopes_.back()[cname] = vb;
   }
   for (const auto &p : params) {
@@ -953,6 +955,51 @@ bool analyzer::check_stmt(const stmt *s) {
         fail(s->expr2->loc, "for range bounds must have matching integer types");
         return false;
       }
+      if (s->is_const_for) {
+        // `const for i := a..b` is unrolled: in each iteration `i` is a compile-time constant
+        // (a tuple index, a template or const fn argument, a `const if` operand).
+        if (s->is_mut) {
+          fail(s->loc, "'const for' over a range cannot be 'mut'");
+          return false;
+        }
+        if (!si.is_const_int || !ei.is_const_int) {
+          fail(s->loc, "'const for' range bounds must be compile-time integers");
+          return false;
+        }
+        const int64_t last = s->range_inclusive ? ei.const_int : ei.const_int - 1;
+        if (last >= si.const_int && last - si.const_int >= 4096) {
+          fail(s->loc, "'const for' range unrolls more than 4096 iterations");
+          return false;
+        }
+        stmt_info finfo;
+        finfo.is_const_for_type_tuple = true;
+        const std::string parent_sym = cur_fn_sym_;
+        const uint32_t fc_id = const_for_counter_++;
+        for (int64_t k = si.const_int; k <= last; ++k) {
+          const_for_iter it_rec;
+          it_rec.sub_key = parent_sym + "#fc" + std::to_string(fc_id) + "_" + std::to_string(k - si.const_int);
+          it_rec.is_type_iter = true;
+          it_rec.elem_tid = tid_unit_;
+          cur_fn_sym_ = it_rec.sub_key;
+          value_guard g_meta(expr_meta_); // meta results differ between iterations
+          expr_meta_.clear();
+          scopes_.emplace_back();
+          var_binding vb = make_var_binding(si.type_id, false);
+          vb.is_const_int = true;
+          vb.const_int = k;
+          scopes_.back()[s->name] = vb;
+          bool ok_b = true;
+          for (const auto &bs : s->body) {
+            if (!check_stmt(bs.get())) { ok_b = false; break; }
+          }
+          scopes_.pop_back();
+          cur_fn_sym_ = parent_sym;
+          if (!ok_b) return false;
+          finfo.const_for_iters.push_back(std::move(it_rec));
+        }
+        res_.fn_stmt_info[cur_fn_sym_][s] = std::move(finfo);
+        return true;
+      }
       res_.fn_stmt_info[cur_fn_sym_][s].var_type_id = si.type_id;
       scopes_.emplace_back();
       scopes_.back()[s->name] = make_var_binding(si.type_id, s->is_mut);
@@ -1022,6 +1069,8 @@ bool analyzer::check_stmt(const stmt *s) {
               cur_fn_sym_ = it_rec.sub_key;
               auto saved_metas = cur_ct_metas_;
               cur_ct_metas_[s->name] = elems[k];
+              value_guard g_meta(expr_meta_); // meta results differ between iterations
+              expr_meta_.clear();
               bool ok_b = check_block(s->body);
               cur_ct_metas_ = std::move(saved_metas);
               if (!ok_b) { cur_fn_sym_ = parent_sym; return false; }
@@ -1072,6 +1121,8 @@ bool analyzer::check_stmt(const stmt *s) {
           it_rec.field_idx = static_cast<uint32_t>(k);
 
           cur_fn_sym_ = it_rec.sub_key;
+          value_guard g_meta(expr_meta_); // meta results differ between iterations
+          expr_meta_.clear();
           if (is_type_tuple) {
             auto saved_ct = cur_ct_types_;
             cur_ct_types_[s->name] = fields[k].type_id;

@@ -8,6 +8,19 @@
 
 namespace ta_comp {
 
+// A string const argument in a specialization key: its length and FNV-1a hash, so that the key
+// (and the symbol made from it) stays short and plain whatever the bytes are.
+std::string analyzer::const_str_key(const std::string &s) {
+  uint64_t h = 1469598103934665603ULL;
+  for (unsigned char ch : s) {
+    h ^= ch;
+    h *= 1099511628211ULL;
+  }
+  char buf[24];
+  std::snprintf(buf, sizeof buf, "%016llx", static_cast<unsigned long long>(h));
+  return std::to_string(s.size()) + "_" + buf;
+}
+
 bool analyzer::match_type_pattern(const type_expr *pat, uint32_t actual_tid,
                         std::unordered_map<std::string, uint32_t> &ct_types,
                         std::unordered_map<std::string, ct_const_val> &ct_consts,
@@ -55,7 +68,7 @@ bool analyzer::match_type_pattern(const type_expr *pat, uint32_t actual_tid,
         }
         return true;
       }
-      ct_consts[le->text] = {ctid, val, 0.0, val != 0};
+      ct_consts[le->text] = {ctid, val, 0.0, val != 0, false, {}};
       return true;
     }
     int64_t exp_len = 0;
@@ -99,7 +112,7 @@ bool analyzer::match_type_pattern(const type_expr *pat, uint32_t actual_tid,
           if (cit != ct_consts.end()) {
             if (cit->second.int_val != val) return false;
           } else {
-            ct_consts[aa.expr_val->text] = {ctid, val, 0.0, val != 0};
+            ct_consts[aa.expr_val->text] = {ctid, val, 0.0, val != 0, false, {}};
           }
         } else {
           int64_t ev = 0;
@@ -192,7 +205,8 @@ expr_info analyzer::check_expr_no_move(const expr *e) {
 
 std::vector<size_t> analyzer::collect_class_methods(uint32_t tid) const {
   std::vector<size_t> out;
-  if (res_.types[tid].kind != sem_type_kind::class_t) return out;
+  const auto k = res_.types[tid].kind;
+  if (k != sem_type_kind::class_t && k != sem_type_kind::enum_t && k != sem_type_kind::flags_t) return out;
   const std::string &cname = res_.types[tid].name;
   for (size_t i = 0; i < res_.functions.size(); ++i) {
     const auto &sf = res_.functions[i];
@@ -274,6 +288,12 @@ bool analyzer::eval_meta_expr(const expr *e, ct_meta_val &out) {
       }
       if (e->text == "methods") {
         out = {ct_meta_kind::method_list, base.target_tid, SIZE_MAX, 0, nullptr};
+        expr_meta_[e] = out;
+        return true;
+      }
+      if (e->text == "variants" && res_.types[base.target_tid].kind == sem_type_kind::flags_t) {
+        // `flags(E)`: the variants of E
+        out = {ct_meta_kind::variant_list, res_.types[base.target_tid].elem_type_id, SIZE_MAX, 0, nullptr};
         expr_meta_[e] = out;
         return true;
       }
@@ -1207,7 +1227,11 @@ bool analyzer::const_fn_instance(const fn_decl &fn, uint32_t &fn_idx) {
   }
   sem_fn sf;
   sf.source_name = fn.ns_prefix.empty() ? fn.name : (fn.ns_prefix + "::" + fn.name);
-  sf.elf_symbol = make_fn_elf_sym(ast_.module_name, "", fn.ns_prefix, "", "__constfn_" + fn.name);
+  // A const fn of an imported source module: its types and calls are read in that module.
+  if (auto dit = decl_scope_.find(&fn); dit != decl_scope_.end()) sf.src_scope = dit->second;
+  src_scope_guard g_src(*this, sf.src_scope);
+  std::string scope_tag = sf.src_scope == UINT32_MAX ? "" : sanitize_sym(src_scopes_[sf.src_scope]);
+  sf.elf_symbol = make_fn_elf_sym(ast_.module_name, "", fn.ns_prefix, "", "__constfn_" + scope_tag + fn.name);
   sf.body = &fn.body;
   sf.is_pure = fn.is_pure;
   sf.is_const_fn = true;
@@ -1280,6 +1304,30 @@ bool analyzer::eval_const_fn_mir(const fn_decl &fn, const std::vector<ct_eval_va
       }
       return true;
     }
+    if (t.kind == sem_type_kind::view_t && v.kind == ct_eval_val::kind_t::str_v) {
+      // A string: its bytes as an array of their own, viewed whole (see the interpreter).
+      auto arr = std::make_shared<mir::ct_value>();
+      arr->k = mir::ct_value::kind::agg;
+      arr->type_id = tid;
+      for (unsigned char ch : v.sval) {
+        mir::ct_value b;
+        b.k = mir::ct_value::kind::int_;
+        b.type_id = t.elem_type_id;
+        b.i = ch;
+        arr->elems.push_back(std::move(b));
+      }
+      mir::ct_value data;
+      data.k = mir::ct_value::kind::ptr;
+      data.root = std::move(arr);
+      mir::ct_value len;
+      len.k = mir::ct_value::kind::int_;
+      len.type_id = tid_usize_;
+      len.i = v.sval.size();
+      out.k = mir::ct_value::kind::agg;
+      out.elems.push_back(std::move(data));
+      out.elems.push_back(std::move(len));
+      return true;
+    }
     fail(call_loc, "argument of type " + t.name + " is not supported by const fn '" + fn.name + "'");
     return false;
   };
@@ -1331,6 +1379,24 @@ bool analyzer::eval_const_fn_mir(const fn_decl &fn, const std::vector<ct_eval_va
       for (size_t i = 0; i < v.elems.size(); ++i) {
         if (!from_mir(v.elems[i], t.elem_type_id, out.elems[i])) return false;
       }
+      return true;
+    }
+    if (v.k == mir::ct_value::kind::agg && t.kind == sem_type_kind::view_t && !t.is_mut_view &&
+        res_.types[t.elem_type_id].size == 1 && v.elems.size() == 2) {
+      // A byte string: read the elements the view covers.
+      const mir::ct_value &data = v.elems[0];
+      const mir::ct_value *arr = data.root.get();
+      for (uint32_t k : data.path) arr = (arr && k < arr->elems.size()) ? &arr->elems[k] : nullptr;
+      std::string s;
+      for (ct_int::uwide k = 0; k < v.elems[1].i; ++k) {
+        const size_t at = static_cast<size_t>(data.i + k);
+        if (!arr || at >= arr->elems.size()) {
+          fail(call_loc, "const fn '" + fn.name + "' returns a view of memory it does not own");
+          return false;
+        }
+        s.push_back(static_cast<char>(arr->elems[at].i));
+      }
+      out = {ct_eval_val::kind_t::str_v, tid, false, 0, 0.0, std::move(s)};
       return true;
     }
     fail(call_loc, "const fn '" + fn.name + "' returns a value of type " + t.name +
@@ -1669,6 +1735,14 @@ expr_info analyzer::check_default_arg_expr(const expr *def_e, uint32_t expected_
 bool analyzer::instantiate_and_check_template_call(const fn_decl &tmpl, const std::string &cname,
                                          const expr *call_expr, uint32_t expected_tid,
                                          expr_info &out_ei) {
+  // The template's own types and defaults are read in the module it comes from; the arguments of
+  // the call in the caller's.
+  uint32_t tscope = UINT32_MAX;
+  if (auto dit = decl_scope_.find(&tmpl); dit != decl_scope_.end()) tscope = dit->second;
+  auto in_tmpl = [&](auto &&f) {
+    src_scope_guard g(*this, tscope);
+    return f();
+  };
   if (cur_fn_is_pure_ && !tmpl.is_pure) {
     fail(call_expr->loc, "pure function cannot call non-pure template function '" + cname + "'");
     return false;
@@ -1751,8 +1825,8 @@ bool analyzer::instantiate_and_check_template_call(const fn_decl &tmpl, const st
       }
       uint32_t tid = has_arg
                          ? resolve_expr_as_type(eargs[arg_start[i]].ast_expr)
-                         : resolve_type(p.default_type.get(), "", &param_types, 0, nullptr, nullptr,
-                                        &ct_types, &ct_consts);
+                         : in_tmpl([&] { return resolve_type(p.default_type.get(), "", &param_types, 0, nullptr, nullptr,
+                                        &ct_types, &ct_consts); });
       if (!ok()) return false;
       ct_types[p.name] = tid;
       arg_checked[i] = true;
@@ -1764,24 +1838,25 @@ bool analyzer::instantiate_and_check_template_call(const fn_decl &tmpl, const st
       }
       uint32_t c_exp = UINT32_MAX;
       if (p.type && p.type->kind != type_expr_kind::any_t) {
-        c_exp = resolve_type(p.type.get(), "", &param_types, 0, nullptr, nullptr, &ct_types, &ct_consts);
+        c_exp = in_tmpl([&] { return resolve_type(p.type.get(), "", &param_types, 0, nullptr, nullptr, &ct_types, &ct_consts); });
         if (!ok()) return false;
       }
       const expr *ce = has_arg ? eargs[arg_start[i]].ast_expr : p.default_expr.get();
-      expr_info ai = has_arg ? check_expr(ce, c_exp) : check_default_arg_expr(ce, c_exp);
+      expr_info ai = has_arg ? check_expr(ce, c_exp) : in_tmpl([&] { return check_default_arg_expr(ce, c_exp); });
       if (!ok()) return false;
       if (c_exp != UINT32_MAX && ai.type_id != c_exp) {
         fail(ce->loc, "const parameter '" + p.name + "' type mismatch");
         return false;
       }
-      if (!ai.is_const_int && !ai.is_const_float && !ai.is_const_bool) {
+      if (!ai.is_const_int && !ai.is_const_float && !ai.is_const_bool && !ai.is_const_str) {
         fail(ce->loc, "argument for 'const' parameter '" + p.name + "' must be a compile-time constant");
         return false;
       }
-      ct_consts[p.name] = {ai.type_id, ai.const_int, ai.const_float, ai.const_bool};
+      ct_consts[p.name] = {ai.type_id, ai.const_int, ai.const_float, ai.const_bool, ai.is_const_str, ai.const_str};
       arg_checked[i] = true;
       if (ai.is_const_int) key += "C" + std::to_string(ai.type_id) + "_" + std::to_string(ai.const_int) + ",";
       else if (ai.is_const_bool) key += "B" + std::to_string(ai.const_bool ? 1 : 0) + ",";
+      else if (ai.is_const_str) key += "S" + const_str_key(ai.const_str) + ",";
       else key += "F" + std::to_string(ai.const_float) + ",";
     }
   }
@@ -1810,17 +1885,17 @@ bool analyzer::instantiate_and_check_template_call(const fn_decl &tmpl, const st
         if (!ok()) return false;
         act_tid = ai.type_id;
       }
-      if (!match_type_pattern(p.type.get(), act_tid, ct_types, ct_consts, ea.ast_expr->loc)) {
+      if (!in_tmpl([&] { return match_type_pattern(p.type.get(), act_tid, ct_types, ct_consts, ea.ast_expr->loc); })) {
         if (ok()) {
           fail(ea.ast_expr->loc, "argument of type '" + res_.types[act_tid].name +
                                  "' does not match pattern for parameter '" + p.name + "'");
         }
         return false;
       }
-      uint32_t pt = resolve_type(p.type.get(), "", &param_types, 0, nullptr, nullptr, &ct_types, &ct_consts);
+      uint32_t pt = in_tmpl([&] { return resolve_type(p.type.get(), "", &param_types, 0, nullptr, nullptr, &ct_types, &ct_consts); });
       if (!ok()) return false;
       if (!ea.is_spread && !p.is_this) {
-        if (!prepare_assignment_coercion(ea.ast_expr, act_tid, pt)) return false;
+        if (!prepare_arg_coercion(ea.ast_expr, act_tid, pt)) return false;
       }
       param_types[p.name] = pt;
       arg_checked[i] = true;
@@ -1840,7 +1915,7 @@ bool analyzer::instantiate_and_check_template_call(const fn_decl &tmpl, const st
       } else {
         const expr *ae = has_arg ? eargs[arg_start[i]].ast_expr : p.default_expr.get();
         ae_loc = ae;
-        expr_info ai = has_arg ? check_expr(ae, hint) : check_default_arg_expr(ae, hint);
+        expr_info ai = has_arg ? check_expr(ae, hint) : in_tmpl([&] { return check_default_arg_expr(ae, hint); });
         if (!ok()) return false;
         act_tid = ai.type_id;
         if (has_arg && !prepare_assignment_coercion(ae, act_tid, act_tid)) return false;
@@ -1876,7 +1951,7 @@ bool analyzer::instantiate_and_check_template_call(const fn_decl &tmpl, const st
       bool is_constraint = is_iface_constraint_type(p.type.get());
       uint32_t fixed_pt = UINT32_MAX;
       if (!is_constraint) {
-        fixed_pt = resolve_type(p.type.get(), "", &param_types, 0, nullptr, nullptr, &ct_types, &ct_consts);
+        fixed_pt = in_tmpl([&] { return resolve_type(p.type.get(), "", &param_types, 0, nullptr, nullptr, &ct_types, &ct_consts); });
         if (!ok()) return false;
       }
       std::vector<uint32_t> elem_tids;
@@ -1923,7 +1998,7 @@ bool analyzer::instantiate_and_check_template_call(const fn_decl &tmpl, const st
       continue;
     }
 
-    uint32_t pt = resolve_type(p.type.get(), "", &param_types, 0, nullptr, nullptr, &ct_types, &ct_consts);
+    uint32_t pt = in_tmpl([&] { return resolve_type(p.type.get(), "", &param_types, 0, nullptr, nullptr, &ct_types, &ct_consts); });
     if (!ok()) return false;
     bool is_exp_def = (arg_start[i] < eargs.size() && !eargs[arg_start[i]].is_spread &&
                        eargs[arg_start[i]].ast_expr &&
@@ -1944,7 +2019,7 @@ bool analyzer::instantiate_and_check_template_call(const fn_decl &tmpl, const st
       }
     } else {
       const expr *ae = has_arg ? eargs[arg_start[i]].ast_expr : p.default_expr.get();
-      expr_info ai = has_arg ? check_expr(ae, pt) : check_default_arg_expr(ae, pt);
+      expr_info ai = has_arg ? check_expr(ae, pt) : in_tmpl([&] { return check_default_arg_expr(ae, pt); });
       if (!ok()) return false;
       if (!types_assignable(ai.type_id, pt)) {
         fail(ae->loc,
@@ -1954,7 +2029,7 @@ bool analyzer::instantiate_and_check_template_call(const fn_decl &tmpl, const st
       }
 
       if (has_arg && !p.is_this) {
-        if (!prepare_assignment_coercion(ae, ai.type_id, pt)) return false;
+        if (!prepare_arg_coercion(ae, ai.type_id, pt)) return false;
       }
     }
     param_types[p.name] = pt;
@@ -1999,8 +2074,8 @@ bool analyzer::instantiate_and_check_template_call(const fn_decl &tmpl, const st
     key += "P" + std::to_string(pt) + ",";
   }
 
-  uint32_t ret_tid = resolve_type(tmpl.ret_type.get(), "", &param_types, 0, nullptr, nullptr,
-                                  &ct_types, &ct_consts);
+  uint32_t ret_tid = in_tmpl([&] { return resolve_type(tmpl.ret_type.get(), "", &param_types, 0, nullptr, nullptr,
+                                  &ct_types, &ct_consts); });
   if (!ok()) return false;
 
   size_t mono_idx = 0;
@@ -2019,6 +2094,11 @@ bool analyzer::instantiate_and_check_template_call(const fn_decl &tmpl, const st
     sf.body = &tmpl.body;
     sf.ct_types = std::move(ct_types);
     sf.ct_consts = std::move(ct_consts);
+    sf.inst_name = cname;
+    sf.inst_caller = cur_fn_sym_;
+    if (auto dit = decl_scope_.find(&tmpl); dit != decl_scope_.end()) sf.src_scope = dit->second;
+    sf.inst_loc = call_expr->loc;
+    sf.inst_file = loc_file(call_expr->loc);
     if (!validate_pure_signature(sf, call_expr->loc)) return false;
     mono_idx = res_.functions.size();
     res_.functions.push_back(std::move(sf));
@@ -2205,11 +2285,11 @@ bool analyzer::probe_template_overload(const fn_decl &tmpl, const expr *call_exp
       const expr *ce = has_arg ? eargs[arg_start[i]].ast_expr : p.default_expr.get();
       expr_info ai = has_arg ? check_expr(ce, c_exp) : check_default_arg_expr(ce, c_exp);
       if (!ok() || (c_exp != UINT32_MAX && ai.type_id != c_exp) ||
-          (!ai.is_const_int && !ai.is_const_float && !ai.is_const_bool)) {
+          (!ai.is_const_int && !ai.is_const_float && !ai.is_const_bool && !ai.is_const_str)) {
         viable = false;
         break;
       }
-      ct_consts[p.name] = {ai.type_id, ai.const_int, ai.const_float, ai.const_bool};
+      ct_consts[p.name] = {ai.type_id, ai.const_int, ai.const_float, ai.const_bool, ai.is_const_str, ai.const_str};
       arg_checked[i] = true;
       if (has_arg) cand.arg_ranks[arg_start[i]] = {5, ""};
     }
@@ -2406,7 +2486,7 @@ expr_info analyzer::check_concrete_fn_call(size_t fn_idx, const std::string &cna
           return ei;
         }
         if (!by_ptr) {
-          if (!prepare_assignment_coercion(ea.ast_expr, ai.type_id, pt)) return ei;
+          if (!prepare_arg_coercion(ea.ast_expr, ai.type_id, pt)) return ei;
         }
         effects.push_back({ea.ast_expr, pt,
                            want_ref_mut ||

@@ -10,7 +10,9 @@
 #include "ta_runtime/format.h"
 
 #include <algorithm>
+#include <functional>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <map>
@@ -262,6 +264,18 @@ private:
 
   std::unordered_map<std::string, std::string> link_id_cache_;
 
+  // A function body from an imported source module sees that module's names unqualified: its
+  // scope is the prefix its names carry here (`fmt::` for `import std/fmt::v1 as fmt`). The
+  // declarations it holds for templates, `const fn`s and `pure fn`s, and the scope a body is
+  // checked in.
+  std::vector<std::string> src_scopes_;
+  std::vector<const std::vector<std::string> *> src_scope_files_; // the module's files, by file id
+  // The file of a position in the body being checked.
+  std::string loc_file(source_loc loc) const;
+  std::unordered_map<const fn_decl *, uint32_t> decl_scope_;
+  std::unordered_map<uint32_t, uint32_t> type_scope_; // a class of such a module: its field defaults
+  uint32_t cur_src_scope_ = UINT32_MAX;
+  struct src_scope_guard;
   // `const fn` declarations & compile-time unified `meta` descriptors
   std::unordered_map<std::string, const fn_decl *> const_fns_;
   // `const fn` over values: their instances in `res_.functions` (checked like any body, run by
@@ -352,6 +366,7 @@ private:
   std::unordered_map<std::string, ct_const_val> cur_ct_consts_;
 
   bool in_mut_lvalue_ctx_ = false;
+  bool arg_coercion_ = false; // prepare_assignment_coercion runs for a call argument
 
 
   struct active_with_alloc {
@@ -475,6 +490,7 @@ private:
   int find_variant_alt(uint32_t variant_tid, uint32_t candidate_tid) const;
   int find_variant_matching_alt(uint32_t variant_tid, uint32_t candidate_tid) const;
   uint32_t intern_flags_type(uint32_t enum_tid, source_loc loc);
+  static std::string const_str_key(const std::string &s);
   bool eval_enum_init_expr(const expr *e,
                            const std::unordered_map<std::string, int64_t> &local_vals,
                            int64_t &out_val);
@@ -628,8 +644,64 @@ private:
   // class (one with allocate/free), when the result owns memory ("" otherwise).
   std::string call_result_alloc(const std::vector<call_effect_arg> &args, uint32_t result_tid);
   bool check_lvalue_mutable(const expr *e);
+  // A value that lives only in its full expression: a call result or a literal, not a place.
+  bool is_temporary_value(const expr *e);
+  // A mutable receiver or argument: a mutable place, or a temporary the call may change.
+  bool check_mutable_operand(const expr *e);
+  // `prepare_assignment_coercion` for a call argument: a temporary may bind a reference
+  // parameter for the duration of the call.
+  bool prepare_arg_coercion(const expr *src_e, uint32_t actual_tid, uint32_t expected_tid);
   expr_info record_expr(const expr *e, const expr_info &ei);
   expr_info check_expr(const expr *e, uint32_t expected_tid);
+};
+
+// While a body from an imported source module is checked, each name of that module is also found
+// without its prefix, over any other declaration of the name; the tables are restored after.
+struct analyzer::src_scope_guard {
+  analyzer &a;
+  uint32_t saved;
+  std::vector<std::function<void()>> undo;
+
+  src_scope_guard(analyzer &an, uint32_t scope) : a(an), saved(an.cur_src_scope_) {
+    if (scope == UINT32_MAX || scope == a.cur_src_scope_ || scope >= a.src_scopes_.size()) return;
+    a.cur_src_scope_ = scope;
+    const std::string &pfx = a.src_scopes_[scope];
+    alias(a.named_types_, pfx);
+    alias(a.using_map_, pfx);
+    alias(a.class_templates_, pfx);
+    alias(a.impl_templates_, pfx);
+    alias(a.flat_ifaces_, pfx);
+    alias(a.iface_idx_by_name_, pfx);
+    alias(a.fn_overloads_, pfx);
+    alias(a.error_by_name_, pfx);
+    alias(a.generic_overloads_, pfx);
+    alias(a.static_var_by_name_, pfx);
+    alias(a.module_const_by_name_, pfx);
+    alias(a.const_fns_, pfx);
+  }
+
+  ~src_scope_guard() {
+    for (auto it = undo.rbegin(); it != undo.rend(); ++it) (*it)();
+    a.cur_src_scope_ = saved;
+  }
+
+  template <class M>
+  void alias(M &m, const std::string &pfx) {
+    std::vector<std::pair<std::string, typename M::mapped_type>> add;
+    for (const auto &[k, v] : m) {
+      if (k.size() > pfx.size() && k.compare(0, pfx.size(), pfx) == 0) add.push_back({k.substr(pfx.size()), v});
+    }
+    for (auto &[k, v] : add) {
+      auto it = m.find(k);
+      if (it != m.end()) {
+        undo.push_back([&m, k, old = it->second]() { m[k] = old; });
+        it->second = std::move(v);
+      } else {
+        undo.push_back([&m, k]() { m.erase(k); });
+        m.emplace(k, std::move(v));
+      }
+    }
+  }
 };
 
 } // namespace ta_comp

@@ -372,6 +372,32 @@ bool analyzer::load_library_import(const import_decl &imp) {
     iface_ancestors_[si.name].insert(si.name);
   }
 
+  // 2c. The interfaces each imported class implements
+  for (uint32_t i = 0; i < view.header.type_count; ++i) {
+    const auto &wt = view.types[i];
+    if (wt.kind != TA_TYPE_KIND_CLASS) continue;
+    uint32_t ltid = wire_to_local.at(TA_TYPE_USER_BASE + i);
+    for (uint32_t k = 0; k < wt.impl_iface_count; ++k) {
+      res_.types[ltid].implemented_ifaces.insert(res_.ifaces[wire_iface_to_local[wt.impl_ifaces[k]]].name);
+    }
+  }
+
+  // 2d. Its public errors: `alias::path`. The linker gives each the identity of the error the
+  // library bound to this alias declares.
+  for (uint32_t i = 0; i < view.header.pub_error_count; ++i) {
+    const std::string path = pool_str(view.strings, view.pub_error_strs[i]);
+    const std::string qname = alias + "::" + path;
+    if (error_by_name_.count(qname)) continue;
+    sem_error_def sed;
+    sed.source_name = qname;
+    sed.path = path;
+    sed.export_block = want_blk;
+    sed.slot_symbol = "__ta_err_lib_" + sanitize_sym(ast_.module_name) + "_" + std::to_string(res_.errors.size());
+    sed.decl_alias = alias;
+    error_by_name_[qname] = res_.errors.size();
+    res_.errors.push_back(std::move(sed));
+  }
+
   // 3. Register imported library functions (`alias::fn_name` -> ObjImportReq on use)
   for (uint32_t i = 0; i < view.header.fn_count; ++i) {
     const auto &wf = view.fns[i];
@@ -383,8 +409,24 @@ bool analyzer::load_library_import(const import_decl &imp) {
       return false;
     }
 
+    // `Class.method`: a method of an imported class, its receiver first
+    const bool is_method = (wf.flags & TA_FN_FLAG_METHOD) != 0;
+    std::string owner;
+    if (is_method) {
+      auto dot = fname.find('.');
+      owner = alias + "::" + fname.substr(0, dot);
+      uint32_t otid = 0;
+      if (dot == std::string::npos || !map_wire_tid(wf.params[0].type_id, otid) || res_.types[otid].name != owner) {
+        ta_export_view_free(&view);
+        fail(imp.loc, "invalid method '" + fname + "' in .taexp");
+        return false;
+      }
+      fname = fname.substr(0, dot) + "::" + fname.substr(dot + 1);
+    }
+
     sem_fn sf;
     sf.source_name = alias + "::" + fname;
+    sf.owner_class = owner;
     sf.elf_symbol = "__ta_imp_" + sanitize_sym(alias) + "_" + sanitize_sym(fname);
     sf.ret_type_id = rtid;
     sf.is_pure = (wf.flags & TA_FN_FLAG_PURE) != 0;
@@ -405,15 +447,19 @@ bool analyzer::load_library_import(const import_decl &imp) {
         fail(imp.loc, "unsupported parameter type for '" + fname + "' in .taexp");
         return false;
       }
-      sf.params.push_back({"p" + std::to_string(p), ptid,
+      sf.params.push_back({is_method && p == 0 ? std::string("this") : "p" + std::to_string(p), ptid,
                            wf.params[p].pass_mode == TA_PASS_MUT_VALUE,
                            wf.params[p].pass_mode == TA_PASS_COPY,
-                           wf.params[p].pass_mode == TA_PASS_MOVE, false});
+                           wf.params[p].pass_mode == TA_PASS_MOVE, is_method && p == 0});
     }
 
     size_t idx = res_.functions.size();
     res_.functions.push_back(std::move(sf));
-    fn_overloads_[res_.functions[idx].source_name].push_back(idx);
+    if (is_method) {
+      methods_[res_.functions[idx].source_name] = idx;
+    } else {
+      fn_overloads_[res_.functions[idx].source_name].push_back(idx);
+    }
   }
 
   ta_export_view_free(&view);
@@ -499,6 +545,11 @@ bool analyzer::load_source_module_import(const import_decl &imp) {
   };
   if (!flatten_imp(flatten_imp, mast)) return false;
 
+  // The module's names carry the prefix `alias::` here; its bodies checked here see them without.
+  const uint32_t scope = static_cast<uint32_t>(src_scopes_.size());
+  src_scopes_.push_back(alias + "::");
+  src_scope_files_.push_back(&mast.source_files);
+
   // Local lookup tables so types inside the imported module resolve cleanly
   std::unordered_map<std::string, uint32_t> mod_types;
   std::unordered_map<std::string, const type_expr *> mod_usings;
@@ -527,6 +578,7 @@ bool analyzer::load_source_module_import(const import_decl &imp) {
     sed.path = local;
     sed.export_block = ed.export_block;
     sed.slot_symbol = "__ta_err_imp_" + sanitize_sym(ast_.module_name) + "_" + std::to_string(res_.errors.size());
+    sed.decl_module = mast.module_name;
     size_t eidx = res_.errors.size();
     res_.errors.push_back(std::move(sed));
     error_by_name_[qname] = eidx;
@@ -780,8 +832,9 @@ bool analyzer::load_source_module_import(const import_decl &imp) {
     for (const auto &f : c.fields) {
       uint32_t ft = resolve_type(f.type.get(), local, nullptr, 0, &mod_types, &mod_usings);
       if (!ok()) return false;
-      res_.types[tid].fields.push_back({f.name, ft, 0, f.is_mut});
+      res_.types[tid].fields.push_back({f.name, ft, 0, f.is_mut, false, f.default_expr.get()});
     }
+    type_scope_[tid] = scope;
     if (c.is_union) {
       compute_union_layout(res_.types[tid]);
     } else {
@@ -792,9 +845,17 @@ bool analyzer::load_source_module_import(const import_decl &imp) {
   // Helper to register external function / method from imported source module
   auto reg_extern_fn = [&](const fn_decl &f, const std::string &local_owner) -> bool {
     if (!f.has_body && !f.is_defaulted) return true; // avoid duplicating forward decl + def as __ov1!
+    src_scope_guard g_src(*this, scope); // its signature names the module's own types
     if (is_template_fn(f)) {
       std::string qname = qual_in_source_mod(alias, f.export_block, f.ns_prefix, f.name, imp.block);
       generic_overloads_[qname].push_back(&f);
+      decl_scope_[&f] = scope;
+      return true;
+    }
+    if (f.is_const_fn && local_owner.empty()) {
+      // Evaluated here, at compile time, from its source.
+      const_fns_[qual_in_source_mod(alias, f.export_block, f.ns_prefix, f.name, imp.block)] = &f;
+      decl_scope_[&f] = scope;
       return true;
     }
     sem_fn sf;
@@ -803,6 +864,13 @@ bool analyzer::load_source_module_import(const import_decl &imp) {
     sf.is_unsafe = f.is_unsafe;
     sf.export_abi = f.export_abi;
     sf.body = nullptr;
+    if (f.is_pure && local_owner.empty()) {
+      // A `const fn` may call it: its body is checked here to run at compile time, and the
+      // module's own object still defines it.
+      sf.body = &f.body;
+      sf.check_extern_body = true;
+      sf.src_scope = scope;
+    }
     if (local_owner.empty()) {
       sf.source_name = qual_in_source_mod(alias, f.export_block, f.ns_prefix, f.name, imp.block);
       sf.elf_symbol = make_fn_elf_sym(mast.module_name, f.export_block, f.ns_prefix, "", f.name);

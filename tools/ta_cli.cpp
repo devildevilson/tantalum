@@ -948,7 +948,11 @@ int cmd_inspect_taexp(const std::vector<uint8_t> &bytes) {
                           << (t.variants[k].is_composite ? " (composite)" : "") << "\n";
             }
         } else if (t.kind == TA_TYPE_KIND_CLASS) {
-            std::cout << "Class " << pool_sv(view.strings, t.name_str) << " (size=" << t.size << ")\n";
+            std::cout << "Class " << pool_sv(view.strings, t.name_str) << " (size=" << t.size << ")";
+            for (uint32_t k = 0; k < t.impl_iface_count; ++k) {
+                std::cout << (k ? ", " : " : ") << pool_sv(view.strings, view.ifaces[t.impl_ifaces[k]].name_str);
+            }
+            std::cout << "\n";
             for (uint32_t k = 0; k < t.field_count; ++k) {
                 const auto &f = t.fields[k];
                 std::cout << "  " << pool_sv(view.strings, f.name_str) << " : tid=" << f.type_id << " @" << f.offset;
@@ -963,7 +967,8 @@ int cmd_inspect_taexp(const std::vector<uint8_t> &bytes) {
         for (uint32_t i = 0; i < view.header.fn_count; ++i) {
             std::cout << "  [" << i << "] " << pool_sv(view.strings, view.fns[i].name_str)
                       << " (params=" << view.fns[i].param_count
-                      << ", ret_tid=" << view.fns[i].ret_type_id << ")\n";
+                      << ", ret_tid=" << view.fns[i].ret_type_id << ")"
+                      << ((view.fns[i].flags & TA_FN_FLAG_METHOD) ? " method" : "") << "\n";
         }
     }
     if (view.header.pub_error_count > 0) {
@@ -1456,7 +1461,7 @@ int cmd_compile(int argc, char **argv) {
                 return 1;
             }
             std::string msrc(reinterpret_cast<const char *>(raw.data()), raw.size());
-            opts.source_modules.push_back({std::move(mname), std::move(msrc)});
+            opts.source_modules.push_back({std::move(mname), std::move(msrc), fpath});
         }
         else if (!arg.starts_with("-")) in_paths.emplace_back(arg);
         else {
@@ -1576,8 +1581,9 @@ int cmd_test(int argc, char **argv) {
                 std::cerr << "error: cannot read --import-mod file\n";
                 return 1;
             }
-            opts.source_modules.push_back(
-                {spec.substr(0, eq), std::string(reinterpret_cast<const char *>(raw.data()), raw.size())});
+            opts.source_modules.push_back({spec.substr(0, eq),
+                                           std::string(reinterpret_cast<const char *>(raw.data()), raw.size()),
+                                           spec.substr(eq + 1)});
         }
         else if (!arg.starts_with("-")) in_paths.emplace_back(arg);
         else {

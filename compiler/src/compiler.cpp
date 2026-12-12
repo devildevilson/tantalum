@@ -76,7 +76,9 @@ bool load_source_module_from_dir(const std::filesystem::path &dir,
       return false;
     }
     std::string msrc(reinterpret_cast<const char *>(raw.data()), raw.size());
-    auto mlex = lex_source(msrc);
+    // Each file's positions name it: file ids count the module's files.
+    const uint32_t fid = first ? 0u : static_cast<uint32_t>(out_mod.source_files.size());
+    auto mlex = lex_source(msrc, fid);
     if (!mlex.ok()) {
       out_err = "lex error in '" + fp.string() + "': " + mlex.error;
       return false;
@@ -89,8 +91,10 @@ bool load_source_module_from_dir(const std::filesystem::path &dir,
     if (first) {
       out_mod = std::move(mparsed.mod);
       if (out_mod.module_name == "main") out_mod.module_name = expected_name;
+      out_mod.source_files = {fp.string()};
       first = false;
     } else {
+      out_mod.source_files.push_back(fp.string());
       if (mparsed.mod.module_name != out_mod.module_name && mparsed.mod.module_name != "main") {
         out_err = "module name mismatch in '" + fp.string() + "': expected '" +
                   out_mod.module_name + "', got '" + mparsed.mod.module_name + "'";
@@ -172,6 +176,7 @@ compile_output compile_source(const std::string &source, const compile_options &
       out.error = "parse error in imported module '" + sm.mod_name + "': " + mparsed.error;
       return out;
     }
+    mparsed.mod.source_files = {sm.path.empty() ? sm.mod_name : sm.path};
     resolved_mods.push_back({sm.mod_name, std::move(mparsed.mod)});
   }
 

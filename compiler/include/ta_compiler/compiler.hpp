@@ -20,6 +20,7 @@ struct imported_export_input {
 struct imported_module_input {
   std::string mod_name;        // e.g. "helpers"
   std::string source;          // .ta source code
+  std::string path;            // where it was read from, for diagnostics (may be empty)
 };
 
 struct compile_options {

@@ -1,0 +1,52 @@
+// SPDX-FileCopyrightText: 2026 Tantalum Project Contributors
+// SPDX-License-Identifier: MPL-2.0
+//
+// A temporary passed where the callee may change it (a mutable receiver, `ref mut T`,
+// `runtime mut I`) lives to the end of its statement; its destructor runs once, after the call.
+
+module temp_mut_args
+
+static drops : mut i32 = 0
+
+interface sink {
+  mut fn put(x : i32) : i32
+}
+
+class acc : sink {
+  n : i32 = 0
+  mut fn put(x : i32) : i32 { n += x; return n }
+  mut fn slot() : ref mut i32 { return n }
+}
+
+class res : sink {
+  n : i32 = 0
+  dtor() { drops += 1 }
+  mut fn put(x : i32) : i32 { n += x; return n }
+}
+
+fn make() : acc { return {n := 5} }
+fn make_res() : res { return {n := 5} }
+fn bump(a : ref mut acc) : i32 { return a.put(2) }
+fn bump_res(a : ref mut res) : i32 { return a.put(2) }
+fn pick(a : ref mut acc) : ref mut i32 { return a.n }
+fn feed(s : runtime mut sink) : i32 { return s.put(3) }
+
+test "temporaries for mutable operands" {
+  assert(make().put(1) == 6)
+  assert(bump(make()) == 7)
+  assert(feed(make()) == 8)
+  assert(feed(acc{n := 1}) == 4)
+  // a borrow of the temporary used within its statement
+  assert(pick(make()) == 5)
+  assert(make().slot() == 5)
+}
+
+test "a temporary with a destructor is dropped once" {
+  d0 := drops
+  assert(bump_res(make_res()) == 7)
+  assert(drops == d0 + 1)
+  assert(feed(make_res()) + bump_res(make_res()) == 15)
+  assert(drops == d0 + 3)
+  assert(make_res().put(1) == 6)
+  assert(drops == d0 + 4)
+}
