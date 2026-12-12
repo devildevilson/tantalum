@@ -131,6 +131,7 @@ compile_output llvm_emitter::emit() {
     LLVMInitializeX86Target();
     LLVMInitializeX86TargetMC();
     LLVMInitializeX86AsmPrinter();
+    LLVMInitializeX86AsmParser(); // inline asm of `ta::syscall`
     targets_inited = true;
   }
 

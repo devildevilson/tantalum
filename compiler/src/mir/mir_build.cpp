@@ -2672,6 +2672,20 @@ private:
       case expr_builtin_op::destroy_op:
         lower_placement(e, ei, dst);
         return true;
+      case expr_builtin_op::syscall_op: {
+        terminator t;
+        t.kind = terminator_kind::call;
+        t.ck = callee_kind::intrinsic;
+        t.fn = static_cast<uint32_t>(intrinsic_id::syscall);
+        for (const auto &a : e->elems) t.args.push_back(fixed_value(a.get(), info(a.get()).type_id));
+        t.dest = dst;
+        t.loc = e->loc;
+        block_id next = new_block();
+        t.target = next;
+        terminate(std::move(t));
+        cur_ = next;
+        return true;
+      }
       case expr_builtin_op::link_id_slot: {
         rvalue rv;
         rv.kind = rvalue_kind::link_id;

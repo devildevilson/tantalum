@@ -270,7 +270,8 @@ enum class expr_builtin_op {
   view_as_op,
   view_as_mut_op,
   error_str_op,
-  error_owner_op
+  error_owner_op,
+  syscall_op          // ta::syscall(n, args...) -> i64 (unsafe, linux-x86_64)
 };
 
 struct lambda_cap_init {

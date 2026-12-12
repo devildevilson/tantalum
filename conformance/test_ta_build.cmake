@@ -4,7 +4,7 @@
 set(out "${WORK}/example output")
 execute_process(COMMAND "${TA}" build --out "${out}"
                 WORKING_DIRECTORY "${PROJECT}" COMMAND_ERROR_IS_FATAL ANY)
-execute_process(COMMAND "${TA}" build --file "${PROJECT}/build.tavl" -p release -j8 --out "${out}" hello
+execute_process(COMMAND "${TA}" build --file "${PROJECT}/build.cfg" -p release -j8 --out "${out}" hello
                 COMMAND_ERROR_IS_FATAL ANY)
 foreach(profile debug release)
   set(executable "${out}/${profile}/bin/linux-x86_64-v1/hello")
@@ -19,7 +19,7 @@ endif()
 
 set(config_project "${WORK}/config only")
 file(MAKE_DIRECTORY "${config_project}")
-configure_file("${PROJECT}/build.tavl" "${config_project}/build.cfg" COPYONLY)
+configure_file("${PROJECT}/build.cfg" "${config_project}/build.cfg" COPYONLY)
 configure_file("${PROJECT}/main.ta" "${config_project}/main.ta" COPYONLY)
 execute_process(COMMAND "${TA}" build -j8
                 WORKING_DIRECTORY "${config_project}" COMMAND_ERROR_IS_FATAL ANY)
@@ -28,8 +28,8 @@ execute_process(COMMAND "${config_project}/out/debug/bin/linux-x86_64-v1/hello"
 
 set(ambiguous_project "${WORK}/ambiguous project")
 file(MAKE_DIRECTORY "${ambiguous_project}")
-configure_file("${PROJECT}/build.tavl" "${ambiguous_project}/build.cfg" COPYONLY)
-configure_file("${PROJECT}/build.tavl" "${ambiguous_project}/build.tavl" COPYONLY)
+configure_file("${PROJECT}/build.cfg" "${ambiguous_project}/build.cfg" COPYONLY)
+configure_file("${PROJECT}/build.cfg" "${ambiguous_project}/build.tavl" COPYONLY)
 execute_process(COMMAND "${TA}" build WORKING_DIRECTORY "${ambiguous_project}"
                 RESULT_VARIABLE status ERROR_VARIABLE stderr)
 if(NOT status STREQUAL "1" OR NOT stderr MATCHES "both build.cfg and build.tavl exist")
@@ -153,11 +153,39 @@ if(NOT status STREQUAL "1" OR NOT stderr MATCHES "duplicate.cfg:6:1: error: dupl
   message(FATAL_ERROR "expected both declaration positions, got exit ${status}, stderr [${stderr}]")
 endif()
 
-execute_process(COMMAND "${TA}" build --file "${PROJECT}/build.tavl" --profile missing --out "${out}"
+execute_process(COMMAND "${TA}" build --file "${PROJECT}/build.cfg" --profile missing --out "${out}"
                 RESULT_VARIABLE status ERROR_VARIABLE stderr)
 if(NOT status STREQUAL "1" OR NOT stderr MATCHES "unknown profile: missing")
   message(FATAL_ERROR "expected unknown profile rejection, got exit ${status}, stderr [${stderr}]")
 endif()
+
+set(legacy "${WORK}/legacy")
+file(MAKE_DIRECTORY "${legacy}")
+file(WRITE "${legacy}/main.ta" "fn main(args : view(view(u8))) : variant(i32, error) { return 0 }\n")
+file(WRITE "${legacy}/main.cfg" [=[
+build_format = 1
+project = legacy
+profile = debug
+target = app
+kind = exe
+main = main.ta
+]=])
+file(WRITE "${legacy}/copy.cfg" [=[
+build_format = 1
+project = legacy
+copy = [{ from = main.ta, to = main.ta }]
+profile = debug
+target = app
+kind = exe
+sources = [main.ta]
+]=])
+foreach(manifest main copy)
+  execute_process(COMMAND "${TA}" build --file "${legacy}/${manifest}.cfg" --out "${legacy}/out"
+                  RESULT_VARIABLE status ERROR_VARIABLE stderr)
+  if(NOT status STREQUAL "1" OR NOT stderr MATCHES "unsupported key [a-z.]*\\.${manifest}")
+    message(FATAL_ERROR "expected the non-standard field '${manifest}' to be rejected, got exit ${status}, stderr [${stderr}]")
+  endif()
+endforeach()
 
 set(workspace "${WORK}/workspace")
 file(MAKE_DIRECTORY "${workspace}/libs/codec")

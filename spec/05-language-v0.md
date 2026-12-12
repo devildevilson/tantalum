@@ -85,6 +85,7 @@ fn hypot_sq(x : coord, y : coord) : coord {
   2. `<root>/<family>/<name>/*.ta` — многофайловый исходный модуль (файлы объединяются в отсортированном порядке с проверкой совпадения имени `module`).
   3. `<root>/<family>/<name>.ta` — однофайловый исходный модуль.
   *(Устаревшие формы `import lib::v1 as a` и `import mod foo as a` сохранены для обратной совместимости.)*
+  Референсный `ta build` выбирает входы для логического имени и экспорт-блока по [своим правилам привязки импортов](../tools/spec/ta-build-v0.md#62-выбор-контракта-импорта).
 - **Многофайловые модули:** `ta compile a.ta b.ta -o out.taobj` и `ta test a.ta b.ta` объединяют несколько `.ta`-файлов одного модуля (с поддержкой взаимных forward-деклараций и `impl`).
 - **Роль `export` и правила `abi(...)` по умолчанию:**
   - На границе **библиотека ↔ библиотека** `export` генерирует бинарный `.taexp`; на границе **код ↔ код** ведёт себя как `namespace`.
@@ -222,7 +223,7 @@ unsafe fn to_bits(x : f32) : u32 {
   - Лямбды `fn [captures](params) : R { ... }` и `pure fn [captures](...) : R { ... }` поддерживают first-class захваты: `[x]`, `[mut x]`, `[move x]`, `[&x]`, `[n := expr]`, `[=]`, `[&]`; `runtime fn(P...) : R` / `unique|shared runtime fn(P...) : R` дают динамический полиморфизм коллбэков.
 - **`pure fn`:** разрешает менять локальные параметры `mut T` и статически запрещает изменяемый получатель метода, `view(mut T)`, `ref mut T`, `runtime mut I`, `pointer`, `mut static`, `unsafe`, аллокации и вызовы не-`pure` функций. Помечается `TA_FN_FLAG_PURE` в `.taexp` и атрибутами `memory(none|read) nosync nofree` в LLVM IR.
 - **`unsafe`-мир (`unsafe fn`, `unsafe { ... }`, `union`, `fn_ptr`):**
-  - Вне `unsafe` запрещены вызовы `unsafe fn`, чтение/запись полей `union` и косвенный вызов `fn_ptr`. Блок `unsafe` запрещён внутри `pure fn`.
+  - Вне `unsafe` запрещены вызовы `unsafe fn`, чтение/запись полей `union`, косвенный вызов `fn_ptr` и `ta::syscall`. Блок `unsafe` запрещён внутри `pure fn`.
   - `union` не допускает полей с деструкторами; все поля лежат по смещению `0`.
   - `fn_ptr(P...) : R` — тонкий 8-байтный указатель для вызова свободной функции с соглашением `abi(C)`. Поддерживает `null`, `==`/`!=` и присваивание из имени подходящей функции `abi(C)`. В экспортных блоках допускается только с профилем `abi(C)`. Для вызываемых значений Tantalum используются функторы, замыкания и `runtime fn`.
 
@@ -305,7 +306,9 @@ const fn choose_int(wide : bool) : type {
 - **Встроенное пространство имён `ta::*`:**
   - Типы и память: `ta::sizeof`, `ta::alignof`, `ta::typeof`, `ta::tuple(obj|T)`, `ta::unsafe_view(T, ptr, len)`, `ta::unsafe_view_mut(T, ptr, len)`, `ta::construct(T, buf, init)`, `ta::destroy(T, buf)`, `ta::view_as(T, buf)`, `ta::view_as_mut(T, buf)`.
   - Перечисления и ошибки: `ta::enum_name`, `ta::enum_from_name`, `ta::error_str`, `ta::error_owner`.
+  - Система: `ta::syscall(n, a1, ..., a6) : i64` — системный вызов Linux x86-64 в обход сервисов. Доступен только в `unsafe` и не вычисляется при компиляции. Номер и аргументы — целые не шире 64 бит (расширяются до 64 бит по знаковости типа) или `pointer`. Результат возвращается как есть: при ошибке это отрицательный `errno`, повтор после `EINTR` — забота вызывающего.
   - Компилятор, сборка и линковщик: `ta::build` (TAVL-конфигурация из `--define-file` / `--define` с `ta::build.target`), `ta::compile_error`, `ta::static_assert`, `ta::file`, `ta::line`, `ta::fn_name`, `ta::module_name`, `ta::link_id("domain", "key") : u64`, `ta::link_count("domain") : u64`.
+    Референсный инструмент формирует поля кортежа по [правилам передачи параметров сборки](../tools/spec/ta-build-v0.md#32-кортеж-tabuild).
 
 ---
 
@@ -346,7 +349,7 @@ fn load_first(v : view(i32), log : ref mut i32) : variant(i32, error) {
 
 ## 10. Запланированные направления после v0
 
-- **Система сборки (`build.tavl` / `ta build`)** и каноническая раскладка пакетов `.tapkg`.
+- **Реализация проектной сборки** по [спецификации манифеста и `build.lock`](../tools/spec/ta-build-v0.md).
 - **Стандартная библиотека (`stdlib/`):** базовые аллокаторы, контейнеры (`vec`, `string`, `hash_map`), локаль-независимое форматирование/парсинг чисел, `print` и расширенный `assert(cond, fmt, ...)`.
 - **Обобщённый `with` и `runtime_context`** (передача контекста, сервисов и безопасная замена `thread_local` поверх автономного загрузчика).
 - **Compile-time теги (`tag` / атрибуты)** с опциональной эмиссией в `.ta.meta`.

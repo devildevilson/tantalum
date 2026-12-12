@@ -287,7 +287,8 @@ private:
       }
       case rvalue_kind::intrinsic: {
         const auto id = static_cast<intrinsic_id>(rv.aux);
-        if (id == intrinsic_id::make_unique || id == intrinsic_id::make_shared || id == intrinsic_id::swap) {
+        if (id == intrinsic_id::make_unique || id == intrinsic_id::make_shared || id == intrinsic_id::swap ||
+            id == intrinsic_id::syscall) {
           return fail(err, "intrinsic " + std::to_string(rv.aux) + " is not an rvalue");
         }
         if (id != intrinsic_id::shared_clone && id != intrinsic_id::strong_count) return check_view_intrinsic(id, rv, err);
@@ -526,6 +527,17 @@ private:
             if (sema_.types[place_type(b_, sema_, t.dest)].kind != sem_type_kind::unit) return fail(err, "swap: destination");
             return true;
           }
+          if (id == intrinsic_id::syscall) {
+            if (t.args.empty() || t.args.size() > 7) return fail(err, "syscall: argument count");
+            for (const auto &a : t.args) {
+              const auto k = sema_.types[operand_type(b_, sema_, a)].kind;
+              if (!(is_int_type(k) && k != sem_type_kind::i128 && k != sem_type_kind::u128) && k != sem_type_kind::pointer) {
+                return fail(err, "syscall: argument type");
+              }
+            }
+            if (sema_.types[place_type(b_, sema_, t.dest)].kind != sem_type_kind::i64) return fail(err, "syscall: destination");
+            return true;
+          }
           if (id != intrinsic_id::make_unique && id != intrinsic_id::make_shared) {
             return fail(err, "intrinsic " + std::to_string(t.fn) + " is not a call");
           }
@@ -609,6 +621,7 @@ const char *intrinsic_name(intrinsic_id id) {
     case intrinsic_id::error_str: return "error_str";
     case intrinsic_id::error_owner: return "error_owner";
     case intrinsic_id::swap: return "swap";
+    case intrinsic_id::syscall: return "syscall";
   }
   return "?";
 }

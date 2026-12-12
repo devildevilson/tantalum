@@ -389,7 +389,7 @@ if(TA_BUILD_TOOLS)
           $<TARGET_OBJECTS:c_abi_provider_obj>
       )
 
-      foreach(case launch outcomes)
+      foreach(case launch outcomes syscall)
         add_test(
           NAME conformance_taexe_${case}
           COMMAND ${CMAKE_COMMAND}

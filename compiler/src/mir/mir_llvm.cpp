@@ -808,6 +808,41 @@ bool llvm_emitter::emit_mir_body(const sem_fn &sf, const mir::body &b) {
         LLVMBuildBr(bld(), bbs[t.target]);
         return true;
       }
+      if (id == intrinsic_id::syscall) {
+        // Linux x86-64: number in rax, arguments in rdi, rsi, rdx, r10, r8, r9; the kernel
+        // clobbers rcx and r11. The call may read and write any memory it is given.
+        static const char *const regs[] = {"{rax}", "{rdi}", "{rsi}", "{rdx}", "{r10}", "{r8}", "{r9}"};
+        LLVMTypeRef i64 = LLVMInt64TypeInContext(em.ctx_);
+        std::vector<LLVMValueRef> args;
+        std::vector<LLVMTypeRef> types;
+        std::string constraints = "={rax}";
+        for (size_t i = 0; i < t.args.size(); ++i) {
+          bool ok = true;
+          LLVMValueRef v = value(t.args[i], ok);
+          if (!ok) return false;
+          const sem_type_kind k = value_kind(operand_type(b, em.sema_, t.args[i]));
+          if (k == sem_type_kind::pointer) {
+            v = LLVMBuildPtrToInt(bld(), v, i64, "");
+          } else if (LLVMGetIntTypeWidth(LLVMTypeOf(v)) < 64) {
+            v = is_signed_int(k) ? LLVMBuildSExt(bld(), v, i64, "") : LLVMBuildZExt(bld(), v, i64, "");
+          }
+          args.push_back(v);
+          types.push_back(i64);
+          constraints += ",";
+          constraints += regs[i];
+        }
+        constraints += ",~{rcx},~{r11},~{memory}";
+        LLVMTypeRef fty = LLVMFunctionType(i64, types.data(), static_cast<unsigned>(types.size()), 0);
+        static const char asm_text[] = "syscall";
+        LLVMValueRef fn = LLVMGetInlineAsm(fty, asm_text, sizeof(asm_text) - 1, constraints.data(), constraints.size(), 1, 0,
+                                           LLVMInlineAsmDialectATT, 0);
+        LLVMValueRef r = LLVMBuildCall2(bld(), fty, fn, args.data(), static_cast<unsigned>(args.size()), "");
+        LLVMValueRef dp = place_ptr(t.dest);
+        if (!dp) return false;
+        LLVMBuildStore(bld(), r, dp);
+        LLVMBuildBr(bld(), bbs[t.target]);
+        return true;
+      }
       if (id != intrinsic_id::make_unique && id != intrinsic_id::make_shared) return fail("intrinsic call");
       const uint32_t et = t.type_args[0];
       const bool with = t.type_args[1] != 0;

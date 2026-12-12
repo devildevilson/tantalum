@@ -32,11 +32,6 @@ using namespace build;
 constexpr char target_triplet[] = "linux-x86_64-v1";
 constexpr char driver[] = "/proc/self/exe";
 
-fs::path input_file(fs::path path) {
-    if (!fs::is_regular_file(path)) throw std::runtime_error("input is not a regular file: " + path.string());
-    return path;
-}
-
 fs::path copy_destination(const std::string &name) {
     const fs::path path(name);
     if (path.is_absolute() || !path.has_filename() || path.filename() == "." ||
@@ -351,12 +346,8 @@ void read_targets(std::vector<Target> &targets, const Project &project, const Co
         } else if (target.group) {
             check_keys(config, {"kind", "enabled", "members"}, where);
         } else if (target.executable) {
-            check_keys(config, {"kind", "enabled", "main", "entry", "sources", "source_lists", "generated_sources",
+            check_keys(config, {"kind", "enabled", "entry", "sources", "source_lists", "generated_sources",
                                 "deps", "runtime_deps", "output_name", "opt", "debug_info", "lto", "set", "prebuild", "postbuild"}, where);
-            if (const auto *main = find_field(config, "main")) {
-                target.sources.push_back({manifest.parent_path() / require_string(main, where + ".main"),
-                                          manifest, main->position});
-            }
             if (const auto *entry = find_field(config, "entry")) {
                 target.entry = require_string(entry, where + ".entry");
             }
@@ -1399,7 +1390,7 @@ void load_project(std::deque<Project> &projects, std::set<fs::path> &ancestors, 
             throw ConfigError(format ? format->position : document.position, "expected build_format = 1");
         }
         check_keys(document, {"build_format", "project", "default_profile", "profiles", "targets", "subprojects",
-                              "copy", "params", "deps", "providers", "seal", "override"}, "build");
+                              "params", "deps", "providers", "seal", "override"}, "build");
         require_string(find_field(document, "project"), "project");
         for (const auto *field : {"providers", "seal", "override"}) {
             if (const auto *value = find_field(document, field); value && (!value->fields.empty() || !value->elems.empty())) {
@@ -1529,7 +1520,6 @@ void build_project(const fs::path &manifest, const fs::path &out, std::string pr
     if (selected.empty()) throw ConfigError(document.position, "no enabled root build targets");
     const auto roots = expand_groups(targets, selected);
     const auto graph = collect_graph(targets, roots);
-    std::vector<Copy> copies;
     std::set<fs::path> outputs;
     const auto publish = [&](const Target &target, const fs::path &path) {
         if (!outputs.insert(path).second) {
@@ -1552,20 +1542,6 @@ void build_project(const fs::path &manifest, const fs::path &out, std::string pr
     }
     configure_parameters(targets, roots, graph, project, overrides);
 
-    if (const auto *steps = find_field(document, "copy")) {
-        if (steps->kind != tavl_kind::array_v) throw std::runtime_error("copy must be an array");
-        for (const auto &step : steps->elems) {
-            check_keys(step, {"from", "to"}, "copy entry");
-            Copy copy{
-                input_file(root / require_string(find_field(step, "from"), "copy.from")),
-                copy_destination(require_string(find_field(step, "to"), "copy.to"))
-            };
-            if (!outputs.insert(copy.output).second) {
-                throw std::runtime_error("multiple outputs for " + copy.output.generic_string());
-            }
-            copies.push_back(std::move(copy));
-        }
-    }
     const auto destination = fs::absolute(out.empty() ? root / "out" : out) / profile;
     fs::create_directories(destination);
     ScratchDir scratch("build", destination);
@@ -1581,11 +1557,6 @@ void build_project(const fs::path &manifest, const fs::path &out, std::string pr
     }
 
     run_actions(actions, jobs, manifest, scratch.path, profile);
-    for (const auto &copy : copies) {
-        const auto staged = staging / copy.output;
-        fs::create_directories(staged.parent_path());
-        fs::copy_file(copy.source, staged);
-    }
     // Prepare destinations before publishing completed files from the same filesystem.
     for (const auto &output : outputs) {
         const auto path = destination / output;

@@ -3,7 +3,7 @@
 
 foreach(jobs 1 2)
   set(out "${WORK}/jobs-${jobs}")
-  execute_process(COMMAND "${TA}" build --file "${PROJECT}/build.tavl" --out "${out}" -j "${jobs}"
+  execute_process(COMMAND "${TA}" build --file "${PROJECT}/build.cfg" --out "${out}" -j "${jobs}"
                   COMMAND_ERROR_IS_FATAL ANY)
   set(profile "${out}/release")
   set(bin "${profile}/bin/linux-x86_64-v1")

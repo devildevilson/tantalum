@@ -2403,6 +2403,39 @@ expr_info analyzer::check_expr(const expr *e, uint32_t expected_tid) {
         return record_expr(e, ei);
       }
 
+      // 2c1. Raw Linux system call: `ta::syscall(n, a1, ..., a6) : i64` returns the kernel's
+      // result as is (a negated errno on failure). Arguments are integers of at most 64 bits
+      // or pointers, widened to 64 bits by their signedness.
+      if (cname == "ta::syscall") {
+        if (unsafe_depth_ == 0) {
+          fail(e->loc, "ta::syscall requires an 'unsafe' block or 'unsafe fn'");
+          return ei;
+        }
+        if (cur_fn_is_pure_) {
+          fail(e->loc, "ta::syscall is not allowed inside a 'pure fn'");
+          return ei;
+        }
+        if (e->elems.empty() || e->elems.size() > 7) {
+          fail(e->loc, "ta::syscall(n, args...) expects a call number and at most 6 arguments");
+          return ei;
+        }
+        for (size_t i = 0; i < e->elems.size(); ++i) {
+          expr_info ai = check_expr(e->elems[i].get(), tid_i64_);
+          if (!ok()) return ei;
+          const auto k = res_.types[ai.type_id].kind;
+          const bool word = (is_int_type(k) && k != sem_type_kind::i128 && k != sem_type_kind::u128) ||
+                            (i > 0 && k == sem_type_kind::pointer);
+          if (!word) {
+            fail(e->elems[i]->loc, i == 0 ? "ta::syscall number must be an integer"
+                                          : "ta::syscall argument must be an integer of at most 64 bits or a pointer");
+            return ei;
+          }
+        }
+        ei.type_id = tid_i64_;
+        ei.builtin = expr_builtin_op::syscall_op;
+        return record_expr(e, ei);
+      }
+
       // 2c2. Built-in `ta::tuple(obj)` — converts class instance to named tuple of its fields
       if (cname == "ta::tuple") {
         if (e->elems.size() != 1) {

@@ -24,7 +24,7 @@ tavl_path_kind path_field(std::span<const std::string_view> fields) {
     if (name == "sources" || name == "source_lists" || name == "inputs" || name == "outputs") {
         return tavl_path_kind::array;
     }
-    if (name == "main" || name == "path" || name == "from" ||
+    if (name == "path" || name == "from" ||
         name == "to" || name == "into" || name == "publish" || name == "output") {
         return tavl_path_kind::scalar;
     }

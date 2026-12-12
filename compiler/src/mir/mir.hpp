@@ -195,6 +195,9 @@ enum class intrinsic_id : uint32_t {
   // call: args = two places of type_args[0], passed by address; exchanges their values bitwise
   // (the built-in `swap` of a type without a user `swap`). The destination is a unit temporary.
   swap,
+  // call: args = the call number and up to six arguments (integers of at most 64 bits or
+  // pointers); a raw Linux x86-64 system call. The destination is an i64: the kernel's result.
+  syscall,
 };
 
 const char *intrinsic_name(intrinsic_id id);
