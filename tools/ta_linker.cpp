@@ -6,6 +6,7 @@
 #include "ta_linker.hpp"
 #include "ta_exe_start.hpp"
 #include "ta_packer.hpp"
+#include "ta_process.hpp"
 
 #include "ta/format_v0.h"
 #include "ta_runtime/crypto.h"
@@ -16,8 +17,6 @@
 
 #include <elf.h>
 #include <sodium.h>
-#include <spawn.h>
-#include <sys/wait.h>
 
 #include <algorithm>
 #include <charconv>
@@ -27,6 +26,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <tuple>
 #include <map>
 #include <set>
 #include <sstream>
@@ -34,8 +34,6 @@
 #include <string_view>
 #include <unistd.h>
 #include <vector>
-
-extern char **environ;
 
 namespace ta_tools {
 
@@ -109,39 +107,6 @@ bool is_safe_elf_sym(const std::string &s) {
         return false;
     }
     return true;
-}
-
-fs::path make_scratch_dir(const char *tag, const fs::path &parent = fs::temp_directory_path()) {
-    fs::path tmpl_path = parent / ("ta_" + std::string(tag) + "_XXXXXX");
-    std::string tmpl = tmpl_path.string();
-    std::vector<char> buf(tmpl.begin(), tmpl.end());
-    buf.push_back('\0');
-    char *res = ::mkdtemp(buf.data());
-    if (!res) {
-        std::cerr << "error: mkdtemp failed for scratch directory\n";
-        return {};
-    }
-    return fs::path(res);
-}
-
-int run_exec(const std::vector<std::string> &args) {
-    if (args.empty()) return -1;
-    std::vector<char *> argv;
-    argv.reserve(args.size() + 1);
-    for (const auto &a : args) {
-        argv.push_back(const_cast<char *>(a.c_str()));
-    }
-    argv.push_back(nullptr);
-
-    pid_t pid = 0;
-    int rc = ::posix_spawnp(&pid, argv[0], nullptr, nullptr, argv.data(), environ);
-    if (rc != 0) return -1;
-    int status = 0;
-    while (::waitpid(pid, &status, 0) < 0) {
-        if (errno != EINTR) return -1;
-    }
-    if (WIFEXITED(status)) return WEXITSTATUS(status);
-    return -1;
 }
 
 bool find_elf_section_addr_size(const std::vector<uint8_t> &elf_bytes,
@@ -361,115 +326,62 @@ bool write_exe_start(const fs::path &path, const std::vector<OwnedLinkIdReq> &er
     return static_cast<bool>(out);
 }
 
-int cmd_link_exe(int argc, char **argv) {
-    std::string input, output;
-    for (int i = 3; i < argc; ++i) {
-        const std::string_view arg = argv[i];
-        if (arg == "--in" && input.empty() && i + 1 < argc) input = argv[++i];
-        else if (arg == "--out" && output.empty() && i + 1 < argc) output = argv[++i];
-        else {
-            std::cerr << "error: unexpected or repeated argument in link --exe: " << arg << '\n';
-            return 1;
+bool prepare_executable(std::vector<LoadedObj> &objects, const std::string &id,
+                        std::vector<OwnedLinkIdReq> &errors) {
+    LoadedObj *entry = nullptr;
+    for (auto &object : objects) {
+        uint64_t address = 0, size = 0;
+        if (object.target_triplet != "linux-x86_64-v1") {
+            std::cerr << "error: link --exe requires linux-x86_64-v1 inputs\n";
+            return false;
+        }
+        if (elf_find_symbol_rva(object.raw, TA_EXE_ENTRY_V0, address)) {
+            if (entry || object.kind != TA_OBJ_KIND_TAOBJ) {
+                std::cerr << "error: link --exe requires exactly one entry defined by a .taobj\n";
+                return false;
+            }
+            entry = &object;
+        }
+        if (find_elf_section_addr_size(object.raw, TA_SEC_RT_HOOKS, address, size) ||
+            find_elf_section_addr_size(object.raw, TA_SEC_IMPORT_SLOTS, address, size)) {
+            std::cerr << "error: link --exe cannot link inputs with runtime import slots or hooks\n";
+            return false;
+        }
+
+        const size_t previous_errors = errors.size();
+        for (const auto &request : object.link_ids) {
+            if (request.domain_key != "__ta_err_int" && request.domain_key != "__ta_err_own") continue;
+            if (request.is_domain_count || request.target_offset != 0 || request.entity_key.empty()) {
+                std::cerr << "error: invalid executable error slot request\n";
+                return false;
+            }
+            std::string error;
+            if (!elf_assign_error_slot(object.raw, request.target_sym, static_cast<uint32_t>(errors.size() + 1), error)) {
+                std::cerr << "error: " << error << '\n';
+                return false;
+            }
+            errors.push_back(request);
+        }
+        size = 0;
+        find_elf_section_addr_size(object.raw, TA_SEC_ERROR_SLOTS, address, size);
+        if (size != (errors.size() - previous_errors) * sizeof(uint32_t)) {
+            std::cerr << "error: executable error slots do not match the object metadata\n";
+            return false;
         }
     }
-    if (input.empty() || output.empty()) {
-        std::cerr << "error: link --exe requires one --in and an --out\n";
-        return 1;
-    }
-
-    LoadedObj obj;
-    if (!load_and_verify_obj(input, nullptr, obj)) return 1;
-    if (obj.kind != TA_OBJ_KIND_TAOBJ || obj.target_triplet != "linux-x86_64-v1") {
-        std::cerr << "error: link --exe requires a linux-x86_64-v1 .taobj\n";
-        return 1;
-    }
-    uint64_t address = 0, size = 0;
-    if (!elf_find_symbol_rva(obj.raw, TA_EXE_ENTRY_V0, address)) {
+    if (!entry) {
         std::cerr << "error: executable entry is missing; compile the main module with ta compile --exe\n";
-        return 1;
+        return false;
     }
-    if (!obj.imports.empty() || !obj.dep_libs.empty() ||
-        find_elf_section_addr_size(obj.raw, TA_SEC_RT_HOOKS, address, size) ||
-        find_elf_section_addr_size(obj.raw, TA_SEC_IMPORT_SLOTS, address, size)) {
-        std::cerr << "error: link --exe supports one object without runtime imports or hooks\n";
-        return 1;
-    }
-
-    // The compiler records each declared error as a request for a four-byte slot.
-    for (size_t index = 0; index < obj.link_ids.size(); ++index) {
-        const auto &entry = obj.link_ids[index];
-        if ((entry.domain_key != "__ta_err_int" && entry.domain_key != "__ta_err_own") ||
-            entry.is_domain_count || entry.target_offset != 0 || entry.entity_key.empty()) {
-            std::cerr << "error: link --exe supports only error slot requests\n";
-            return 1;
-        }
-        std::string error;
-        if (!elf_assign_error_slot(obj.raw, entry.target_sym, static_cast<uint32_t>(index + 1), error)) {
-            std::cerr << "error: " << error << '\n';
-            return 1;
+    if (!id.empty()) entry->id = id;
+    std::set<std::string> unique_ids;
+    for (const auto &object : objects) {
+        if (!unique_ids.insert(object.id).second) {
+            std::cerr << "error: duplicate executable link input id: " << object.id << '\n';
+            return false;
         }
     }
-    size = 0;
-    find_elf_section_addr_size(obj.raw, TA_SEC_ERROR_SLOTS, address, size);
-    if (size != obj.link_ids.size() * sizeof(uint32_t)) {
-        std::cerr << "error: executable error slots do not match the object metadata\n";
-        return 1;
-    }
-
-    std::error_code ec;
-    const auto destination = fs::absolute(output, ec);
-    if (ec) {
-        std::cerr << "error: cannot resolve executable output path: " << ec.message() << '\n';
-        return 1;
-    }
-    struct Scratch {
-        fs::path path;
-        ~Scratch() {
-            if (path.empty()) return;
-            std::error_code ignored;
-            fs::remove_all(path, ignored);
-        }
-    } scratch{make_scratch_dir("exe", destination.parent_path())};
-    if (scratch.path.empty()) return 1;
-
-    const auto source = scratch.path / "start.s";
-    const auto start = (scratch.path / "start.o").string();
-    const auto raw = (scratch.path / "raw.o").string();
-    const auto program = (scratch.path / "program.o").string();
-    const auto linked = (scratch.path / "executable").string();
-    if (!write_exe_start(source, obj.link_ids) || !write_bytes(raw, obj.raw.data(), obj.raw.size())) {
-        std::cerr << "error: cannot write executable link inputs\n";
-        return 1;
-    }
-    std::vector<std::string> objcopy{
-        "objcopy", "--remove-section=" TA_SEC_OBJ, "--remove-section=" TA_SEC_SIG,
-        "--remove-section=" TA_SEC_CONTRACT_PFX "*"
-    };
-    if (size != 0) {
-        objcopy.push_back("--set-section-flags=" TA_SEC_ERROR_SLOTS "=alloc,load,readonly,data,contents");
-    }
-    objcopy.push_back(raw);
-    objcopy.push_back(program);
-    if (run_exec(objcopy) != 0) {
-        std::cerr << "error: objcopy failed preparing executable input\n";
-        return 1;
-    }
-    if (run_exec({"as", "--64", "-o", start, source.string()}) != 0) {
-        std::cerr << "error: as failed assembling the executable bootstrap\n";
-        return 1;
-    }
-    if (run_exec({"ld", "-m", "elf_x86_64", "-static", "-no-pie", "-nostdlib", "--fatal-warnings",
-                  "-z", "noexecstack", "-z", "separate-code", "--build-id=none",
-                  "-e", "_start", "-o", linked, start, program}) != 0) {
-        std::cerr << "error: ld failed linking the executable\n";
-        return 1;
-    }
-    fs::rename(linked, destination, ec);
-    if (ec) {
-        std::cerr << "error: cannot publish executable: " << ec.message() << '\n';
-        return 1;
-    }
-    return 0;
+    return true;
 }
 
 } // namespace
@@ -932,7 +844,7 @@ int cmd_lib_pack(int argc, char **argv) {
  * ============================================================================ */
 
 int cmd_link(int argc, char **argv) {
-    if (argc > 2 && std::string_view(argv[2]) == "--exe") return cmd_link_exe(argc, argv);
+    const bool executable = argc > 2 && std::string_view(argv[2]) == "--exe";
 
     std::vector<std::string> inputs;
     std::string out_path, lib_id, sec_path, init_sym, fini_sym;
@@ -966,9 +878,18 @@ int cmd_link(int argc, char **argv) {
     std::string export_exp_path;
     /* (scope_id, alias) -> provider_name */
     std::map<std::pair<std::string, std::string>, std::string> explicit_binds;
+    std::map<std::tuple<std::string, std::string, std::string>, std::string> contract_binds;
+    std::map<std::string, std::string> import_maps;
 
-    for (int i = 2; i < argc; ++i) {
+    for (int i = executable ? 3 : 2; i < argc; ++i) {
         std::string_view arg = argv[i];
+        if (executable && (arg == "--version" || arg == "--export-name" || arg == "--export-exp" ||
+                           arg == "--export-from" || arg == "--abi" || arg == "--cc" ||
+                           arg == "--init" || arg == "--fini" || arg == "--sec" ||
+                           arg == "--no-embed-export")) {
+            std::cerr << "error: " << arg << " applies to library output\n";
+            return 1;
+        }
         if (arg == "--in" && i + 1 < argc) inputs.emplace_back(argv[++i]);
         else if (arg == "--in-lib" && i + 1 < argc) {
             strict_lib_indices.insert(inputs.size());
@@ -1059,14 +980,36 @@ int cmd_link(int argc, char **argv) {
             explicit_binds[{spec.substr(0, col), spec.substr(col + 1, eq - col - 1)}] =
                 spec.substr(eq + 1);
         }
+        else if (arg == "--bind-contract" && i + 1 < argc) {
+            const std::string spec = argv[++i];
+            const auto equals = spec.find('=');
+            const auto parts = split_char(spec.substr(0, equals), ':');
+            if (equals == std::string::npos || parts.size() != 3 ||
+                std::any_of(parts.begin(), parts.end(), [](const auto &part) { return part.empty(); }) ||
+                equals + 1 == spec.size() ||
+                !contract_binds.emplace(std::make_tuple(parts[0], parts[1], parts[2]), spec.substr(equals + 1)).second) {
+                std::cerr << "error: expected unique --bind-contract scope:module:block=provider\n";
+                return 1;
+            }
+        }
+        else if (arg == "--bind-import-map" && i + 1 < argc) {
+            const std::string spec = argv[++i];
+            const auto equals = spec.find('=');
+            if (equals == std::string::npos ||
+                !import_maps.emplace(spec.substr(0, equals), spec.substr(equals + 1)).second) {
+                std::cerr << "error: expected unique --bind-import-map scope=file\n";
+                return 1;
+            }
+        }
         else {
             std::cerr << "error: unexpected argument in link: " << arg << "\n";
             return 1;
         }
     }
 
-    if (inputs.empty() || out_path.empty() || lib_id.empty()) {
-        std::cerr << "error: link requires --in, --out, and --id\n";
+    if (inputs.empty() || out_path.empty() || (!executable && lib_id.empty())) {
+        std::cerr << (executable ? "error: link --exe requires --in and --out\n"
+                                 : "error: link requires --in, --out, and --id\n");
         return 1;
     }
 
@@ -1161,6 +1104,8 @@ int cmd_link(int argc, char **argv) {
         }
     }
     ta_trust_store_destroy(store);
+    std::vector<OwnedLinkIdReq> executable_errors;
+    if (executable && !prepare_executable(objs, lib_id, executable_errors)) return 1;
 
     /* Resolve --provider-exp declarations from .taexp contracts + loaded provider objects */
     for (const auto &ps : provider_exps) {
@@ -1215,6 +1160,28 @@ int cmd_link(int argc, char **argv) {
         ta_export_view_free(&eview);
     }
 
+    for (const auto &[scope, path] : import_maps) {
+        std::ifstream input(path);
+        if (!input) {
+            std::cerr << "error: cannot read import map " << path << '\n';
+            return 1;
+        }
+        for (std::string line; std::getline(input, line);) {
+            std::istringstream row(line);
+            std::string alias, module, block, extra;
+            if (!(row >> alias >> module >> block) || row >> extra) {
+                std::cerr << "error: invalid import map " << path << '\n';
+                return 1;
+            }
+            const auto binding = contract_binds.find({scope, module, block});
+            if (binding != contract_binds.end()) explicit_binds.try_emplace({scope, alias}, binding->second);
+        }
+        if (!input.eof() || input.bad()) {
+            std::cerr << "error: invalid import map " << path << '\n';
+            return 1;
+        }
+    }
+
     /* Compute transitive service bindings (parent --bind propagates to dep_libs unless overridden) */
     std::map<std::string, std::vector<std::string>> dep_graph;
     for (const auto &o : objs) {
@@ -1240,13 +1207,33 @@ int cmd_link(int argc, char **argv) {
     }
 
     /* Prepare rewritten scratch objects: rebind service imports & unique link-id targets */
-    fs::path scratch = make_scratch_dir("link");
+    std::error_code output_error;
+    const auto destination = executable ? fs::absolute(out_path, output_error) : fs::path{};
+    if (output_error) {
+        std::cerr << "error: cannot resolve executable output path: " << output_error.message() << '\n';
+        return 1;
+    }
+    ScratchDir temporary(executable ? "exe" : "link",
+                         executable ? destination.parent_path() : fs::temp_directory_path());
+    const auto &scratch = temporary.path;
     if (scratch.empty()) return 1;
-    std::string linked_so = (scratch / "linked.so").string();
-    std::vector<std::string> ld_args = {
-        "ld", "-shared", "-nostdlib", "-Bsymbolic", "-z", "norelro",
-        "--hash-style=sysv", "--build-id=none", "-o", linked_so
-    };
+    const auto linked_image = (scratch / "linked").string();
+    std::vector<std::string> ld_args;
+    if (executable) {
+        const auto source = scratch / "start.s";
+        const auto start = (scratch / "start.o").string();
+        if (!write_exe_start(source, executable_errors) ||
+            run_exec({"as", "--64", "-o", start, source.string()}) != 0) {
+            std::cerr << "error: cannot assemble the executable bootstrap\n";
+            return 1;
+        }
+        ld_args = {"ld", "-m", "elf_x86_64", "-static", "-no-pie", "-nostdlib", "--fatal-warnings",
+                   "-z", "noexecstack", "-z", "separate-code", "--build-id=none",
+                   "-e", "_start", "-o", linked_image, start};
+    } else {
+        ld_args = {"ld", "-shared", "-nostdlib", "-Bsymbolic", "-z", "norelro",
+                   "--hash-style=sysv", "--build-id=none", "-o", linked_image};
+    }
 
     struct PendingPatch {
         std::string domain_key;
@@ -1270,7 +1257,6 @@ int cmd_link(int argc, char **argv) {
         std::string raw_o = (scratch / ("raw_" + std::to_string(i) + ".o")).string();
         std::string rew_o = (scratch / ("rew_" + std::to_string(i) + ".o")).string();
         if (!write_bytes(raw_o, o.raw.data(), o.raw.size())) {
-            fs::remove_all(scratch);
             return 1;
         }
 
@@ -1278,41 +1264,40 @@ int cmd_link(int argc, char **argv) {
             "objcopy", "--remove-section=.ta.obj", "--remove-section=.ta.sig",
             "--remove-section=" TA_SEC_CONTRACT_PFX "*"
         };
+        uint64_t error_section_address = 0, error_section_size = 0;
+        if (executable && find_elf_section_addr_size(o.raw, TA_SEC_ERROR_SLOTS, error_section_address,
+                                                     error_section_size) && error_section_size != 0) {
+            oc_args.push_back("--set-section-flags=" TA_SEC_ERROR_SLOTS "=alloc,load,readonly,data,contents");
+        }
 
         /* Validate & rebind every service import of this object */
         for (const auto &imp : o.imports) {
             if (!is_safe_elf_sym(imp.local_sym)) {
-                fs::remove_all(scratch);
                 std::cerr << "error: invalid ELF symbol name in import: " << imp.local_sym << "\n";
                 return 1;
             }
             auto bit = effective_binds.find({o.id, imp.alias});
             if (bit == effective_binds.end()) {
-                fs::remove_all(scratch);
                 std::cerr << "error: unresolved static import '" << imp.alias
                           << "' for '" << o.id << "'\n";
                 return 1;
             }
             auto pit = providers.find(bit->second);
             if (pit == providers.end()) {
-                fs::remove_all(scratch);
                 std::cerr << "error: unknown provider '" << bit->second << "'\n";
                 return 1;
             }
             if (std::memcmp(pit->second.api_hash, imp.expected_api_hash, TA_HASH_SIZE) != 0) {
-                fs::remove_all(scratch);
                 std::cerr << "error: API hash mismatch binding '" << o.id << ":" << imp.alias
                           << "' to provider '" << bit->second << "'\n";
                 return 1;
             }
             auto fit = pit->second.fn_syms.find(imp.fn_idx);
             if (fit == pit->second.fn_syms.end()) {
-                fs::remove_all(scratch);
                 std::cerr << "error: provider '" << bit->second << "' missing fn_idx " << imp.fn_idx << "\n";
                 return 1;
             }
             if (!is_safe_elf_sym(fit->second)) {
-                fs::remove_all(scratch);
                 std::cerr << "error: invalid provider ELF symbol name: " << fit->second << "\n";
                 return 1;
             }
@@ -1324,7 +1309,6 @@ int cmd_link(int argc, char **argv) {
         std::map<std::string, std::string> renamed_lids;
         for (const auto &l : o.link_ids) {
             if (!is_safe_elf_sym(l.target_sym)) {
-                fs::remove_all(scratch);
                 std::cerr << "error: invalid ELF symbol name in link-id: " << l.target_sym << "\n";
                 return 1;
             }
@@ -1339,7 +1323,7 @@ int cmd_link(int argc, char **argv) {
                 usym = rit->second;
             }
             if (l.domain_key == "__ta_err_own" || l.domain_key == "__ta_err_int") {
-                pending_errors.push_back({l.domain_key == "__ta_err_own", l.entity_key, usym});
+                if (!executable) pending_errors.push_back({l.domain_key == "__ta_err_own", l.entity_key, usym});
                 continue;
             }
             if (!l.is_domain_count) {
@@ -1348,17 +1332,12 @@ int cmd_link(int argc, char **argv) {
             patches.push_back({l.domain_key, l.entity_key, usym, l.target_offset, l.is_domain_count});
         }
 
-        bool contribute_exports = false;
-        if (!export_from_ids.empty()) {
-            contribute_exports = export_from_ids.count(o.id) > 0;
-        } else {
-            contribute_exports = provider_obj_ids.count(o.id) == 0;
-        }
+        const bool contribute_exports = !executable &&
+            (!export_from_ids.empty() ? export_from_ids.contains(o.id) : !provider_obj_ids.contains(o.id));
         if (contribute_exports) {
             for (const auto &e : o.exports) {
                 if (e.block_name == export_name) {
                     if (export_fn_to_sym.count(e.export_fn_name)) {
-                        fs::remove_all(scratch);
                         std::cerr << "error: duplicate exported function in block '" << export_name
                                   << "': " << e.export_fn_name << "\n";
                         return 1;
@@ -1371,7 +1350,6 @@ int cmd_link(int argc, char **argv) {
         oc_args.push_back(raw_o);
         oc_args.push_back(rew_o);
         if (run_exec(oc_args) != 0) {
-            fs::remove_all(scratch);
             std::cerr << "error: objcopy rewrite failed for " << o.path << "\n";
             return 1;
         }
@@ -1381,7 +1359,7 @@ int cmd_link(int argc, char **argv) {
     /* RELRO layout: every slot section the loader patches and then seals read-only gets pages of
      * its own (page-aligned start, size rounded up to whole pages), so sealing it can never
      * leave it writable next to ordinary data or make ordinary data read-only. */
-    {
+    if (!executable) {
         std::string script;
         for (const char *sec : {TA_SEC_IMPORT_SLOTS, TA_SEC_ERROR_SLOTS, TA_SEC_RT_HOOKS}) {
             bool present = false;
@@ -1398,7 +1376,6 @@ int cmd_link(int argc, char **argv) {
             std::ofstream sfs(script_path);
             sfs << "SECTIONS\n{\n" << script << "}\nINSERT AFTER .data;\n";
             if (!sfs) {
-                fs::remove_all(scratch);
                 std::cerr << "error: cannot write linker script\n";
                 return 1;
             }
@@ -1408,19 +1385,16 @@ int cmd_link(int argc, char **argv) {
         }
     }
 
-    /* Link rewritten objects into a clean PIC ELF64 ET_DYN */
+    /* Link rewritten objects into the selected ELF image. */
     if (run_exec(ld_args) != 0) {
-        fs::remove_all(scratch);
-        std::cerr << "error: ld -shared failed\n";
+        std::cerr << "error: ld failed linking " << (executable ? "the executable" : "the dynamic library") << '\n';
         return 1;
     }
 
     std::vector<uint8_t> elf_bytes;
-    if (!read_bytes(linked_so, elf_bytes)) {
-        fs::remove_all(scratch);
+    if (!read_bytes(linked_image, elf_bytes)) {
         return 1;
     }
-    fs::remove_all(scratch);
 
     /* Assign dense 0..N-1 per link-time ID domain and patch u64 cells in ELF */
     std::map<std::pair<std::string, std::string>, uint64_t> assigned_ids;
@@ -1446,6 +1420,19 @@ int cmd_link(int argc, char **argv) {
             std::cerr << "error: " << patch_err << "\n";
             return 1;
         }
+    }
+
+    if (executable) {
+        if (!patches.empty() && !write_bytes(linked_image, elf_bytes.data(), elf_bytes.size())) {
+            std::cerr << "error: cannot write patched executable\n";
+            return 1;
+        }
+        fs::rename(linked_image, destination, output_error);
+        if (output_error) {
+            std::cerr << "error: cannot publish executable: " << output_error.message() << '\n';
+            return 1;
+        }
+        return 0;
     }
 
     /* Build unified TAEX (or load full typed --export-exp), .ta.manifest, .ta.bindings */

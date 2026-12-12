@@ -5,10 +5,13 @@ add_executable(ta
     ta_cli.cpp
     ta_packer.cpp
     ta_linker.cpp
+    ta_process.cpp
 )
 
 target_link_libraries(ta PRIVATE ta_runtime)
 if(TA_BUILD_COMPILER)
+  target_sources(ta PRIVATE ta_build.cpp ta_build_manifest.cpp)
+  target_include_directories(ta PRIVATE "${PROJECT_SOURCE_DIR}/compiler/src")
   target_link_libraries(ta PRIVATE ta_compiler)
   target_compile_definitions(ta PRIVATE TA_HAS_COMPILER=1)
 endif()

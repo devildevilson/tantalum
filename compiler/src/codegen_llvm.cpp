@@ -87,16 +87,18 @@ bool append_ta_sections(const std::vector<uint8_t> &in_elf,
 compile_output llvm_emitter::emit() {
   compile_output out;
   out.module_name = sema_.module_name;
+  out.imports = sema_.library_imports;
 
   const sem_fn *program_main = nullptr;
   if (opts_.emit_exe_entry) {
     for (const auto &fn : sema_.functions) {
-      if (fn.source_name != "main" || !fn.export_block.empty() || !fn.body ||
+      if (fn.source_name != opts_.exe_entry || !fn.owner_class.empty() ||
+          !fn.export_block.empty() || !fn.body ||
           fn.is_extern || fn.is_const_fn || fn.is_fn_thunk) {
         continue;
       }
       if (program_main) {
-        out.error = "error: --exe requires a single module-level main";
+        out.error = "error: --exe requires a single definition of '" + opts_.exe_entry + "'";
         return out;
       }
       program_main = &fn;
@@ -117,7 +119,8 @@ compile_output llvm_emitter::emit() {
              types[result.variant_alts[1]].kind == sem_type_kind::error_t;
     };
     if (!valid_signature()) {
-      out.error = "error: --exe requires fn main(args : view(view(u8))) : variant(i32, error)";
+      out.error = "error: --exe requires fn " + opts_.exe_entry +
+                  "(args : view(view(u8))) : variant(i32, error)";
       return out;
     }
   }

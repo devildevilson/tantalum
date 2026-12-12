@@ -178,7 +178,8 @@ compile_output compile_source(const std::string &source, const compile_options &
   // Build `ta::build` TAVL configuration from compiler defaults + --define-file + --define
   tavl_value build_cfg = tavl_value::make_object();
   build_cfg.fields.push_back({"target", tavl_value::make_str(opts.target_triplet)});
-  const std::set<std::string> reserved_build_keys = {"target"};
+  build_cfg.fields.push_back({"triplet", tavl_value::make_str(opts.target_triplet)});
+  const std::set<std::string> reserved_build_keys = {"target", "triplet"};
 
   for (const auto &df_path : opts.define_files) {
     std::vector<uint8_t> raw;

@@ -478,6 +478,7 @@ struct sema_result {
   std::vector<sem_error_def> errors;
   std::vector<sem_link_id_req> link_id_reqs;
   std::vector<sem_import_req> import_reqs;
+  std::vector<compiled_import> library_imports;
   std::string alloc_fn_sym;
   std::string free_fn_sym;
   uint32_t alloc_ret_tid = 0;

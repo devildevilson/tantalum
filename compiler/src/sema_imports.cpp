@@ -39,6 +39,7 @@ bool analyzer::load_library_import(const import_decl &imp) {
   }
 
   const std::string alias = imp.alias.empty() ? imp.primary : imp.alias;
+  res_.library_imports.push_back({alias, imp.primary, want_blk});
 
   // 1a. Pre-allocate imported interfaces from IfaceDef[]
   std::vector<uint32_t> wire_iface_to_local(view.header.iface_count, 0);

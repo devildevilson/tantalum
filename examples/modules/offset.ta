@@ -1,0 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Tantalum Project Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+module numbers
+
+fn offset() : i32 { return 1 }

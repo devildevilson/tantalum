@@ -400,6 +400,23 @@ if(TA_BUILD_TOOLS)
         )
       endforeach()
 
+      add_test(
+        NAME conformance_ta_build
+        COMMAND ${CMAKE_COMMAND}
+          "-DTA=$<TARGET_FILE:ta>"
+          "-DWORK=${CMAKE_CURRENT_BINARY_DIR}/ta_build"
+          "-DPROJECT=${PROJECT_SOURCE_DIR}/examples/hello"
+          -P "${CMAKE_CURRENT_SOURCE_DIR}/test_ta_build.cmake"
+      )
+      add_test(
+        NAME conformance_ta_build_graph
+        COMMAND ${CMAKE_COMMAND}
+          "-DTA=$<TARGET_FILE:ta>"
+          "-DWORK=${CMAKE_CURRENT_BINARY_DIR}/ta_build_graph"
+          "-DPROJECT=${PROJECT_SOURCE_DIR}/examples/modules"
+          -P "${CMAKE_CURRENT_SOURCE_DIR}/test_ta_build_graph.cmake"
+      )
+
       # Security and memory-safety regressions (sema UAF, keygen, pkg-pack, verify defaults)
       # Compiler correctness regressions (missing return, ...)
       add_executable(test_compiler_regressions

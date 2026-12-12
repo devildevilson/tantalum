@@ -6,7 +6,9 @@
 
 #include <cstdint>
 #include <set>
+#include <span>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -22,6 +24,11 @@ enum class tavl_kind {
   array_v
 };
 
+struct tavl_position {
+  uint32_t line = 0;
+  uint32_t column = 0;
+};
+
 struct tavl_value {
   tavl_kind kind = tavl_kind::object_v;
   bool bool_val = false;
@@ -31,6 +38,8 @@ struct tavl_value {
   bool is_named_tuple = false;
   std::vector<std::pair<std::string, tavl_value>> fields; // for object_v and named tuple_v
   std::vector<tavl_value> elems;                          // for positional tuple_v and array_v
+  tavl_position position;
+  tavl_position key_position;
 
   static tavl_value make_bool(bool b) {
     tavl_value v;
@@ -66,6 +75,13 @@ struct tavl_value {
 // Parse a TAVL document (top-level sequence of `key = value` pairs) into an object.
 // Rejects duplicate keys within the same document/block.
 bool parse_tavl_document(const std::string &src, tavl_value &out_obj, std::string &out_err);
+
+enum class tavl_path_kind { none, scalar, array };
+using tavl_path_policy = tavl_path_kind (*)(std::span<const std::string_view> fields);
+
+// Keep top-level assignments in source order, including repeated section markers.
+bool parse_tavl_assignments(const std::string &src, tavl_value &out, std::string &error,
+                            tavl_position &position, tavl_path_policy paths);
 
 // Merge `src` object into `dst` object:
 //   - Any key in `reserved_keys` -> error.

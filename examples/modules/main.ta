@@ -1,0 +1,10 @@
+// SPDX-FileCopyrightText: 2026 Tantalum Project Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+import numbers::v1
+import codec::v1
+
+fn main(args : view(view(u8))) : variant(i32, error) {
+  if numbers::increment(codec::twice(7)) == 15 { return 0 }
+  return 1
+}

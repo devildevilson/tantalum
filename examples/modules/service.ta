@@ -1,0 +1,13 @@
+// SPDX-FileCopyrightText: 2026 Tantalum Project Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+module service
+
+import numbers::v1
+import codec::v1
+
+export v1 abi(C) {
+  fn entry(value : i32) : i32 {
+    return numbers::increment(codec::twice(value))
+  }
+}

@@ -3,6 +3,7 @@
 
 #include "tavl.hpp"
 
+#include <cerrno>
 #include <cctype>
 #include <cstdlib>
 #include <set>
@@ -13,13 +14,18 @@ namespace {
 
 class tavl_parser {
 public:
-  explicit tavl_parser(const std::string &src) : src_(src) {}
+  explicit tavl_parser(const std::string &src, tavl_path_policy paths = nullptr)
+      : src_(src), paths_(paths) {}
 
-  bool parse_doc(tavl_value &out_obj, std::string &out_err) {
+  tavl_position position() const { return {line_, column_}; }
+
+  bool parse_doc(tavl_value &out_obj, std::string &out_err, bool allow_repeated = false) {
     out_obj = tavl_value::make_object();
+    out_obj.position = position();
     std::set<std::string> seen;
     skip_sep_all();
     while (!eof()) {
+      const auto key_position = position();
       std::string key;
       if (!parse_key(key)) { out_err = err_; return false; }
       skip_inline_ws();
@@ -31,11 +37,12 @@ public:
       get(); // '='
       skip_inline_ws();
       tavl_value val;
-      if (!parse_value(val)) { out_err = err_; return false; }
-      if (!seen.insert(key).second) {
+      if (!parse_field_value(key, val)) { out_err = err_; return false; }
+      if (!allow_repeated && !seen.insert(key).second) {
         out_err = "tavl: duplicate key '" + key + "' at line " + std::to_string(line_);
         return false;
       }
+      val.key_position = key_position;
       out_obj.fields.push_back({std::move(key), std::move(val)});
       skip_sep_all();
     }
@@ -46,13 +53,21 @@ private:
   const std::string &src_;
   size_t pos_ = 0;
   uint32_t line_ = 1;
+  uint32_t column_ = 1;
   std::string err_;
+  tavl_path_policy paths_;
+  std::vector<std::string_view> fields_;
 
   bool eof() const { return pos_ >= src_.size(); }
   char peek(size_t off = 0) const { return (pos_ + off < src_.size()) ? src_[pos_ + off] : '\0'; }
   char get() {
     char c = src_[pos_++];
-    if (c == '\n') line_++;
+    if (c == '\n') {
+      ++line_;
+      column_ = 1;
+    } else if ((static_cast<unsigned char>(c) & 0xc0) != 0x80) {
+      ++column_;
+    }
     return c;
   }
 
@@ -145,6 +160,7 @@ private:
     std::set<std::string> seen;
     skip_sep_all();
     while (!eof() && peek() != '}') {
+      const auto key_position = position();
       std::string key;
       if (!parse_key(key)) return false;
       skip_inline_ws();
@@ -155,11 +171,12 @@ private:
       get(); // '='
       skip_inline_ws();
       tavl_value v;
-      if (!parse_value(v)) return false;
+      if (!parse_field_value(key, v)) return false;
       if (!seen.insert(key).second) {
         err_ = "tavl: duplicate key '" + key + "' in object at line " + std::to_string(line_);
         return false;
       }
+      v.key_position = key_position;
       out.fields.push_back({std::move(key), std::move(v)});
       skip_sep_all();
     }
@@ -228,15 +245,27 @@ private:
     return true;
   }
 
-  bool parse_array(tavl_value &out) {
+  bool parse_array(tavl_value &out, bool paths) {
     get(); // '['
     out = tavl_value{};
     out.kind = tavl_kind::array_v;
     skip_sep_all();
     while (!eof() && peek() != ']') {
+      const bool bare_path = paths && path_char(peek());
       tavl_value v;
-      if (!parse_value(v)) return false;
+      if (!parse_value(v, paths ? tavl_path_kind::scalar : tavl_path_kind::none)) return false;
       out.elems.push_back(std::move(v));
+      if (bare_path) {
+        skip_inline_ws();
+        while (peek() == '\n') {
+          get();
+          skip_inline_ws();
+        }
+        if (peek() != ',' && peek() != ']') {
+          err_ = "tavl: expected ',' or ']' in path array";
+          return false;
+        }
+      }
       skip_sep_all();
     }
     if (eof() || peek() != ']') {
@@ -268,12 +297,14 @@ private:
         return false;
       }
       char *endp = nullptr;
+      errno = 0;
       unsigned long long uv = std::strtoull(digits.c_str(), &endp, base);
-      if (!endp || *endp != '\0') {
+      if (errno == ERANGE || !endp || *endp != '\0') {
         err_ = "tavl: invalid integer literal at line " + std::to_string(line_);
         return false;
       }
-      int64_t iv = neg ? -static_cast<int64_t>(uv) : static_cast<int64_t>(uv);
+      const auto bits = static_cast<uint64_t>(uv);
+      int64_t iv = static_cast<int64_t>(neg ? uint64_t{0} - bits : bits);
       out = tavl_value::make_int(iv);
       return true;
     }
@@ -304,8 +335,9 @@ private:
       }
       out = tavl_value::make_float(dv);
     } else {
+      errno = 0;
       long long iv = std::strtoll(raw.c_str(), &endp, 10);
-      if (!endp || *endp != '\0') {
+      if (errno == ERANGE || !endp || *endp != '\0') {
         err_ = "tavl: invalid integer literal '" + raw + "' at line " + std::to_string(line_);
         return false;
       }
@@ -314,7 +346,46 @@ private:
     return true;
   }
 
-  bool parse_value(tavl_value &out) {
+  bool parse_field_value(std::string_view key, tavl_value &out) {
+    if (!paths_) return parse_value(out);
+    fields_.push_back(key);
+    const bool ok = parse_value(out, paths_(fields_));
+    fields_.pop_back();
+    return ok;
+  }
+
+  static bool path_char(char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+           (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-';
+  }
+
+  bool parse_path(tavl_value &out) {
+    std::string path;
+    while (true) {
+      while (path_char(peek())) path += get();
+      size_t space = 0;
+      while (peek(space) == ' ' || peek(space) == '\t') ++space;
+      if (peek(space) != '/' || peek(space + 1) == '/') break;
+      for (size_t i = 0; i < space; ++i) get();
+      path += get();
+      while (peek() == ' ' || peek() == '\t') get();
+      if (!path_char(peek())) {
+        err_ = "tavl: expected path segment after '/'";
+        return false;
+      }
+    }
+    out = tavl_value::make_str(std::move(path));
+    return true;
+  }
+
+  bool parse_value(tavl_value &out, tavl_path_kind paths = tavl_path_kind::none) {
+    const auto start = position();
+    if (!parse_value_impl(out, paths)) return false;
+    out.position = start;
+    return true;
+  }
+
+  bool parse_value_impl(tavl_value &out, tavl_path_kind paths) {
     if (eof()) {
       err_ = "tavl: unexpected end of input expecting value at line " + std::to_string(line_);
       return false;
@@ -322,13 +393,14 @@ private:
     char c = peek();
     if (c == '{') return parse_object(out);
     if (c == '(') return parse_tuple(out);
-    if (c == '[') return parse_array(out);
+    if (c == '[') return parse_array(out, paths == tavl_path_kind::array);
     if (c == '"' || c == '\'') {
       std::string s;
       if (!parse_string(c, s)) return false;
       out = tavl_value::make_str(std::move(s));
       return true;
     }
+    if (paths == tavl_path_kind::scalar && path_char(c)) return parse_path(out);
     if (std::isdigit(static_cast<unsigned char>(c)) ||
         ((c == '-' || c == '+') && (std::isdigit(static_cast<unsigned char>(peek(1))) || peek(1) == '.')) ||
         (c == '.' && std::isdigit(static_cast<unsigned char>(peek(1))))) {
@@ -381,6 +453,14 @@ bool tavl_types_compatible(const tavl_value &a, const tavl_value &b) {
 bool parse_tavl_document(const std::string &src, tavl_value &out_obj, std::string &out_err) {
   tavl_parser p(src);
   return p.parse_doc(out_obj, out_err);
+}
+
+bool parse_tavl_assignments(const std::string &src, tavl_value &out, std::string &error,
+                            tavl_position &position, tavl_path_policy paths) {
+  tavl_parser p(src, paths);
+  const bool ok = p.parse_doc(out, error, true);
+  position = p.position();
+  return ok;
 }
 
 bool merge_tavl_objects(tavl_value &dst, const tavl_value &src,

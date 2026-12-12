@@ -14,6 +14,7 @@
 #include "ta_runtime/trust.h"
 #include "ta_runtime/loader.h"
 #ifdef TA_HAS_COMPILER
+#include "ta_build.hpp"
 #include "ta_compiler/compiler.hpp"
 #endif
 
@@ -201,8 +202,13 @@ void print_usage() {
         << "  ta link        --in <a.taobj|b.talib>... --out <out.tadyn> --id <library_id> [options]\n"
         << "                 [--provider-exp <prov>=<file.taexp>:<obj_id>:<block>]...\n"
         << "                 [--bind <scope>:<alias>=<prov>]... [--export-exp <file.taexp>]\n"
-        << "  ta link --exe  --in <entry.taobj> --out <executable>\n"
-        << "  ta compile     [--exe] <in.ta> -o <out.taobj> [--emit-exp <blk>=<out.taexp>]...\n"
+        << "  ta link --exe  --in <entry.taobj> --out <executable> [--in-lib <lib.talib>]...\n"
+        << "                 [--id <entry_scope>] [--provider-exp <prov>=<file.taexp>:<obj_id>:<block>]...\n"
+        << "                 [--bind <scope>:<alias>=<prov>]...\n"
+        << "  ta build       [--file <manifest>] [-p <profile>] [--out <dir>] [-j<jobs>] [target]\n"
+        << "                 [--triplet <triplet>] [--set <name=value>]...\n"
+        << "                 Long options: --profile <name>, --jobs <count>\n"
+        << "  ta compile     [--exe [--entry <function>]] <in.ta> -o <out.taobj> [--emit-exp <blk>=<out.taexp>]...\n"
         << "                 [--import-exp <lib>::<blk>=<file.taexp>]... [--import-mod <mod>=<file.ta>]...\n"
         << "                 [-I <dir>]... [--dep <lib_id>]... [--emit-llvm] [--emit-mir] [--target <triplet>]\n"
         << "  ta test        <in.ta> [-I <dir>]... [--import-mod <mod>=<file.ta>]...\n"
@@ -1326,6 +1332,7 @@ int cmd_pkg_pack(int argc, char **argv) {
 int cmd_compile(int argc, char **argv) {
     std::vector<std::string> in_paths;
     std::string out_path;
+    std::string import_map;
     ta_comp::compile_options opts;
     std::vector<std::pair<std::string, std::string>> emit_exps; // (block_name, out_path)
 
@@ -1333,6 +1340,7 @@ int cmd_compile(int argc, char **argv) {
         std::string_view arg = argv[i];
         if ((arg == "-o" || arg == "--out") && i + 1 < argc) out_path = argv[++i];
         else if (arg == "--exe") opts.emit_exe_entry = true;
+        else if (arg == "--entry" && i + 1 < argc) opts.exe_entry = argv[++i];
         else if (arg == "--emit-llvm") opts.emit_llvm_ir = true;
         else if (arg == "--emit-mir") opts.emit_mir = true;
         else if (arg == "-O0" || arg == "-O1" || arg == "-O2" || arg == "-O3" ||
@@ -1346,6 +1354,7 @@ int cmd_compile(int argc, char **argv) {
         else if (arg == "--dep" && i + 1 < argc) opts.dep_libs.emplace_back(argv[++i]);
         else if (arg == "--define" && i + 1 < argc) opts.defines.emplace_back(argv[++i]);
         else if (arg == "--define-file" && i + 1 < argc) opts.define_files.emplace_back(argv[++i]);
+        else if (arg == "--emit-import-map" && i + 1 < argc) import_map = argv[++i];
         else if (arg == "--emit-exp" && i + 1 < argc) {
             std::string spec = argv[++i];
             auto eq = spec.find('=');
@@ -1436,6 +1445,17 @@ int cmd_compile(int argc, char **argv) {
     if (!write_file_bytes(out_path, res.taobj_bytes.data(), res.taobj_bytes.size())) {
         std::cerr << "error: cannot write .taobj: " << out_path << "\n";
         return 1;
+    }
+    if (!import_map.empty()) {
+        std::ofstream map(import_map);
+        for (const auto &entry : res.imports) {
+            map << entry.alias << '\t' << entry.module << '\t' << entry.block << '\n';
+        }
+        map.close();
+        if (!map) {
+            std::cerr << "error: cannot write import map: " << import_map << '\n';
+            return 1;
+        }
     }
     for (const auto &[blk, epath] : emit_exps) {
         bool found = false;
@@ -1659,6 +1679,7 @@ int main(int argc, char **argv) {
     if (cmd == "run")         return cmd_run(argc, argv);
     if (cmd == "--context-worker") return cmd_context_worker(argc, argv);
 #ifdef TA_HAS_COMPILER
+    if (cmd == "build")       return ta_tools::cmd_build(argc, argv);
     if (cmd == "compile")     return cmd_compile(argc, argv);
     if (cmd == "test")        return cmd_test(argc, argv);
 #endif

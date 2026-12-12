@@ -1,0 +1,19 @@
+# SPDX-FileCopyrightText: 2026 Tantalum Project Contributors
+# SPDX-License-Identifier: Apache-2.0
+
+build_format = 1
+project = hello
+default_profile = debug
+
+profiles = {
+  debug = { opt = 0 }
+  release = { opt = 2 }
+}
+
+targets = {
+  hello = { kind = exe, main = "main.ta" }
+}
+
+copy = [
+  { from = "main.ta", to = "share/hello/main.ta" }
+]

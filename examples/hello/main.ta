@@ -1,0 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Tantalum Project Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+fn main(args : view(view(u8))) : variant(i32, error) {
+  return 0
+}

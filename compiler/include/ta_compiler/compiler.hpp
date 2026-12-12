@@ -42,7 +42,8 @@ struct compile_options {
   std::vector<std::string> define_files; // --define-file path.tavl
   // Additional `.ta` files belonging to the same multi-file module: (filename, source)
   std::vector<std::pair<std::string, std::string>> extra_sources;
-  bool emit_exe_entry = false; // check main and emit the private static executable adapter
+  bool emit_exe_entry = false; // check the entry function and emit the private executable adapter
+  std::string exe_entry = "main";
 };
 
 struct compiled_test_entry {
@@ -57,10 +58,17 @@ struct emitted_export_block {
   std::array<uint8_t, 32> api_hash{};
 };
 
+struct compiled_import {
+  std::string alias;
+  std::string module;
+  std::string block;
+};
+
 struct compile_output {
   std::string module_name;
   std::vector<uint8_t> taobj_bytes;
   std::vector<emitted_export_block> exports;
+  std::vector<compiled_import> imports;
   std::string llvm_ir;
   std::string mir_text;
   // `compile_options::flow_report`: one line per finding, "<check> in <function>: <line>:<col>:
