@@ -423,6 +423,14 @@ if(TA_BUILD_TOOLS)
           -P "${CMAKE_CURRENT_SOURCE_DIR}/test_ta_build.cmake"
       )
       add_test(
+        NAME conformance_hello_world
+        COMMAND ${CMAKE_COMMAND}
+          "-DTA=$<TARGET_FILE:ta>"
+          "-DWORK=${CMAKE_CURRENT_BINARY_DIR}/hello_world"
+          "-DPROJECT=${PROJECT_SOURCE_DIR}/examples/hello_world"
+          -P "${CMAKE_CURRENT_SOURCE_DIR}/test_hello_world.cmake"
+      )
+      add_test(
         NAME conformance_ta_build_graph
         COMMAND ${CMAKE_COMMAND}
           "-DTA=$<TARGET_FILE:ta>"
@@ -499,4 +507,28 @@ if(TA_BUILD_TOOLS)
           $<TARGET_OBJECTS:shadow_app_hidden_obj>
       )
     endif()
+endif()
+
+if(TA_BUILD_TOOLS AND TARGET ta_boot)
+    add_executable(boot_metadata fixtures/boot/metadata.c)
+    target_link_libraries(boot_metadata PRIVATE ta_runtime)
+    add_dependencies(boot_metadata ta ta_boot)
+    set(boot_test_args
+        "-DTA=$<TARGET_FILE:ta>" "-DCC=${CMAKE_C_COMPILER}" "-DBOOT=${TA_BOOT_ARCHIVE}"
+        "-DMETA=$<TARGET_FILE:boot_metadata>" "-DSRC=${CMAKE_SOURCE_DIR}")
+    add_test(NAME conformance_boot COMMAND "${CMAKE_COMMAND}" ${boot_test_args}
+        "-DCOMPILER=${TA_BUILD_COMPILER}" "-DWORK=${CMAKE_CURRENT_BINARY_DIR}/boot"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/test_boot.cmake")
+    if(TA_BUILD_COMPILER)
+        add_test(NAME conformance_boot_dynamic COMMAND "${CMAKE_COMMAND}" ${boot_test_args}
+            "-DWORK=${CMAKE_CURRENT_BINARY_DIR}/boot_dynamic"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/test_boot_dynamic.cmake")
+    endif()
+endif()
+
+if(TA_BUILD_TOOLS AND TA_BUILD_COMPILER AND TARGET ta_boot)
+    add_test(NAME conformance_hello_world_dynamic COMMAND "${CMAKE_COMMAND}"
+        "-DTA=$<TARGET_FILE:ta>" "-DWORK=${CMAKE_CURRENT_BINARY_DIR}/hello_world_dynamic"
+        "-DPROJECT=${PROJECT_SOURCE_DIR}/examples/hello_world"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/test_hello_world_dynamic.cmake")
 endif()

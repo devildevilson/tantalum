@@ -6,6 +6,7 @@
 
 #include <array>
 #include <cstdint>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -69,6 +70,9 @@ struct compile_output {
   std::string module_name;
   std::vector<uint8_t> taobj_bytes;
   std::vector<emitted_export_block> exports;
+  // Exported templates and `const fn` by export block: a .taexp cannot carry them, so a block
+  // having any is not emitted as one.
+  std::map<std::string, std::vector<std::string>> source_only_exports;
   std::vector<compiled_import> imports;
   std::string llvm_ir;
   std::string mir_text;

@@ -1,0 +1,15 @@
+// SPDX-FileCopyrightText: 2026 Tantalum Project Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+module counter
+
+static value : mut i32 = 0
+
+export v1 {
+    error exhausted
+    fn tick() : i32 {
+        value += 1
+        return value
+    }
+    fn failure() : error { return exhausted }
+}

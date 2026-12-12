@@ -370,6 +370,9 @@ compile_output compile_source(const std::string &source, const compile_options &
     }
   }
 
+  bind_export_declarations(parsed.mod);
+  for (auto &rm : resolved_mods) bind_export_declarations(rm.ast);
+
   sema_context sctx;
   sctx.target_triplet = opts.target_triplet;
   sctx.source_name = opts.source_name;

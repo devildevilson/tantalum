@@ -182,7 +182,7 @@ void test_error_owner_custom_lib_id(const std::string &ta_cli) {
       "  fn check_meta() : i32 {\n"
       "    if ta::error_str(io::eof) != \"io::eof\" { return -1 }\n"
       "    if ta::error_str(io::denied) != \"io::denied\" { return -2 }\n"
-      "    if ta::error_owner(io::eof) != \"std/io\" { return -3 }\n"
+      "    if ta::error_owner(io::eof) != \"io_lib\" { return -3 }\n"
       "    if ta::error_str(error(0)) != \"\" { return -4 }\n"
       "    return 42\n"
       "  }\n"

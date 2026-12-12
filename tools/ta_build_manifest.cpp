@@ -346,7 +346,7 @@ std::vector<const tavl_value *> profile_chain(const tavl_value &profiles, std::s
         if (!profile) {
             throw ConfigError(edge ? edge->position : profiles.position, "unknown profile: " + std::string(name));
         }
-        check_keys(*profile, {"base", "opt", "debug_info", "lto", "set", "deps", "providers", "seal", "program", "when"},
+        check_keys(*profile, {"base", "opt", "debug_info", "lto", "set", "deps", "providers", "seal", "program", "sign", "trust", "when"},
                    "profiles." + std::string(name));
         if (const auto *program = find_field(*profile, "program")) {
             check_keys(*program, {"triplet", "runtime", "sanitize", "abi"}, "program");

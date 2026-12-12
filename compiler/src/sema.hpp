@@ -316,6 +316,7 @@ struct sem_const_elem {
 struct sem_module_const {
   std::string source_name;
   std::string global_sym;
+  std::string export_block; // non-empty: the constant is in that block's binary contract
   uint32_t type_id = 0;
   bool is_array = false;
   sem_const_elem scalar;
@@ -491,6 +492,9 @@ struct sema_result {
   std::vector<sem_static_var> static_vars;
   bool uses_rt_hooks = false;
   std::vector<sem_error_def> errors;
+  // Exported declarations a binary contract cannot carry (templates, `const fn`): export block ->
+  // "<kind> <name>". A module having them is a source library.
+  std::map<std::string, std::vector<std::string>> source_only_exports;
   std::vector<sem_link_id_req> link_id_reqs;
   std::vector<sem_import_req> import_reqs;
   std::vector<compiled_import> library_imports;

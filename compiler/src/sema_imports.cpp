@@ -398,6 +398,62 @@ bool analyzer::load_library_import(const import_decl &imp) {
     res_.errors.push_back(std::move(sed));
   }
 
+  // 2e. Its constants: `alias::name`, compile-time values like constants of the consumer's own,
+  // each with its own copy in the consumer's object.
+  for (uint32_t i = 0; i < view.header.value_count; ++i) {
+    const auto &wv = view.values[i];
+    const std::string name = pool_str(view.strings, wv.name_str);
+    const std::string qname = alias + "::" + name;
+    if (module_const_by_name_.count(qname)) continue;
+    const auto &k = view.consts[wv.const_ref - 1u];
+    sem_module_const mc;
+    mc.source_name = qname;
+    mc.global_sym = "__ta_const_lib_" + sanitize_sym(ast_.module_name) + "_" + sanitize_sym(qname);
+    if (!map_wire_tid(k.type_id, mc.type_id)) {
+      ta_export_view_free(&view);
+      fail(imp.loc, "unsupported type of constant '" + name + "' in .taexp");
+      return false;
+    }
+    auto scalar = [&](const ta_export_const_info_t &c, uint32_t ltid, sem_const_elem &out) {
+      if (c.kind == TA_CONST_INT && res_.types[ltid].kind == sem_type_kind::bool_t) {
+        out.is_bool = true;
+        out.bval = c.bits != 0;
+      } else if (c.kind == TA_CONST_INT) {
+        out.is_int = true;
+        out.ival = static_cast<int64_t>(c.bits);
+      } else if (c.kind == TA_CONST_FLOAT) {
+        out.is_float = true;
+        std::memcpy(&out.fval, &c.bits, sizeof(out.fval));
+      } else if (c.kind == TA_CONST_BYTES) {
+        out.is_str = true;
+        out.sval.assign(reinterpret_cast<const char *>(c.bytes), c.len);
+      } else {
+        return false;
+      }
+      return true;
+    };
+    bool fits = true;
+    if (k.kind == TA_CONST_AGG) {
+      const auto &at = res_.types[mc.type_id];
+      fits = at.kind == sem_type_kind::array_t && at.array_len == k.elem_count;
+      mc.is_array = true;
+      for (uint32_t e = 0; fits && e < k.elem_count; ++e) {
+        sem_const_elem ce{};
+        fits = scalar(view.consts[k.elems[e].const_ref - 1u], at.elem_type_id, ce);
+        mc.array_elems.push_back(std::move(ce));
+      }
+    } else {
+      fits = scalar(k, mc.type_id, mc.scalar);
+    }
+    if (!fits) {
+      ta_export_view_free(&view);
+      fail(imp.loc, "constant '" + name + "' in .taexp is neither a value nor an array of values");
+      return false;
+    }
+    module_const_by_name_[qname] = res_.module_consts.size();
+    res_.module_consts.push_back(std::move(mc));
+  }
+
   // 3. Register imported library functions (`alias::fn_name` -> ObjImportReq on use)
   for (uint32_t i = 0; i < view.header.fn_count; ++i) {
     const auto &wf = view.fns[i];
@@ -438,7 +494,7 @@ bool analyzer::load_library_import(const import_decl &imp) {
     sf.import_block = want_blk;
     std::memcpy(sf.import_api_hash.data(), view.exec_api_hash, TA_HASH_SIZE);
     sf.import_fn_idx = i;
-    sf.import_fn_name = fname;
+    sf.import_fn_name = pool_str(view.strings, wf.name_str);  // Keep the TAEX spelling Class.method.
 
     for (uint32_t p = 0; p < wf.param_count; ++p) {
       uint32_t ptid = 0;
@@ -652,34 +708,54 @@ bool analyzer::load_source_module_import(const import_decl &imp) {
     if (!ed.export_block.empty()) mod_types[ed.export_block + "::" + local] = tid;
   }
 
-  // 1d. Module constants (scalars)
+  // 1d. Module constants: values and arrays of values, checked in the module's own scope
   for (const auto *cd_p : m_consts) {
     const auto &cd = *cd_p;
     std::string qname = qual_in_source_mod(alias, cd.export_block, cd.ns_prefix, cd.name, imp.block);
     if (module_const_by_name_.count(qname)) continue;
+    src_scope_guard g_src(*this, scope);
     uint32_t decl_tid = UINT32_MAX;
     if (cd.type) {
       decl_tid = resolve_type(cd.type.get(), "", nullptr, 0, &mod_types, &mod_usings);
       if (!ok()) return false;
     }
+    auto elem_of = [](const expr_info &ei, sem_const_elem &out) {
+      if (ei.is_const_int) { out.is_int = true; out.ival = ei.const_int; }
+      else if (ei.is_const_float) { out.is_float = true; out.fval = ei.const_float; }
+      else if (ei.is_const_bool) { out.is_bool = true; out.bval = ei.const_bool; }
+      else if (ei.is_const_str) { out.is_str = true; out.sval = ei.const_str; }
+      else return false;
+      return true;
+    };
     std::string saved_sym = cur_fn_sym_;
     cur_fn_sym_ = "__imp_const__" + qname;
-    expr_info ei = check_expr(cd.init.get(), decl_tid);
-    cur_fn_sym_ = std::move(saved_sym);
-    if (!ok()) {
-      res_.error.clear();
-      continue;
-    }
-    uint32_t tid = (decl_tid != UINT32_MAX) ? decl_tid : ei.type_id;
     sem_module_const mc;
     mc.source_name = qname;
     mc.global_sym = "__ta_const_imp_" + sanitize_sym(ast_.module_name) + "_" + sanitize_sym(qname);
-    mc.type_id = tid;
-    if (ei.is_const_int) { mc.scalar.is_int = true; mc.scalar.ival = ei.const_int; }
-    else if (ei.is_const_float) { mc.scalar.is_float = true; mc.scalar.fval = ei.const_float; }
-    else if (ei.is_const_bool) { mc.scalar.is_bool = true; mc.scalar.bval = ei.const_bool; }
-    else if (ei.is_const_str) { mc.scalar.is_str = true; mc.scalar.sval = ei.const_str; }
-    else continue;
+    bool fits = true;
+    if (decl_tid != UINT32_MAX && res_.types[decl_tid].kind == sem_type_kind::array_t &&
+        cd.init->kind == expr_kind::tuple_lit && cd.init->elems.size() == res_.types[decl_tid].array_len) {
+      mc.type_id = decl_tid;
+      mc.is_array = true;
+      const uint32_t etid = res_.types[decl_tid].elem_type_id;
+      for (const auto &el : cd.init->elems) {
+        expr_info eei = check_expr(el.get(), etid);
+        sem_const_elem ce{};
+        fits = ok() && elem_of(eei, ce);
+        if (!fits) break;
+        mc.array_elems.push_back(std::move(ce));
+      }
+    } else {
+      expr_info ei = check_expr(cd.init.get(), decl_tid);
+      mc.type_id = (decl_tid != UINT32_MAX) ? decl_tid : ei.type_id;
+      fits = ok() && elem_of(ei, mc.scalar);
+    }
+    cur_fn_sym_ = std::move(saved_sym);
+    if (!ok() || !fits) {
+      // Computed by code (a `const fn` of the module): not a value the importer sees yet.
+      res_.error.clear();
+      continue;
+    }
     size_t mc_idx = res_.module_consts.size();
     res_.module_consts.push_back(std::move(mc));
     module_const_by_name_[qname] = mc_idx;
@@ -1151,6 +1227,8 @@ bool analyzer::register_function(const fn_decl &f, const std::string &owner_clas
     return true; // Evaluated at compile time; never emitted as a runtime symbol
   }
   if (owner_class.empty() && is_template_fn(f)) {
+    // A declaration of a template only names it: its definition carries the export.
+    if (!f.has_body) return true;
     std::string full = f.ns_prefix.empty() ? f.name : (f.ns_prefix + "::" + f.name);
     generic_overloads_[full].push_back(&f);
     if (!f.export_block.empty()) {
@@ -1359,6 +1437,21 @@ bool analyzer::register_function(const fn_decl &f, const std::string &owner_clas
                 prev.is_unsafe != sf.is_unsafe) {
               fail(f.loc, "definition of '" + sf.source_name + "' does not match forward declaration signature/purity/safety");
               return false;
+            }
+            // One function, one export: the block of its declaration or of its definition.
+            if (!sf.export_block.empty()) {
+              if (!prev.export_block.empty() && prev.export_block != sf.export_block) {
+                fail(f.loc, "'" + sf.source_name + "' is declared in export block '" + prev.export_block +
+                            "' and again in '" + sf.export_block + "'");
+                return false;
+              }
+              if (prev.export_block.empty()) {
+                prev.export_block = sf.export_block;
+                prev.export_abi = sf.export_abi;
+                prev.export_name = sf.export_name;
+                prev.elf_symbol = sf.elf_symbol;
+                fn_overloads_[f.export_block + "::" + sf.source_name].push_back(prev_idx);
+              }
             }
             for (size_t pi = 0; pi < sf.params.size(); ++pi) {
               if (prev.params[pi].is_mut != sf.params[pi].is_mut ||

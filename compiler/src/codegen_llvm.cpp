@@ -91,6 +91,7 @@ bool append_ta_sections(const std::vector<uint8_t> &in_elf,
 compile_output llvm_emitter::emit() {
   compile_output out;
   out.module_name = sema_.module_name;
+  out.source_only_exports = sema_.source_only_exports;
   out.imports = sema_.library_imports;
 
   const sem_fn *program_main = nullptr;
@@ -1083,6 +1084,11 @@ bool llvm_emitter::build_exported_taexps(std::vector<emitted_export_block> &out_
     }
   }
 
+  for (const auto &mc : sema_.module_consts) {
+    if (mc.export_block.empty()) continue;
+    collect_type_rec(collect_type_rec, collect_iface_rec, mc.type_id, blocks[mc.export_block]);
+  }
+
   for (const auto &sf : sema_.functions) {
     if (sf.export_block.empty() || sf.is_test || sf.export_block == "ta_test") continue;
     auto &bg = blocks[sf.export_block];
@@ -1423,6 +1429,66 @@ bool llvm_emitter::build_exported_taexps(std::vector<emitted_export_block> &out_
       if (ed.export_block == blk_name) pub_errs.push_back(ed.path.c_str());
     }
 
+    // Exported module constants: their values join the ConstDef table, named by ValueDef.
+    std::vector<ta_value_spec_t> value_specs;
+    for (const auto &mc : sema_.module_consts) {
+      if (mc.export_block != blk_name) continue;
+      auto encode_elem = [&](const sem_const_elem &ce, uint32_t ltid) -> uint32_t {
+        const auto &t = sema_.types[ltid];
+        const sem_type_kind k = t.kind == sem_type_kind::flags_t ? sema_.types[t.underlying_tid].kind : t.kind;
+        ta_const_spec_t cs{};
+        cs.type_id = map_tid(ltid);
+        if (ce.is_bool) {
+          cs.kind = TA_CONST_INT;
+          cs.bits = ce.bval ? 1u : 0u;
+        } else if (ce.is_int && k != sem_type_kind::i128 && k != sem_type_kind::u128) {
+          cs.kind = TA_CONST_INT;
+          cs.bits = static_cast<uint64_t>(ce.ival);
+        } else if (ce.is_float && std::isfinite(ce.fval)) {
+          cs.kind = TA_CONST_FLOAT;
+          std::memcpy(&cs.bits, &ce.fval, sizeof(cs.bits));
+        } else if (ce.is_str && k == sem_type_kind::view_t && !t.is_mut_view &&
+                   sema_.types[t.elem_type_id].kind == sem_type_kind::u8) {
+          const_text_storage.push_back(ce.sval);
+          cs.kind = TA_CONST_BYTES;
+          cs.bytes = reinterpret_cast<const uint8_t *>(const_text_storage.back().data());
+          cs.len = static_cast<uint32_t>(const_text_storage.back().size());
+        } else {
+          return 0;
+        }
+        const_specs.push_back(cs);
+        return static_cast<uint32_t>(const_specs.size());
+      };
+      uint32_t ref = 0;
+      if (mc.is_array) {
+        const uint32_t etid = sema_.types[mc.type_id].elem_type_id;
+        auto &elems = const_elem_storage.emplace_back();
+        bool all = true;
+        for (const auto &ce : mc.array_elems) {
+          const uint32_t r = encode_elem(ce, etid);
+          if (!r) { all = false; break; }
+          elems.push_back({nullptr, r});
+        }
+        if (all) {
+          ta_const_spec_t cs{};
+          cs.kind = TA_CONST_AGG;
+          cs.type_id = map_tid(mc.type_id);
+          cs.elems = elems.empty() ? nullptr : elems.data();
+          cs.elem_count = static_cast<uint32_t>(elems.size());
+          const_specs.push_back(cs);
+          ref = static_cast<uint32_t>(const_specs.size());
+        }
+      } else {
+        ref = encode_elem(mc.scalar, mc.type_id);
+      }
+      if (!ref) {
+        out_err = "constant '" + mc.source_name + "' of export '" + blk_name + "' (" + sema_.types[mc.type_id].name +
+                  ") cannot cross a binary contract";
+        return false;
+      }
+      value_specs.push_back({mc.source_name.c_str(), ref});
+    }
+
     ta_export_build_input_t ein{};
     ein.target_triplet = opts_.target_triplet.c_str();
     ein.abi_profile = bg.abi.c_str();
@@ -1437,6 +1503,8 @@ bool llvm_emitter::build_exported_taexps(std::vector<emitted_export_block> &out_
     ein.iface_count = static_cast<uint32_t>(iface_specs.size());
     ein.consts = const_specs.empty() ? nullptr : const_specs.data();
     ein.const_count = static_cast<uint32_t>(const_specs.size());
+    ein.values = value_specs.empty() ? nullptr : value_specs.data();
+    ein.value_count = static_cast<uint32_t>(value_specs.size());
 
     ta_buf_t ebuf{};
     uint8_t api_hash[TA_HASH_SIZE]{};

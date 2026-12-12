@@ -13,6 +13,7 @@
  */
 
 #include "ta/format_v0.h"
+#include "ta_runtime/context.h"
 #include "ta_runtime/crypto.h"
 #include "ta_runtime/error_registry.h"
 #include "ta_runtime/format.h"
@@ -136,7 +137,7 @@ void run_stage1_e2e(const std::string &ta_cli, const std::string &sample_so) {
         };
         ta_export_build_input_t aein{
             TA_TRIPLET_LINUX_X86_64_V1, TA_ABI_PROFILE_STD, TA_CC_SYSV_AMD64,
-            nullptr, 0, afns, 2, nullptr, 0, nullptr, 0, nullptr, 0
+            nullptr, 0, afns, 2, nullptr, 0, nullptr, 0, nullptr, 0, nullptr, 0
         };
         ta_buf_t abuf{};
         CHECK_EQ(ta_build_export_block(&aein, &abuf, alloc_api_hash), TA_OK);
@@ -316,6 +317,40 @@ void run_stage1_e2e(const std::string &ta_cli, const std::string &sample_so) {
     CHECK_EQ(tick_b(), 102103u);
     CHECK_EQ(ta_lib_close(consumer_b, nullptr), TA_OK);
     CHECK_EQ(ta_lib_close(dependency, nullptr), TA_OK);
+
+    /* Context API also runs on builds without the optional static bootstrap. */
+    std::string counter_path = (tmp_dir / "counter.tadyn").string();
+    std::string pack_counter =
+        "\"" + ta_cli + "\" pack --in \"" + sample_so + "\" --out \"" + counter_path + "\"" +
+        " --id org.tantalum.counter --embed-export --fn sample_alloc_and_sum" +
+        " --fn sample_inc_and_get --fn sample_trigger_internal_err --pub-error sample::oom" +
+        " --init sample_init --fini sample_fini --sec \"" + sec_key_path + "\"";
+    CHECK_EQ(std::system(pack_counter.c_str()), 0);
+    ta_context_edge_t edge{"dep", "v1", 0};
+    ta_context_image_t images[] = {
+        {"counter.tadyn", "org.tantalum.counter", nullptr, nullptr, 0},
+        {"consumer.tadyn", "org.tantalum.consumer", nullptr, &edge, 1},
+    };
+    ta_context_t *ctx = nullptr;
+    uint32_t failed = 0;
+    CHECK_EQ(ta_context_prepare(tmp_dir.c_str(), images, 2, nullptr, &vopts_ok, &ctx, &failed), TA_OK);
+    CHECK_TRUE(!ta_context_get_fn(ctx, 1, "v1", 0));
+    CHECK_EQ(ta_context_activate(&ctx, &failed, nullptr), TA_OK);
+    CHECK_EQ(ta_context_activate(&ctx, &failed, nullptr), TA_ERR_INVALID_STATE);
+    auto tick = reinterpret_cast<inc_fn_t>(ta_context_get_fn(ctx, 1, "v1", 0));
+    CHECK_TRUE(tick && tick() == 101101u);
+    CHECK_EQ(ta_context_close(ctx), 0u);
+    ctx = nullptr;
+    edge.provider = 1;
+    CHECK_EQ(ta_context_prepare(tmp_dir.c_str(), images, 2, nullptr, &vopts_ok, &ctx, &failed),
+             TA_ERR_UNRESOLVED_IMPORT);
+    CHECK_TRUE(!ctx && failed == 1);
+    edge.provider = 0;
+    uint8_t wrong_pin[TA_HASH_SIZE]{};
+    images[0].payload_hash = wrong_pin;
+    CHECK_EQ(ta_context_prepare(tmp_dir.c_str(), images, 2, nullptr, &vopts_ok, &ctx, &failed),
+             TA_ERR_HASH_MISMATCH);
+    CHECK_TRUE(!ctx && failed == 0);
 
     std::string fail_init_path = (tmp_dir / "fail_init.tadyn").string();
     std::string pack_fail_init =

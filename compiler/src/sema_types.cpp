@@ -1117,6 +1117,15 @@ bool analyzer::eval_static_int_expr(const expr *e,
         out_val = vb->const_int;
         return true;
       }
+      return false;
+    }
+    // A module constant, the module's own or an imported one (`lim::max_len`).
+    if (auto mit = module_const_by_name_.find(e->text); mit != module_const_by_name_.end()) {
+      const auto &mc = res_.module_consts[mit->second];
+      if (!mc.is_array && mc.scalar.is_int) {
+        out_val = mc.scalar.ival;
+        return true;
+      }
     }
     return false;
   }

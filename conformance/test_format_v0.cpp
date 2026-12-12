@@ -237,11 +237,11 @@ void test_taex_canonical_roundtrip() {
 
     ta_export_build_input_t in_a{
         TA_TRIPLET_LINUX_X86_64_V1, TA_ABI_PROFILE_STD, TA_CC_SYSV_AMD64,
-        nullptr, 0, fns_a, 2, errs_a, 2, nullptr, 0, nullptr, 0
+        nullptr, 0, fns_a, 2, errs_a, 2, nullptr, 0, nullptr, 0, nullptr, 0
     };
     ta_export_build_input_t in_b{
         TA_TRIPLET_LINUX_X86_64_V1, TA_ABI_PROFILE_STD, TA_CC_SYSV_AMD64,
-        nullptr, 0, fns_b, 2, errs_b, 2, nullptr, 0, nullptr, 0
+        nullptr, 0, fns_b, 2, errs_b, 2, nullptr, 0, nullptr, 0, nullptr, 0
     };
 
     ta_buf_t buf_a{}, buf_b{};
@@ -279,7 +279,7 @@ void test_taex_negative_cases() {
     {
         ta_export_build_input_t custom_in{
             "abracadabra777", "gpu.std140", "my_fastcc",
-            nullptr, 0, nullptr, 0, nullptr, 0, nullptr, 0, nullptr, 0
+            nullptr, 0, nullptr, 0, nullptr, 0, nullptr, 0, nullptr, 0, nullptr, 0
         };
         ta_buf_t cbuf{};
         CHECK_EQ(ta_build_export_block(&custom_in, &cbuf, nullptr), TA_OK);
@@ -294,7 +294,7 @@ void test_taex_negative_cases() {
 
     ta_export_build_input_t in{
         TA_TRIPLET_LINUX_X86_64_V1, TA_ABI_PROFILE_STD, TA_CC_SYSV_AMD64,
-        nullptr, 0, nullptr, 0, nullptr, 0, nullptr, 0, nullptr, 0
+        nullptr, 0, nullptr, 0, nullptr, 0, nullptr, 0, nullptr, 0, nullptr, 0
     };
     ta_buf_t buf{};
     CHECK_EQ(ta_build_export_block(&in, &buf, nullptr), TA_OK);
@@ -354,16 +354,26 @@ void test_taex_enums_and_defaults() {
     consts[3].kind = TA_CONST_INT; consts[3].type_id = TA_TYPE_I8; consts[3].bits = static_cast<uint64_t>(-1);
     consts[4].kind = TA_CONST_AGG; consts[4].type_id = 68; consts[4].elems = pair_elems; consts[4].elem_count = 2;
 
+    // Exported module constants name values of the same table, sorted by name in the block.
+    const ta_value_spec_t values[2] = {{"zero_pair", 5}, {"greeting", 2}};
     ta_export_build_input_t in{
         TA_TRIPLET_LINUX_X86_64_V1, TA_ABI_PROFILE_STD, TA_CC_SYSV_AMD64,
-        types, 5, nullptr, 0, nullptr, 0, nullptr, 0, consts, 5
+        types, 5, nullptr, 0, nullptr, 0, nullptr, 0, consts, 5, values, 2
     };
     ta_buf_t buf{};
     CHECK_EQ(ta_build_export_block(&in, &buf, nullptr), TA_OK);
     ta_export_view_t v{};
     CHECK_EQ(ta_parse_export_block(buf.data, buf.len, &v), TA_OK);
-    CHECK_EQ(v.header.format_version, 4u);
+    CHECK_EQ(v.header.format_version, TA_EXPORT_FORMAT_VERSION);
     CHECK_EQ(v.header.const_count, 5u);
+    CHECK_EQ(v.header.value_count, 2u);
+    {
+      ta_str_slice_t n0{}, n1{};
+      CHECK_TRUE(ta_strpool_get(&v.strings, v.values[0].name_str, &n0));
+      CHECK_TRUE(ta_strpool_get(&v.strings, v.values[1].name_str, &n1));
+      CHECK_TRUE(std::string_view(n0.ptr, n0.len) == "greeting" && v.values[0].const_ref == 2u);
+      CHECK_TRUE(std::string_view(n1.ptr, n1.len) == "zero_pair" && v.values[1].const_ref == 5u);
+    }
     CHECK_EQ(v.types[2].kind, TA_TYPE_KIND_ENUM);
     CHECK_EQ(v.types[2].variant_count, 3u);
     CHECK_EQ(v.types[2].variants[2].value, 3u);
@@ -401,6 +411,17 @@ void test_taex_enums_and_defaults() {
     CHECK_EQ(ta_build_export_block(&in, &buf, nullptr), TA_ERR_INVALID_INDEX);
     consts[4].elems = pair_elems;
 
+    /* A constant names an existing value, once */
+    const ta_value_spec_t bad_ref[1] = {{"x", 6}};
+    const ta_value_spec_t twice[2] = {{"x", 1}, {"x", 2}};
+    ta_export_build_input_t with_values = in;
+    with_values.values = bad_ref;
+    with_values.value_count = 1;
+    CHECK_EQ(ta_build_export_block(&with_values, &buf, nullptr), TA_ERR_INVALID_INDEX);
+    with_values.values = twice;
+    with_values.value_count = 2;
+    CHECK_EQ(ta_build_export_block(&with_values, &buf, nullptr), TA_ERR_UNSORTED_TABLE);
+
     /* A composite variant needs `enum flags`; FLAGS needs a flags enum */
     ta_type_spec_t plain_enum = types[2];
     plain_enum.enum_flags = 0;
@@ -409,6 +430,8 @@ void test_taex_enums_and_defaults() {
     enum_only.type_count = 1;
     enum_only.consts = nullptr;
     enum_only.const_count = 0;
+    enum_only.values = nullptr;
+    enum_only.value_count = 0;
     CHECK_EQ(ta_build_export_block(&enum_only, &buf, nullptr), TA_ERR_INVALID_ARG);
     types[1].elem_type_id = 67;
     CHECK_EQ(ta_build_export_block(&in, &buf, nullptr), TA_ERR_INVALID_INDEX);
@@ -434,7 +457,7 @@ void test_taex_methods_and_impl_ifaces() {
     ta_fn_spec_t fns[1] = {{"cell.get", nullptr, TA_FN_FLAG_METHOD | TA_FN_FLAG_PURE, TA_TYPE_I32, recv, 1}};
     ta_export_build_input_t in{
         TA_TRIPLET_LINUX_X86_64_V1, TA_ABI_PROFILE_STD, TA_CC_SYSV_AMD64,
-        types, 1, fns, 1, nullptr, 0, ifs, 2, nullptr, 0
+        types, 1, fns, 1, nullptr, 0, ifs, 2, nullptr, 0, nullptr, 0
     };
     ta_buf_t buf{};
     CHECK_EQ(ta_build_export_block(&in, &buf, nullptr), TA_OK);
@@ -474,7 +497,7 @@ void test_tadyn_verify_payload_hash_and_ed25519() {
     ta_fn_spec_t fn{"hello", nullptr, TA_FN_FLAG_PURE, TA_TYPE_U32, nullptr, 0};
     ta_export_build_input_t ein{
         TA_TRIPLET_LINUX_X86_64_V1, TA_ABI_PROFILE_STD, TA_CC_SYSV_AMD64,
-        nullptr, 0, &fn, 1, nullptr, 0, nullptr, 0, nullptr, 0
+        nullptr, 0, &fn, 1, nullptr, 0, nullptr, 0, nullptr, 0, nullptr, 0
     };
     ta_buf_t taex{};
     uint8_t api_hash[TA_HASH_SIZE]{};

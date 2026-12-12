@@ -142,12 +142,17 @@ elseif(CASE STREQUAL "contract")
   file(WRITE "${WORK}/kit.ta" [=[
 module kit
 
+class scratch { a : i32 = 0 }
+
 export v1 {
   enum stream : u8 { input, output, diag = 7 }
   enum flags perm : u16 { read, write, exec, rw = read | write }
   class point {
     x : i32 = -7
     y : u64 = 18446744073709551615
+    fn sum() : i64 { return i64(x) + 1 }
+    // takes a class of abi(native): stays out of the contract
+    fn _fill(s : ref mut scratch) { s.a = x }
   }
   class config {
     s : stream = stream::diag
@@ -161,6 +166,14 @@ export v1 {
     plain : i32
   }
   fn describe(c : config) : i64 { return i64(c.s) * 100 + i64(c.at.x) }
+
+  // Constants: compile-time values for the client too.
+  max_len : const usize = 24
+  ratio : const f64 = -0.25
+  label : const view(u8) = "kit"
+  loud : const stream = stream::diag
+  masks : const array(u16, 3) = {1, 2, 4}
+  namespace limits { floor : const i32 = -40 }
 }
 ]=])
   file(WRITE "${WORK}/app.ta" [=[
@@ -173,10 +186,15 @@ fn main(args : view(view(u8))) : variant(i32, error) {
   if c.name != "kit \"v1\"" || c.scale != -0.5 || !c.on || c.plain != 0 { return 4 }
   if c.at.x != -7 || c.at.y != 3 { return 5 }
   pt := k::point{}
+  if pt.sum() != -6 { return 9 }
   if pt.y != 18446744073709551615 { return 8 }
   if c.pair[0] != -1 || c.pair[1] != 2 || c.raw != null { return 6 }
   d := k::config{s := k::stream::input}
   if k::describe(c) != 693 || k::describe(d) != -7 { return 7 }
+  b : array(u8, k::max_len) = {}
+  if b.len != 24 || k::ratio != -0.25 || k::label != "kit" || k::loud != k::stream::diag { return 10 }
+  if k::masks[2] != 4 || k::limits::floor != -40 { return 11 }
+  const if k::max_len != 24 { ta::compile_error("a constant of the contract is not a compile-time value") }
   return 0
 }
 ]=])
@@ -190,13 +208,42 @@ fn main(args : view(view(u8))) : variant(i32, error) {
   check_run(app 0 "")
 
   execute_process(COMMAND "${TA}" inspect "${WORK}/kit.taexp" OUTPUT_VARIABLE dump COMMAND_ERROR_IS_FATAL ANY)
-  foreach(line "Enum perm \\(flags\\)" "  rw = 3 \\(composite\\)" "  diag = 7"
+  if(NOT dump MATCHES "point\\.sum \\(params=1" OR dump MATCHES "_fill")
+    message(FATAL_ERROR "inspect of kit.taexp: methods are wrong:\n${dump}")
+  endif()
+  foreach(line "Constants:\n  label : tid=[0-9]+ = \"kit\"\n  limits::floor : tid=6 = -40\n"
+               "  masks : tid=[0-9]+ = {1, 2, 4}\n  max_len : tid=12 = 24\n  ratio : tid=11 = -0.25"
+               "Enum perm \\(flags\\)" "  rw = 3 \\(composite\\)" "  diag = 7"
                "  name : tid=[0-9]+ @[0-9]+ = \"kit \\\\\"v1\\\\\"\"" "  at : tid=[0-9]+ @[0-9]+ = {y := 3}"
                "  pair : tid=[0-9]+ @[0-9]+ = {-1, 2}" "  y : tid=9 @8 = 18446744073709551615")
     if(NOT dump MATCHES "${line}")
       message(FATAL_ERROR "inspect of kit.taexp lacks [${line}]:\n${dump}")
     endif()
   endforeach()
+
+  # A binary contract lists only what its client calls: a block exporting templates or `const fn`
+  # belongs to a source library and is no contract. Inner templates are the library's own.
+  file(WRITE "${WORK}/gen.ta" [=[
+module gen
+
+fn twice(x : any) : i32 { return i32(x) * 2 }
+
+export v1 {
+  fn run() : i32 { return twice(u8(3)) }
+}
+export v2 {
+  fn size() : i32 { return 1 }
+  fn pick(x : any) : i32 { return 2 }
+  const fn limit() : i32 { return 3 }
+}
+]=])
+  execute_process(COMMAND "${TA}" compile "${WORK}/gen.ta" -o "${WORK}/gen.taobj" --emit-exp "v1=${WORK}/gen.v1.taexp"
+                  OUTPUT_QUIET COMMAND_ERROR_IS_FATAL ANY)
+  execute_process(COMMAND "${TA}" compile "${WORK}/gen.ta" -o "${WORK}/gen.taobj" --emit-exp "v2=${WORK}/gen.v2.taexp"
+                  RESULT_VARIABLE status ERROR_VARIABLE err OUTPUT_QUIET)
+  if(status STREQUAL "0" OR NOT err MATCHES "export block 'v2' of gen cannot be a binary contract: it exports template fn pick, const fn limit")
+    message(FATAL_ERROR "gen.ta v2: expected the contract to be refused, got exit ${status}: ${err}")
+  endif()
 
   # A default that runs code cannot cross a binary contract, also in a class reached only
   # through an exported one.

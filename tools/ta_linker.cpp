@@ -4,6 +4,7 @@
  */
 
 #include "ta_linker.hpp"
+#include "ta_startup.hpp"
 #include "ta_exe_start.hpp"
 #include "ta_packer.hpp"
 #include "ta_process.hpp"
@@ -114,29 +115,151 @@ bool find_elf_section_addr_size(const std::vector<uint8_t> &elf_bytes,
                                 const char *sec_name,
                                 uint64_t &out_addr,
                                 uint64_t &out_size) {
-    if (elf_bytes.size() < sizeof(Elf64_Ehdr)) return false;
-    Elf64_Ehdr ehdr{};
-    std::memcpy(&ehdr, elf_bytes.data(), sizeof(ehdr));
-    if (ehdr.e_shnum == 0 || ehdr.e_shentsize != sizeof(Elf64_Shdr) ||
-        ehdr.e_shstrndx >= ehdr.e_shnum ||
-        ehdr.e_shoff + static_cast<size_t>(ehdr.e_shnum) * sizeof(Elf64_Shdr) > elf_bytes.size()) {
+    Elf64_Shdr sh{};
+    if (!elf_find_section(elf_bytes, sec_name, sh)) return false;
+    out_addr = sh.sh_addr;
+    out_size = sh.sh_size;
+    return true;
+}
+
+// Inspect only data. A provider may itself have unsatisfied dynamic imports at link time.
+bool read_dynamic_provider(DynamicProvider &p, const std::string &triplet,
+                           const ta_elf_verify_opts_t &opts) {
+    std::vector<uint8_t> bytes;
+    if (!read_bytes(p.path, bytes)) {
+        std::cerr << "error: cannot read --provider-dyn file: " << p.path << '\n';
         return false;
     }
-    Elf64_Shdr shstr{};
-    std::memcpy(&shstr, elf_bytes.data() + ehdr.e_shoff + static_cast<size_t>(ehdr.e_shstrndx) * sizeof(Elf64_Shdr),
-                sizeof(shstr));
-    if (shstr.sh_offset + shstr.sh_size > elf_bytes.size()) return false;
-    const char *strtab = reinterpret_cast<const char *>(elf_bytes.data() + shstr.sh_offset);
-    for (uint16_t i = 0; i < ehdr.e_shnum; ++i) {
-        Elf64_Shdr sh{};
-        std::memcpy(&sh, elf_bytes.data() + ehdr.e_shoff + static_cast<size_t>(i) * sizeof(Elf64_Shdr), sizeof(sh));
-        if (sh.sh_name < shstr.sh_size && std::strcmp(strtab + sh.sh_name, sec_name) == 0) {
-            out_addr = sh.sh_addr;
-            out_size = sh.sh_size;
-            return true;
+    ta_elf_verify_result_t verified{};
+    ta_status_t st = ta_verify_tadyn_bytes(bytes.data(), bytes.size(), &opts, &verified);
+    if (st != TA_OK) {
+        std::cerr << "error: invalid dynamic provider " << p.path << ": " << ta_status_str(st) << '\n';
+        return false;
+    }
+    const auto &manifest = verified.manifest;
+    const bool compatible = triplet == manifest.header.target_triplet;
+    p.library_id = pool_str(manifest.strings, manifest.header.library_id_str);
+    std::memcpy(p.payload_hash, verified.payload_hash, TA_HASH_SIZE);
+    uint32_t index = 0;
+    std::string section;
+    for (; index < manifest.header.export_count; ++index) {
+        const auto &entry = manifest.exports[index];
+        if (pool_str(manifest.strings, entry.name_str) != p.block) continue;
+        if (entry.is_embedded) section = pool_str(manifest.strings, entry.section_name_str);
+        break;
+    }
+    const auto imports = elf_section_data(bytes, TA_SEC_IMPORTS);
+    const bool missing_imports = manifest.header.import_lib_count && imports.empty();
+    if (!imports.empty()) p.imports.assign(imports.begin(), imports.end());
+    ta_elf_verify_result_free(&verified);
+    if (missing_imports) {
+        std::cerr << "error: missing imports in " << p.path << '\n';
+        return false;
+    }
+    if (!compatible || section.empty()) {
+        std::cerr << "error: dynamic provider " << p.path << " requires target " << triplet
+                  << " and embedded export block '" << p.block << "'\n";
+        return false;
+    }
+    const auto data = elf_section_data(bytes, section);
+    ta_export_view_t contract{};
+    if (ta_parse_export_block(data.data(), data.size(), &contract) != TA_OK) {
+        std::cerr << "error: invalid dynamic export block in " << p.path << '\n';
+        return false;
+    }
+    std::memcpy(p.api_hash, contract.exec_api_hash, TA_HASH_SIZE);
+    for (uint32_t i = 0; i < contract.header.fn_count; ++i)
+        p.functions.push_back(pool_str(contract.strings, contract.fns[i].name_str));
+    for (uint32_t i = 0; i < contract.header.pub_error_count; ++i)
+        p.errors.insert(pool_str(contract.strings, contract.pub_error_strs[i]));
+    ta_export_view_free(&contract);
+
+    const auto binding_data = elf_section_data(bytes, TA_SEC_BINDINGS);
+    ta_bindings_view_t bindings{};
+    st = ta_parse_bindings(binding_data.data(), binding_data.size(), &bindings);
+    std::vector<bool> bound(p.functions.size());
+    if (st == TA_OK) {
+        for (uint32_t i = 0; i < bindings.header.fn_bind_count; ++i) {
+            const auto &fn = bindings.fn_bindings[i];
+            if (fn.export_idx != index) continue;
+            if (fn.fn_idx >= bound.size() || bound[fn.fn_idx]) {
+                st = TA_ERR_INVALID_INDEX;
+                break;
+            }
+            bound[fn.fn_idx] = true;
         }
     }
-    return false;
+    ta_bindings_view_free(&bindings);
+    if (st != TA_OK || std::find(bound.begin(), bound.end(), false) != bound.end()) {
+        std::cerr << "error: invalid or missing function binding in " << p.path << '\n';
+        return false;
+    }
+    return true;
+}
+
+std::string import_stub(uint32_t slot) {
+    return "__ta_istub_" + std::to_string(slot);
+}
+
+bool assemble_import_stubs(const fs::path &scratch, uint32_t count, std::vector<std::string> &ld_args) {
+    const auto source = scratch / "imports.s";
+    const auto object = (scratch / "imports.o").string();
+    std::ofstream out(source);
+    out << ".section " TA_SEC_IMPORT_SLOTS ",\"aw\",@progbits\n.p2align 3\n"
+           ".Lslots: .zero " << uint64_t(count) * 8 << "\n.text\n";
+    // Only generated numeric names reach the assembler. The tail jump preserves
+    // both the argument registers and the caller's return address.
+    for (uint32_t i = 0; i < count; ++i) {
+        const auto name = import_stub(i);
+        out << ".globl " << name << "\n.hidden " << name << "\n.type " << name << ",@function\n"
+            << name << ": jmp *.Lslots+" << uint64_t(i) * 8 << "(%rip)\n"
+            << ".size " << name << ", .-" << name << '\n';
+    }
+    out << ".section .note.GNU-stack,\"\",@progbits\n";
+    out.close();
+    if (!out || run_exec({"as", "--64", "-o", object, source.string()}) != 0) {
+        std::cerr << "error: cannot assemble dynamic import stubs\n";
+        return false;
+    }
+    ld_args.push_back(object);
+    return true;
+}
+
+bool encode_dynamic_imports(DynamicProviders &providers, uint32_t &count, std::vector<uint8_t> &bytes) {
+    std::vector<ta_import_lib_spec_t> libs;
+    std::vector<std::vector<ta_import_sym_spec_t>> symbols;
+    // ta_build_imports sorts by alias. TAER owner_idx must use exactly that order.
+    for (auto &[name, p] : providers) {
+        if (!p.used) continue;
+        p.import_index = static_cast<uint32_t>(libs.size());
+        auto &syms = symbols.emplace_back();
+        for (const auto &[fn, slot] : p.slots)
+            syms.push_back({fn, p.functions[fn].c_str(), slot});
+        auto &lib = libs.emplace_back();
+        lib.alias = name.c_str();
+        lib.block = p.block.c_str();
+        std::memcpy(lib.expected_api_hash, p.api_hash, TA_HASH_SIZE);
+        lib.policy_kind = p.policy;
+        if (p.policy == TA_POLICY_EXACT_PAYLOAD_HASH) {
+            lib.exact_hash_count = 1;
+            lib.exact_hashes = p.payload_hash;
+        } else {
+            lib.required_lib_id = p.library_id.c_str();
+        }
+        lib.syms = syms.data();
+        lib.sym_count = static_cast<uint32_t>(syms.size());
+    }
+    count = static_cast<uint32_t>(libs.size());
+    if (!count) return true;
+    ta_buf_t buf{};
+    const auto st = ta_build_imports(libs.data(), count, &buf);
+    if (st != TA_OK) {
+        std::cerr << "error: build .ta.imports failed: " << ta_status_str(st) << '\n';
+        return false;
+    }
+    bytes.assign(buf.data, buf.data + buf.len);
+    ta_buf_free(&buf);
+    return true;
 }
 
 struct OwnedExportFrag {
@@ -359,6 +482,7 @@ bool split_error_key(const std::string &key, std::string &scope, std::string &pa
  * the same one. Its owner is the declaring module. */
 bool assign_executable_errors(std::vector<LoadedObj> &objects,
                               const std::function<const LoadedObj *(const LoadedObj &, const std::string &)> &provider_of,
+                              const std::function<bool(const LoadedObj &, const std::string &)> &is_dynamic,
                               std::vector<OwnedLinkIdReq> &errors, std::vector<std::string> &owners) {
     std::map<std::pair<std::string, std::string>, uint32_t> ids; // (module, path) -> id
     std::map<std::pair<std::string, std::string>, bool> declared; // (module, path) -> exported
@@ -396,6 +520,7 @@ bool assign_executable_errors(std::vector<LoadedObj> &objects,
                     std::cerr << "error: invalid error reference in '" << object.id << "'\n";
                     return false;
                 }
+                if (is_dynamic(object, alias)) continue; // the bootstrap binds this slot
                 const LoadedObj *provider = provider_of(object, alias);
                 if (!provider) {
                     std::cerr << "error: unresolved error import '" << alias << "::" << path << "' for '"
@@ -959,6 +1084,9 @@ int cmd_link(int argc, char **argv) {
     };
     std::map<std::string, ProviderDef> providers;
     std::vector<ProviderExpSpec> provider_exps;
+    DynamicProviders dynamic;
+    Startup startup;
+    std::map<std::string, uint8_t> dynamic_policies;
     std::set<std::string> provider_obj_ids;
     std::set<std::string> export_from_ids;
     std::string export_exp_path;
@@ -1003,6 +1131,36 @@ int cmd_link(int argc, char **argv) {
         }
         else if (arg == "--require-signed") require_signed = true;
         else if (arg == "--no-embed-export") embed_export = false;
+        else if (executable && arg == "--boot-archive" && i + 1 < argc) startup.archive = argv[++i];
+        else if (arg == "--provider-dyn" && i + 1 < argc) {
+            const std::string spec = argv[++i];
+            const auto eq = spec.find('=');
+            const auto colon = spec.rfind(':');
+            const bool has_block = colon != std::string::npos && colon > eq;
+            if (!eq || eq == std::string::npos || eq + 1 == spec.size() ||
+                (has_block && (colon == eq + 1 || colon + 1 == spec.size()))) {
+                std::cerr << "error: --provider-dyn expects name=path.tadyn[:block]\n";
+                return 1;
+            }
+            auto [it, fresh] = dynamic.try_emplace(spec.substr(0, eq));
+            if (!fresh) {
+                std::cerr << "error: duplicate dynamic provider '" << it->first << "'\n";
+                return 1;
+            }
+            it->second.path = spec.substr(eq + 1, has_block ? colon - eq - 1 : std::string::npos);
+            it->second.block = has_block ? spec.substr(colon + 1) : "v1";
+        }
+        else if (arg == "--dyn-policy" && i + 1 < argc) {
+            const std::string spec = argv[++i];
+            const auto eq = spec.find('=');
+            const auto policy = eq == std::string::npos ? "" : spec.substr(eq + 1);
+            if (!eq || (policy != "publisher" && policy != "exact") ||
+                !dynamic_policies.emplace(spec.substr(0, eq), policy == "publisher" ?
+                    TA_POLICY_PUBLISHER_ONLY : TA_POLICY_EXACT_PAYLOAD_HASH).second) {
+                std::cerr << "error: expected unique --dyn-policy name=exact|publisher\n";
+                return 1;
+            }
+        }
         else if (arg == "--provider-exp" && i + 1 < argc) {
             /* Format: prov_name=path.taexp:obj_id:block */
             std::string spec = argv[++i];
@@ -1108,11 +1266,51 @@ int cmd_link(int argc, char **argv) {
         return 1;
     }
 
+    const bool boot = executable && !dynamic.empty();
+    if (boot) {
+        if (root_paths.empty()) {
+            std::cerr << "error: dynamic executable requires --root <publisher.takey>\n";
+            return 1;
+        }
+        if (startup.archive.empty()) {
+            startup.archive = fs::read_symlink("/proc/self/exe").parent_path().parent_path() /
+                              "lib/tantalum/linux-x86_64-v1/libta_boot.a";
+        }
+        if (!fs::is_regular_file(startup.archive)) {
+            std::cerr << "error: missing bootstrap archive " << startup.archive
+                      << " (configure TA_SODIUM_STATIC or pass --boot-archive)\n";
+            return 1;
+        }
+        startup.archive = fs::absolute(startup.archive);
+    } else if (!startup.archive.empty()) {
+        std::cerr << "error: --boot-archive requires --provider-dyn\n";
+        return 1;
+    }
+    for (const auto &[name, policy] : dynamic_policies) {
+        auto it = dynamic.find(name);
+        if (it == dynamic.end()) {
+            std::cerr << "error: --dyn-policy names unknown dynamic provider '" << name << "'\n";
+            return 1;
+        }
+        it->second.policy = policy;
+    }
+    for (const auto &[name, p] : dynamic) {
+        if (providers.contains(name) || std::any_of(provider_exps.begin(), provider_exps.end(),
+            [&](const auto &exp) { return exp.prov_name == name; })) {
+            std::cerr << "error: both static and dynamic definitions of provider '" << name << "'\n";
+            return 1;
+        }
+    }
+
     /* Build offline trust store if --root given (enforced on all .talib inputs!) */
     ta_trust_store_t *store = nullptr;
     uint64_t eff_now = has_now_unix ? now_unix : static_cast<uint64_t>(std::time(nullptr));
     if (!root_paths.empty()) {
         store = ta_trust_store_create();
+        if (!store) {
+            std::cerr << "error: cannot create trust store\n";
+            return 1;
+        }
         for (const auto &rp : root_paths) {
             std::vector<uint8_t> kb;
             uint8_t rpk[TA_PUBKEY_SIZE]{};
@@ -1121,9 +1319,15 @@ int cmd_link(int argc, char **argv) {
                 ta_trust_store_destroy(store);
                 return 1;
             }
-            ta_trust_store_add_root(store, rpk);
+            if (boot) startup.roots.insert(startup.roots.end(), rpk, rpk + TA_PUBKEY_SIZE);
+            if (ta_trust_store_add_root(store, rpk) != TA_OK) {
+                std::cerr << "error: cannot load trust root " << rp << '\n';
+                ta_trust_store_destroy(store);
+                return 1;
+            }
         }
-        std::vector<std::vector<uint8_t>> tdocs(trust_paths.size());
+        auto &tdocs = startup.documents;
+        tdocs.resize(trust_paths.size());
         std::vector<const uint8_t *> tptrs;
         std::vector<size_t> tlens;
         for (size_t ti = 0; ti < trust_paths.size(); ++ti) {
@@ -1185,6 +1389,13 @@ int cmd_link(int argc, char **argv) {
         }
         if (objs[i].target_triplet != objs[0].target_triplet) {
             std::cerr << "error: target_triplet mismatch across link inputs\n";
+            ta_trust_store_destroy(store);
+            return 1;
+        }
+    }
+    for (auto &[name, p] : dynamic) {
+        const ta_elf_verify_opts_t opts{nullptr, TA_SIG_ROLE_PUBLISHER, store, eff_now};
+        if (!read_dynamic_provider(p, objs[0].target_triplet, opts)) {
             ta_trust_store_destroy(store);
             return 1;
         }
@@ -1293,20 +1504,37 @@ int cmd_link(int argc, char **argv) {
         }
     }
 
-    if (executable) {
-        auto provider_of = [&](const LoadedObj &o, const std::string &alias) -> const LoadedObj * {
-            auto bit = effective_binds.find({o.id, alias});
-            if (bit == effective_binds.end()) return nullptr;
-            for (const auto &ps : provider_exps) {
-                if (ps.prov_name != bit->second) continue;
-                for (const auto &p : objs) {
-                    if (p.id == ps.obj_id) return &p;
-                }
+    // Explicit (including transitive) bindings take precedence over matching aliases.
+    auto bound_name = [&](const LoadedObj &o, const std::string &alias) -> const std::string & {
+        const auto bit = effective_binds.find({o.id, alias});
+        return bit == effective_binds.end() ? alias : bit->second;
+    };
+
+    // The object a library imported through a .taexp is bound to, for object `o` and its alias.
+    auto provider_of = [&](const LoadedObj &o, const std::string &alias) -> const LoadedObj * {
+        auto bit = effective_binds.find({o.id, alias});
+        if (bit == effective_binds.end()) return nullptr;
+        for (const auto &ps : provider_exps) {
+            if (ps.prov_name != bit->second) continue;
+            for (const auto &p : objs) {
+                if (p.id == ps.obj_id) return &p;
             }
-            return nullptr;
-        };
-        if (!assign_executable_errors(objs, provider_of, executable_errors, executable_error_owners)) return 1;
+        }
+        return nullptr;
+    };
+    auto is_dynamic = [&](const LoadedObj &o, const std::string &alias) {
+        return dynamic.contains(bound_name(o, alias));
+    };
+    if (executable && !assign_executable_errors(objs, provider_of, is_dynamic, executable_errors, executable_error_owners)) {
+        return 1;
     }
+    // The objects whose export fragments make up the export block of a .tadyn, by module.
+    auto contributes = [&](const LoadedObj &o) {
+        return !executable && (!export_from_ids.empty() ? export_from_ids.contains(o.id) : !provider_obj_ids.contains(o.id));
+    };
+    std::map<std::string, bool> exporting_modules; // module -> its exports form the block
+    for (const auto &o : objs) exporting_modules[o.module] = exporting_modules[o.module] || contributes(o);
+    std::map<std::string, std::string> public_error_module; // a public error path -> its module
 
     /* Prepare rewritten scratch objects: rebind service imports & unique link-id targets */
     std::error_code output_error;
@@ -1321,7 +1549,10 @@ int cmd_link(int argc, char **argv) {
     if (scratch.empty()) return 1;
     const auto linked_image = (scratch / "linked").string();
     std::vector<std::string> ld_args;
-    if (executable) {
+    if (boot) {
+        ld_args = {"cc", "-static", "-no-pie", "-Wl,--gc-sections,-z,noexecstack,--build-id=none",
+                   "-o", linked_image};
+    } else if (executable) {
         const auto source = scratch / "start.s";
         const auto start = (scratch / "start.o").string();
         if (!write_exe_start(source, executable_errors, executable_error_owners) ||
@@ -1348,7 +1579,10 @@ int cmd_link(int argc, char **argv) {
         bool is_own_export = false;
         std::string path;
         std::string unique_sym;
+        std::string module;
+        const DynamicProvider *imported = nullptr;
     };
+    uint32_t slot_count = 0;
     std::vector<PendingPatch> patches;
     std::vector<PendingErrorSlot> pending_errors;
     std::map<std::string, std::set<std::string>> domain_entities;
@@ -1367,12 +1601,12 @@ int cmd_link(int argc, char **argv) {
             "--remove-section=" TA_SEC_CONTRACT_PFX "*"
         };
         uint64_t error_section_address = 0, error_section_size = 0;
-        if (executable && find_elf_section_addr_size(o.raw, TA_SEC_ERROR_SLOTS, error_section_address,
+        if (executable && !boot && find_elf_section_addr_size(o.raw, TA_SEC_ERROR_SLOTS, error_section_address,
                                                      error_section_size) && error_section_size != 0) {
             oc_args.push_back("--set-section-flags=" TA_SEC_ERROR_SLOTS "=alloc,load,readonly,data,contents");
         }
         uint64_t hooks_address = 0, hooks_size = 0;
-        if (executable && find_elf_section_addr_size(o.raw, TA_SEC_RT_HOOKS, hooks_address, hooks_size)) {
+        if (executable && !boot && find_elf_section_addr_size(o.raw, TA_SEC_RT_HOOKS, hooks_address, hooks_size)) {
             // A C-identifier name makes ld define __start_/__stop_ta_rt_hooks for _start.
             oc_args.push_back("--rename-section=" TA_SEC_RT_HOOKS "=ta_rt_hooks");
         }
@@ -1382,6 +1616,26 @@ int cmd_link(int argc, char **argv) {
             if (!is_safe_elf_sym(imp.local_sym)) {
                 std::cerr << "error: invalid ELF symbol name in import: " << imp.local_sym << "\n";
                 return 1;
+            }
+            auto dyn = dynamic.find(bound_name(o, imp.alias));
+            if (dyn != dynamic.end()) {
+                auto &p = dyn->second;
+                if (p.block != imp.block || std::memcmp(p.api_hash, imp.expected_api_hash, TA_HASH_SIZE)) {
+                    std::cerr << "error: block or API hash mismatch binding '" << o.id << ":" << imp.alias
+                              << "' to dynamic provider '" << dyn->first << "'\n";
+                    return 1;
+                }
+                if (imp.fn_idx >= p.functions.size() || p.functions[imp.fn_idx] != imp.fn_name) {
+                    std::cerr << "error: dynamic provider '" << dyn->first << "' does not export '"
+                              << imp.fn_name << "' at fn_idx " << imp.fn_idx << '\n';
+                    return 1;
+                }
+                p.used = true;
+                auto [slot, fresh] = p.slots.try_emplace(imp.fn_idx, slot_count);
+                if (fresh) ++slot_count;
+                oc_args.push_back("--redefine-sym");
+                oc_args.push_back(imp.local_sym + "=" + import_stub(slot->second));
+                continue;
             }
             auto bit = effective_binds.find({o.id, imp.alias});
             if (bit == effective_binds.end()) {
@@ -1430,19 +1684,54 @@ int cmd_link(int argc, char **argv) {
                 usym = rit->second;
             }
             if (is_error_domain(l.domain_key)) {
-                // In a .tadyn an error is keyed by its path: one a module imports names the
-                // path the declaring module gives it; one of a library bound statically, the
-                // path that library exports.
-                if (!executable) {
-                    std::string scope, path = l.entity_key;
-                    if (l.domain_key != "__ta_err_own" && l.domain_key != "__ta_err_int" &&
-                        !split_error_key(l.entity_key, scope, path)) {
-                        std::cerr << "error: invalid error reference in '" << o.id << "'\n";
-                        return 1;
+                // In a .tadyn an error of a module whose exports make up the export block and
+                // that it exports is public: keyed by the block and its path, which importers of
+                // the library name too. Every other error is the image's own, keyed by its
+                // module and path. Either way its owner is the declaring module.
+                if (!executable || (boot && l.domain_key == "__ta_err_lib")) {
+                    std::string module = o.module, path = l.entity_key;
+                    bool exported = l.domain_key == "__ta_err_own";
+                    if (l.domain_key != "__ta_err_own" && l.domain_key != "__ta_err_int") {
+                        std::string scope;
+                        if (!split_error_key(l.entity_key, scope, path)) {
+                            std::cerr << "error: invalid error reference in '" << o.id << "'\n";
+                            return 1;
+                        }
+                        module = scope;
+                        exported = l.domain_key != "__ta_err_src_int";
+                        if (l.domain_key == "__ta_err_lib") {
+                            auto dyn = dynamic.find(bound_name(o, scope));
+                            if (dyn != dynamic.end()) {
+                                auto &p = dyn->second;
+                                if (!p.errors.contains(path)) {
+                                    std::cerr << "error: dynamic provider '" << dyn->first
+                                              << "' does not export error '" << path << "'\n";
+                                    return 1;
+                                }
+                                p.used = true;
+                                pending_errors.push_back({false, path, usym, {}, &p});
+                                continue;
+                            }
+                            if (boot) continue; // static ID already assigned
+                            const LoadedObj *provider = provider_of(o, scope);
+                            if (!provider) {
+                                std::cerr << "error: unresolved error import '" << scope << "::" << path << "' for '"
+                                          << o.id << "'\n";
+                                return 1;
+                            }
+                            module = provider->module;
+                        }
                     }
-                    const bool own = l.domain_key == "__ta_err_own" || l.domain_key == "__ta_err_src_own" ||
-                                     l.domain_key == "__ta_err_lib";
-                    pending_errors.push_back({own, path, usym});
+                    const bool is_public = exported && exporting_modules[module];
+                    if (is_public) {
+                        auto [pit, fresh] = public_error_module.try_emplace(path, module);
+                        if (!fresh && pit->second != module) {
+                            std::cerr << "error: modules '" << pit->second << "' and '" << module
+                                      << "' both export error '" << path << "' from one library\n";
+                            return 1;
+                        }
+                    }
+                    pending_errors.push_back({is_public, path, usym, module});
                 }
                 continue;
             }
@@ -1452,8 +1741,7 @@ int cmd_link(int argc, char **argv) {
             patches.push_back({l.domain_key, l.entity_key, usym, l.target_offset, l.is_domain_count});
         }
 
-        const bool contribute_exports = !executable &&
-            (!export_from_ids.empty() ? export_from_ids.contains(o.id) : !provider_obj_ids.contains(o.id));
+        const bool contribute_exports = contributes(o);
         if (contribute_exports) {
             for (const auto &e : o.exports) {
                 if (e.block_name == export_name) {
@@ -1476,16 +1764,66 @@ int cmd_link(int argc, char **argv) {
         ld_args.push_back(rew_o);
     }
 
+    uint32_t import_count = 0;
+    std::vector<uint8_t> import_bytes;
+    if (!encode_dynamic_imports(dynamic, import_count, import_bytes)) return 1;
+    if (slot_count && !assemble_import_stubs(scratch, slot_count, ld_args)) return 1;
+
+    // Reserve the exact TAER size before ld. Final slot indices are only
+    // available once ld has laid out all of the executable's input objects.
+    auto program_errors = [&](const std::vector<uint8_t> *elf, std::vector<uint8_t> &bytes) {
+        if (pending_errors.empty()) return true;
+        uint64_t addr = 0, size = 0;
+        if (elf && !find_elf_section_addr_size(*elf, TA_SEC_ERROR_SLOTS, addr, size)) return false;
+        std::vector<ta_error_key_spec_t> specs;
+        for (const auto &e : pending_errors) {
+            uint64_t rva = 0;
+            if (elf && (!elf_find_symbol_rva(*elf, e.unique_sym, rva) ||
+                        rva < addr || rva - addr >= size || (rva - addr) % 4)) return false;
+            specs.push_back({TA_ERR_IMPORTED_API, e.imported->import_index, e.path.c_str(),
+                             static_cast<uint32_t>((rva - addr) / 4), nullptr});
+        }
+        ta_buf_t buf{};
+        if (ta_build_errors(specs.data(), specs.size(), &buf) != TA_OK) return false;
+        bytes.assign(buf.data, buf.data + buf.len);
+        ta_buf_free(&buf);
+        return true;
+    };
+    std::vector<uint8_t> boot_errors;
+    if (boot) {
+        for (size_t i = 0; i < executable_errors.size(); ++i)
+            startup.errors.emplace_back(executable_error_owners[i], executable_errors[i].entity_key);
+        if (!program_errors(nullptr, boot_errors)) {
+            std::cerr << "error: cannot encode startup errors\n";
+            return 1;
+        }
+        if (!startup.assemble(scratch, destination, dynamic, import_bytes, boot_errors.size(), ld_args)) return 1;
+    }
+
     /* RELRO layout: every slot section the loader patches and then seals read-only gets pages of
      * its own (page-aligned start, size rounded up to whole pages), so sealing it can never
      * leave it writable next to ordinary data or make ordinary data read-only. */
-    if (!executable) {
+    if (!executable || boot) {
         std::string script;
         for (const char *sec : {TA_SEC_IMPORT_SLOTS, TA_SEC_ERROR_SLOTS, TA_SEC_RT_HOOKS}) {
-            bool present = false;
+            const bool generated = slot_count && std::string_view(sec) == TA_SEC_IMPORT_SLOTS;
+            bool present = generated;
             for (const auto &o : objs) {
                 uint64_t a = 0, sz = 0;
-                if (find_elf_section_addr_size(o.raw, sec, a, sz) && sz != 0) { present = true; break; }
+                if (find_elf_section_addr_size(o.raw, sec, a, sz) && sz != 0) {
+                    if (generated) {
+                        std::cerr << "error: input already contains import slots: " << o.path << '\n';
+                        return 1;
+                    }
+                    present = true;
+                    break;
+                }
+            }
+            if (boot) {
+                const std::string prefix = std::string_view(sec) == TA_SEC_IMPORT_SLOTS ? "__ta_import" :
+                                           std::string_view(sec) == TA_SEC_ERROR_SLOTS ? "__ta_error" : "__ta_hook";
+                script += "  HIDDEN(" + prefix + "_base = " + (present ? std::string("ADDR(") + sec + ")" : "0") + ");\n";
+                script += "  HIDDEN(" + prefix + "_bytes = " + (present ? std::string("SIZEOF(") + sec + ")" : "0") + ");\n";
             }
             if (!present) continue;
             script += std::string("  ") + sec + " ALIGN(" + std::to_string(TA_RELRO_PAGE_SIZE) + ") : { KEEP(*(" +
@@ -1543,7 +1881,17 @@ int cmd_link(int argc, char **argv) {
     }
 
     if (executable) {
-        if (!patches.empty() && !write_bytes(linked_image, elf_bytes.data(), elf_bytes.size())) {
+        if (!boot_errors.empty()) {
+            Elf64_Shdr sh{};
+            if (!program_errors(&elf_bytes, boot_errors) ||
+                !elf_find_section(elf_bytes, TA_SEC_ERRORS, sh) || sh.sh_size != boot_errors.size() ||
+                sh.sh_offset > elf_bytes.size() || sh.sh_size > elf_bytes.size() - sh.sh_offset) {
+                std::cerr << "error: cannot resolve program error slots\n";
+                return 1;
+            }
+            std::memcpy(elf_bytes.data() + sh.sh_offset, boot_errors.data(), boot_errors.size());
+        }
+        if ((!patches.empty() || !boot_errors.empty()) && !write_bytes(linked_image, elf_bytes.data(), elf_bytes.size())) {
             std::cerr << "error: cannot write patched executable\n";
             return 1;
         }
@@ -1722,9 +2070,11 @@ int cmd_link(int argc, char **argv) {
                 return 1;
             }
             ta_error_key_spec_t es{};
-            es.kind = pe.is_own_export ? TA_ERR_OWN_EXPORT : TA_ERR_INTERNAL_FILE;
-            es.owner_idx = 0;
+            es.kind = pe.imported ? TA_ERR_IMPORTED_API :
+                      pe.is_own_export ? TA_ERR_OWN_EXPORT : TA_ERR_INTERNAL_FILE;
+            es.owner_idx = pe.imported ? pe.imported->import_index : 0;
             es.path = pe.path.c_str();
+            es.module = pe.module.c_str();
             es.slot_idx = static_cast<uint32_t>((sym_rva - es_addr) / 4u);
             especs.push_back(es);
         }
@@ -1745,6 +2095,8 @@ int cmd_link(int argc, char **argv) {
     min.fini_rva = fini_rva;
     min.exports = &mexp;
     min.export_count = 1;
+    min.import_lib_count = import_count;
+    min.import_slot_count = slot_count;
     min.error_slot_count = error_slot_count;
 
     st = ta_build_manifest(&min, &man_buf);
@@ -1763,6 +2115,9 @@ int cmd_link(int argc, char **argv) {
     added.push_back({TA_SEC_BINDINGS, 1, 0, {bind_buf.data, bind_buf.data + bind_buf.len}});
     if (embed_export) {
         added.push_back({exp_sec, 1, 0, {taex_buf.data, taex_buf.data + taex_buf.len}});
+    }
+    if (import_count) {
+        added.push_back({TA_SEC_IMPORTS, 1, 0, std::move(import_bytes)});
     }
     if (err_buf.len > 0) {
         added.push_back({TA_SEC_ERRORS, 1, 0, {err_buf.data, err_buf.data + err_buf.len}});

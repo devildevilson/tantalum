@@ -46,7 +46,8 @@ struct Dependency {
     std::string block;
     tavl_position position;
     std::string alias;
-    bool runtime = false;
+    bool runtime = false; // staged only, not a binary import
+    bool dynamic = false; // selected library form
 };
 
 struct LocatedPath {
@@ -253,7 +254,7 @@ std::vector<size_t> dependency_closure(const std::vector<Target> &targets, std::
     std::set<size_t> seen(ordered.begin(), ordered.end());
     for (size_t i = 0; i < ordered.size(); ++i) {
         for (const auto &dep : targets[ordered[i]].deps) {
-            if (!dep.runtime && seen.insert(dep.target).second) ordered.push_back(dep.target);
+            if (!dep.dynamic && seen.insert(dep.target).second) ordered.push_back(dep.target);
         }
     }
     return ordered;
@@ -446,6 +447,13 @@ void resolve_dependencies(std::vector<Target> &targets, size_t index) {
             std::string name;
             std::string block;
             const tavl_value *link = nullptr;
+            bool dynamic = runtime;
+            auto select_form = [&](const tavl_value *value) {
+                const auto &form = require_string(value, "dependency link");
+                if (form != "dynamic" && (runtime || form != "static"))
+                    throw ConfigError(value->position, runtime ? "runtime_deps require dynamic" : "link must be static or dynamic");
+                dynamic = form == "dynamic";
+            };
             if (entry.kind == tavl_kind::object_v) {
                 check_keys(entry, {"name", "block", "link"}, where);
                 name = require_string(find_field(entry, "name"), where + ".name", entry.position);
@@ -499,22 +507,15 @@ void resolve_dependencies(std::vector<Target> &targets, size_t index) {
                     }
                 }
                 if (!link) {
-                    if (const auto *configured = find_field(config, "link")) {
-                        const auto &form = require_string(configured, "dependency link");
-                        if (form != (runtime ? "dynamic" : "static")) {
-                            throw ConfigError(configured->position, "use runtime_deps for staged .tadyn libraries; binary imports currently require static linking");
-                        }
-                    }
+                    if (const auto *configured = find_field(config, "link")) select_form(configured);
                 }
             }
-            if (link && require_string(link, "dependency link") != (runtime ? "dynamic" : "static")) {
-                throw ConfigError(link->position, "use runtime_deps for staged .tadyn libraries; binary imports currently require static linking");
-            }
+            if (link) select_form(link);
             if (!resolved) throw ConfigError(entry.position, where + ": unknown library " + name);
             const auto &provider = targets[*resolved];
             if (!provider.enabled) throw ConfigError(entry.position, where + ": disabled target " + name);
-            if (runtime ? !provider.dynamic_library : !provider.static_library) {
-                throw ConfigError(entry.position, where + ": " + name + (runtime ? " must offer the dynamic form" : " must offer the static form"));
+            if (dynamic ? !provider.dynamic_library : !provider.static_library) {
+                throw ConfigError(entry.position, where + ": " + name + (dynamic ? " must offer the dynamic form" : " must offer the static form"));
             }
             if (!seen.emplace(*resolved, runtime).second) throw ConfigError(entry.position, where + ": repeated dependency " + name);
             if (!runtime && block.empty()) {
@@ -524,7 +525,7 @@ void resolve_dependencies(std::vector<Target> &targets, size_t index) {
             if (!block.empty() && std::find(provider.exports.begin(), provider.exports.end(), block) == provider.exports.end()) {
                 throw ConfigError(entry.position, where + ": " + name + " does not export block " + block);
             }
-            target.deps.push_back({*resolved, std::move(block), entry.position, name, runtime});
+            target.deps.push_back({*resolved, std::move(block), entry.position, name, runtime, dynamic});
         }
     }
 }
@@ -604,7 +605,7 @@ ArtifactQuery artifact_query(const std::vector<Target> &targets, const Target &o
             throw ConfigError(dep->position, "ambiguous dependency '" + alias + "'; select by target and form");
         }
         query.target = found->target;
-        query.forms = found->runtime ? dynamic_form : static_form;
+        query.forms = found->dynamic ? dynamic_form : static_form;
         if (find_field(*from, "form")) throw ConfigError(from->position, "a dependency already selects its artifact form");
     } else {
         query.target = lookup_target(targets, *target, sequence);
@@ -890,7 +891,7 @@ BuildGraph collect_graph(std::vector<Target> &targets, const std::vector<size_t>
         for (size_t i = 0; i < queue.size(); ++i) {
             resolve(queue[i]);
             for (const auto &dep : targets[queue[i]].deps) {
-                if (dep.runtime && dep.target != index) request(dep.target, dynamic_form);
+                if (dep.dynamic && dep.target != index) request(dep.target, dynamic_form);
                 if (visited.insert(dep.target).second) queue.push_back(dep.target);
             }
         }
@@ -901,7 +902,7 @@ BuildGraph collect_graph(std::vector<Target> &targets, const std::vector<size_t>
         const auto &target = targets[index];
         try {
             resolve(index);
-            for (const auto &dep : target.deps) request(dep.target, dep.runtime ? dynamic_form : static_form);
+            for (const auto &dep : target.deps) request(dep.target, dep.dynamic ? dynamic_form : static_form);
             auto sequences = hook_targets(targets, target, "prebuild");
             auto postbuild = hook_targets(targets, target, "postbuild");
             sequences.insert(sequences.end(), postbuild.begin(), postbuild.end());
@@ -940,7 +941,7 @@ std::set<size_t> runtime_libraries(const std::vector<Target> &targets, size_t ro
     std::set<size_t> visited{root}, libraries;
     for (size_t index = 0; index < queue.size(); ++index) {
         for (const auto &dep : targets[queue[index]].deps) {
-            if (dep.runtime) libraries.insert(dep.target);
+            if (dep.dynamic) libraries.insert(dep.target);
             if (visited.insert(dep.target).second) queue.push_back(dep.target);
         }
     }
@@ -993,9 +994,70 @@ void plan_collections(const StepPlan &plan, std::set<fs::path> &outputs) {
     }
 }
 
+// Follow binary imports across image boundaries. Staging-only runtime_deps
+// do not participate in startup or in the one-form-per-module check.
+std::set<size_t> startup_libraries(const std::vector<Target> &targets, size_t index) {
+    std::set<size_t> libraries, visited{index};
+    std::vector<size_t> queue{index};
+    std::map<std::string, bool> forms;
+    for (size_t i = 0; i < queue.size(); ++i) {
+        for (const auto &dep : targets[queue[i]].deps) {
+            if (dep.runtime) continue;
+            const auto &module = targets[dep.target].module;
+            auto [it, fresh] = forms.emplace(module, dep.dynamic);
+            if (!fresh && it->second != dep.dynamic)
+                throw ConfigError(dep.position, "both static and dynamic imports of module " + module);
+            if (dep.dynamic) libraries.insert(dep.target);
+            if (visited.insert(dep.target).second) queue.push_back(dep.target);
+        }
+    }
+    return libraries;
+}
+
+struct Signing {
+    std::string secret;
+    std::vector<std::string> trust;
+    bool c_runtime = false;
+};
+
+Signing signing_options(const Project &project, const fs::path &work) {
+    Signing result;
+    const auto &settings = project.settings;
+    if (const auto *program = find_field(settings, "program")) {
+        if (const auto *runtime = find_field(*program, "runtime"))
+            result.c_runtime = require_string(runtime, "program.runtime") == "c";
+    }
+    const auto *sign = find_field(settings, "sign");
+    const auto *trust = find_field(settings, "trust");
+    const auto base = project.manifest.parent_path();
+    if (sign) {
+        check_keys(*sign, {"key", "ephemeral"}, "sign");
+        if (const auto *ephemeral = find_field(*sign, "ephemeral")) {
+            if (ephemeral->kind != tavl_kind::bool_v || !ephemeral->bool_val || find_field(*sign, "key") || trust)
+                throw ConfigError(sign->position, "sign.ephemeral = true supplies its own key and trust root");
+            result.secret = (work / "publisher.tasec").string();
+            const auto pub = (work / "publisher.takey").string();
+            if (run_exec({driver, "keygen", "--pub", pub, "--sec", result.secret}) != 0)
+                throw ConfigError(sign->position, "cannot create temporary signing key");
+            result.trust = {"--root", pub};
+        } else {
+            result.secret = (base / require_string(find_field(*sign, "key"), "sign.key", sign->position)).string();
+        }
+    }
+    if (trust) {
+        check_keys(*trust, {"roots", "docs"}, "trust");
+        for (const auto &file : string_list(find_field(*trust, "roots"), "trust.roots"))
+            result.trust.insert(result.trust.end(), {"--root", (base / file).string()});
+        if (result.trust.empty()) throw ConfigError(trust->position, "trust.roots must contain a public key");
+        for (const auto &file : string_list(find_field(*trust, "docs"), "trust.docs"))
+            result.trust.insert(result.trust.end(), {"--trust", (base / file).string()});
+    }
+    return result;
+}
+
 std::vector<Action> plan_actions(const std::vector<Target> &targets, const std::vector<size_t> &roots,
                                 const BuildGraph &graph, const fs::path &staging, const fs::path &work,
-                                std::set<fs::path> &outputs) {
+                                std::set<fs::path> &outputs, const Signing &signing) {
     const auto &active = graph.active;
     std::vector<ActionIds> ids(targets.size());
     std::vector<Action> actions;
@@ -1048,6 +1110,10 @@ std::vector<Action> plan_actions(const std::vector<Target> &targets, const std::
             actions.back().manifest = target.project->manifest;
             actions.back().profile = target.project->profile;
             actions.back().outputs.push_back(library);
+            if (!signing.secret.empty()) {
+                auto &pack = actions.back().command;
+                pack.insert(pack.end(), {"--sec", signing.secret});
+            }
             if (graph.forms[index] & static_form) {
                 record_artifact(index, target.library_path(".talib"), ids[index].pack, static_form, "static");
             }
@@ -1069,6 +1135,7 @@ std::vector<Action> plan_actions(const std::vector<Target> &targets, const std::
         }
     }
 
+    std::vector<std::pair<size_t, size_t>> pending_links;
     for (const auto index : active) {
         const auto &target = targets[index];
         if (!(graph.forms[index] & (executable_form | dynamic_form))) continue;
@@ -1089,6 +1156,9 @@ std::vector<Action> plan_actions(const std::vector<Target> &targets, const std::
                  "--export-exp", (staging / target.contract_path(block)).string()}, {}, target.position, target.name};
         }
 
+        // The executable sees the full startup graph. A library names just the
+        // dynamic providers imported by itself and by its static inputs.
+        auto startup = target.executable ? startup_libraries(targets, index) : std::set<size_t>{};
         std::set<std::pair<size_t, std::string>> providers;
         for (const auto input : dependency_closure(targets, {index})) {
             const auto &consumer = targets[input];
@@ -1104,8 +1174,10 @@ std::vector<Action> plan_actions(const std::vector<Target> &targets, const std::
             for (const auto &dep : consumer.deps) {
                 if (dep.runtime) continue;
                 const auto &provider = targets[dep.target];
-                const auto key = provider.name + "." + dep.block;
-                if (providers.emplace(dep.target, dep.block).second) {
+                const auto key = dep.dynamic ? provider.name : provider.name + "." + dep.block;
+                if (dep.dynamic) {
+                    startup.insert(dep.target);
+                } else if (providers.emplace(dep.target, dep.block).second) {
                     const auto contract = staging / provider.contract_path(dep.block);
                     link.command.insert(link.command.end(),
                         {"--provider-exp", key + "=" + contract.string() + ":" + provider.module + ":" + dep.block});
@@ -1113,6 +1185,24 @@ std::vector<Action> plan_actions(const std::vector<Target> &targets, const std::
                 link.command.insert(link.command.end(), {"--bind-contract",
                     consumer.link_id() + ":" + provider.module + ":" + dep.block + "=" + key});
             }
+        }
+        if (!target.executable && !signing.secret.empty())
+            link.command.insert(link.command.end(), {"--sec", signing.secret});
+        if (target.executable && startup.empty() && signing.c_runtime && target.project->mount.empty())
+            throw ConfigError(target.position, "program.runtime = c currently requires a dynamic binary import");
+        if (target.executable && !startup.empty()) {
+            if (!signing.c_runtime)
+                throw ConfigError(target.position, "dynamic startup requires program.runtime = c");
+            if (signing.secret.empty() || signing.trust.empty())
+                throw ConfigError(target.position, "dynamic startup requires sign.key and trust.roots or sign.ephemeral = true");
+        }
+        if (!startup.empty()) link.command.insert(link.command.end(), signing.trust.begin(), signing.trust.end());
+        for (const auto provider_index : startup) {
+            const auto &provider = targets[provider_index];
+            const auto &block = provider.exports.front();
+            const auto file = staging / provider.library_path(".tadyn");
+            link.command.insert(link.command.end(), {"--provider-dyn", provider.name + "=" + file.string() + ":" + block});
+            pending_links.emplace_back(actions.size(), provider_index);
         }
         ids[index].link = actions.size();
         link.manifest = target.project->manifest;
@@ -1123,6 +1213,9 @@ std::vector<Action> plan_actions(const std::vector<Target> &targets, const std::
                         target.executable ? "exe" : "dynamic");
         actions.push_back(std::move(link));
     }
+
+    for (const auto &[consumer, provider] : pending_links)
+        actions[consumer].inputs.push_back(ids[provider].link.value());
 
     for (const auto index : active) {
         const auto &target = targets[index];
@@ -1214,9 +1307,9 @@ void require_supported_program(const tavl_value &settings) {
     const auto *program = find_field(settings, "program");
     if (!program) return;
     if (const auto *runtime = find_field(*program, "runtime")) {
-        if (require_string(runtime, "program.runtime") != "freestanding") {
-            throw ConfigError(runtime->position, "the C runtime is not supported by this build driver");
-        }
+        const auto &name = require_string(runtime, "program.runtime");
+        if (name != "freestanding" && name != "c")
+            throw ConfigError(runtime->position, "program.runtime must be freestanding or c");
     }
     if (const auto *sanitizers = find_field(*program, "sanitize")) {
         if (sanitizers->kind != tavl_kind::array_v || !sanitizers->elems.empty()) {
@@ -1526,13 +1619,20 @@ void build_project(const fs::path &manifest, const fs::path &out, std::string pr
             throw ConfigError(target.position, "multiple outputs for " + path.generic_string());
         }
     };
+    std::set<size_t> published_dynamic;
     for (const auto index : roots) {
         const auto &target = targets[index];
         if (target.executable) publish(target, target.executable_path());
         if (target.static_library) publish(target, target.library_path(".talib"));
-        if (target.dynamic_library) publish(target, target.library_path(".tadyn"));
+        if (target.dynamic_library) published_dynamic.insert(index);
+        if (target.executable || target.dynamic_library) {
+            const auto startup = startup_libraries(targets, index);
+            published_dynamic.insert(startup.begin(), startup.end());
+        }
         for (const auto &block : target.exports) publish(target, target.contract_path(block));
     }
+    for (const auto index : published_dynamic)
+        publish(targets[index], targets[index].library_path(".tadyn"));
     for (const auto index : graph.active) {
         const auto &target = targets[index];
         if (target.steps_only) continue;
@@ -1547,7 +1647,8 @@ void build_project(const fs::path &manifest, const fs::path &out, std::string pr
     ScratchDir scratch("build", destination);
     if (scratch.path.empty()) throw std::runtime_error("cannot start build");
     const auto staging = scratch.path / "artifacts";
-    const auto actions = plan_actions(targets, roots, graph, staging, scratch.path, outputs);
+    const auto signing = signing_options(project, scratch.path);
+    const auto actions = plan_actions(targets, roots, graph, staging, scratch.path, outputs, signing);
     for (const auto &output : outputs) {
         for (auto parent = output.parent_path(); !parent.empty(); parent = parent.parent_path()) {
             if (outputs.contains(parent)) {

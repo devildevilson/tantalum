@@ -42,6 +42,8 @@ typedef struct ta_lib_handle_s ta_lib_handle_t;
 /* Verify, map and bind a library without running init() or publishing its exports. */
 ta_status_t ta_lib_prepare(const uint8_t *bytes, size_t len,
                            const ta_lib_read_opts_t *opts, ta_lib_handle_t **out_handle);
+/* Snapshot a regular file from offset zero. The caller retains the descriptor and offset. */
+ta_status_t ta_lib_prepare_fd(int fd, const ta_lib_read_opts_t *opts, ta_lib_handle_t **out_handle);
 ta_status_t ta_lib_prepare_file(const char *path,
                                 const ta_lib_read_opts_t *opts, ta_lib_handle_t **out_handle);
 
@@ -51,6 +53,11 @@ ta_status_t ta_lib_activate(ta_lib_handle_t *handle, uint32_t *out_init_error);
 /* For a trusted graph loader wiring imports before activation. Do not invoke the
  * address until the provider has activated, and keep it alive while bound. */
 void *ta_lib_get_binding_fn(const ta_lib_handle_t *handle, const char *export_name, uint32_t fn_idx);
+
+/* Bind an embedded export without publishing it. The view borrows the handle
+ * and the caller's alias and block. Only verified publisher signatures qualify. */
+ta_status_t ta_import_provider_from_handle(ta_lib_handle_t *handle, const char *alias,
+                                           const char *block, ta_import_provider_t *out);
 
 /* Inspect an embedded contract while the handle is prepared or active. The view borrows the handle. */
 const ta_export_view_t *ta_lib_get_export_contract(const ta_lib_handle_t *handle, const char *export_name);

@@ -9,10 +9,15 @@
 #include "ta/format_v0.h"
 
 #include <cstdint>
+#include <elf.h>
+#include <span>
 #include <string>
 #include <vector>
 
 namespace ta_tools {
+
+bool elf_find_section(const std::vector<uint8_t> &bytes, const std::string &name, Elf64_Shdr &out);
+std::span<const uint8_t> elf_section_data(const std::vector<uint8_t> &bytes, const std::string &name);
 
 struct ElfAddedSection {
     std::string          name;

@@ -38,6 +38,50 @@ cmake --build build
 ctest --test-dir build --output-on-failure
 ```
 
+### Экспериментальный C-bootstrap для стартовых `.tadyn`
+
+Для этой цели нужны статическая glibc и архив libsodium под целевую платформу. Путь к архиву задаётся при конфигурации. Без него остаются доступны обычная сборка и API контекста.
+
+```bash
+cmake -B build -DTA_SODIUM_STATIC=/path/to/libsodium.a
+cmake --build build --target boot_metadata
+ctest --test-dir build -R 'conformance_(boot|hello_world)' --output-on-failure
+```
+
+Цель `ta_boot` собирает `build/lib/tantalum/linux-x86_64-v1/libta_boot.a`. При указанном `TA_SODIUM_STATIC` сборка `ta` включает и этот архив.
+
+### Hello, world с динамической std/io
+
+У [hello_world](examples/hello_world/build.cfg) один исходник. Профили `debug` и `release` связывают `std/io` статически. Профиль `dynamic` собирает подписанную `io.tadyn`. Из корня репозитория выполните
+
+```bash
+./build/tools/ta build --file examples/hello_world/build.cfg -p dynamic --out build/hello_world
+./build/tools/ta inspect build/hello_world/dynamic/bin/linux-x86_64-v1/hello_world
+./build/hello_world/dynamic/bin/linux-x86_64-v1/hello_world
+```
+
+Программа печатает `Hello, world!` и возвращает `0`. Переносите весь каталог `dynamic/` вместе с `std/lib/linux-x86_64-v1/io.tadyn`. Bootstrap отсчитывает путь от исполняемого файла. Если библиотека отсутствует или не прошла проверку, запуск завершается с кодом `125` до вызова `main`.
+
+Для демонстрации `sign = { ephemeral = true }` создаёт временную пару ключей на каждую сборку. Открытый ключ встраивается в программу. Секретный ключ удаляется с временным каталогом. Программу и библиотеку из разных сборок следует хранить раздельно. Для постоянных ключей см. [настройки профиля](tools/spec/ta-build-v0.md#3-профили-программа-и-параметры).
+
+В [тесте с общей зависимостью](conformance/test_boot_dynamic.cmake) обе ветки графа импортируют один счётчик. Команда `build/conformance/boot_dynamic/app` возвращает `12` после двух вызовов, вернувших `1` и `2`.
+
+### Динамический импорт из одной библиотеки в другую
+
+Если `left.ta` содержит `import counter::v1 as c`, компилятору нужен контракт `counter.taexp`, а линковщику — образ с этим встроенным контрактом.
+
+```bash
+./build/tools/ta compile left.ta -o left.taobj --emit-exp v1=left.taexp \
+    --import-exp counter::v1=counter.taexp
+./build/tools/ta link --in left.taobj --export-exp left.taexp --id org.ta.left \
+    --provider-dyn dep=counter.tadyn:v1 --bind left:c=dep \
+    --root publisher.takey --sec publisher.tasec --out left.tadyn
+```
+
+Здесь `dep` — имя ребра в графе [контекста](spec/02-loader-and-runtime-v0.md). Если оно совпадает с псевдонимом в исходнике, достаточно `--provider-dyn c=counter.tadyn`. По умолчанию используется блок `v1` и закрепляется хеш содержимого. Опция `--dyn-policy dep=publisher` разрешает совместимые обновления с тем же `library_id` и доверенной подписью издателя. При линковке `--root` включает проверку подписей входных библиотек, а `--sec` подписывает результат. При запуске C-bootstrap заново проверяет подписи всех библиотек.
+
+### Команды
+
 Основные команды CLI после сборки:
 
 ```bash
@@ -49,7 +93,7 @@ ctest --test-dir build --output-on-failure
 ./build/tools/ta lib-pack    --in mod.taobj --out lib.talib --id org.example.lib --sec sec.tasec
 ./build/tools/ta link        --in app.taobj --in lib.talib --out app.tadyn --id org.example.app --root root.takey --trust org.tatrust ...
 ./build/tools/ta pkg-pack    --family example --name app --version 0.1.0 --dir stage/ --out example--app@0.1.0.tapkg --sec sec.tasec
-./build/tools/ta inspect     <file.taexp | file.taobj | file.talib | file.tadyn | file.tatrust | file.tapkg>
+./build/tools/ta inspect     <taexe | file.taexp | file.taobj | file.talib | file.tadyn | file.tatrust | file.tapkg>
 ./build/tools/ta verify      <file> [--key pub.takey | --root root.takey --trust org.tatrust] [--now <unix>] [--role publisher|builder]
 ```
 

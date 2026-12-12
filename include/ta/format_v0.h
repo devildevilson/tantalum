@@ -21,7 +21,8 @@ extern "C" {
  * ============================================================================ */
 
 #define TA_FORMAT_VERSION_V1 1u
-#define TA_EXPORT_FORMAT_VERSION 4u
+#define TA_EXPORT_FORMAT_VERSION 5u
+#define TA_ERRORS_FORMAT_VERSION 2u /* .ta.errors: entries name their declaring module */
 
 /* 4-byte section/file magics */
 #define TA_MAGIC_LEN 4u
@@ -155,7 +156,7 @@ typedef enum ta_type_kind_e {
 /* ENUM TypeDef flags */
 #define TA_ENUM_FLAG_FLAGS 1u /* `enum flags`: variants are bit masks */
 
-/* ConstDef kinds: constant values of class field defaults (TAEX v3) */
+/* ConstDef kinds: values of class field defaults (TAEX v3) and of exported constants (v5) */
 typedef enum ta_const_kind_e {
     TA_CONST_INT   = 1u, /* bits : u64; bool, integer, enum, null pointer or no-error value */
     TA_CONST_FLOAT = 2u, /* bits : u64 of an IEEE-754 binary64 value */
@@ -252,7 +253,8 @@ typedef enum ta_obj_kind_e {
 enum {
     TA_WIRE_MANIFEST_HEADER_SIZE = 92u,
     TA_WIRE_EXPORT_ENTRY_SIZE    = 92u,
-    TA_WIRE_EXPORT_HEADER_SIZE   = 100u,
+    TA_WIRE_EXPORT_HEADER_SIZE   = 104u,
+    TA_WIRE_VALUE_DEF_SIZE       = 8u,
     TA_WIRE_DEP_API_REF_SIZE     = 36u,
     TA_WIRE_PUB_ERROR_DEF_SIZE   = 4u,
     TA_WIRE_BINDING_HEADER_SIZE  = 16u,
@@ -262,7 +264,7 @@ enum {
     TA_WIRE_IMPORT_LIB_SIZE      = 64u,
     TA_WIRE_IMPORT_SYM_SIZE      = 12u,
     TA_WIRE_ERROR_HEADER_SIZE    = 16u,
-    TA_WIRE_ERROR_KEY_ENTRY_SIZE = 16u,
+    TA_WIRE_ERROR_KEY_ENTRY_SIZE = 20u,
     TA_WIRE_SIG_HEADER_SIZE      = 40u,
     TA_WIRE_SIG_ENTRY_SIZE       = 108u,
     TA_WIRE_PUBKEY_FILE_SIZE     = 40u,  /* "TAKY" + u16 ver + u8 alg + u8 res + pk[32] */
@@ -337,6 +339,7 @@ typedef struct ta_export_header_s {
     uint32_t fn_count;
     uint32_t pub_error_count;
     uint32_t const_count;
+    uint32_t value_count; /* ValueDef[]: exported module constants */
     uint32_t string_count;
 } ta_export_header_t;
 
@@ -405,6 +408,7 @@ typedef struct ta_error_key_entry_s {
     uint8_t  reserved[3];
     uint32_t owner_idx;
     uint32_t path_str;
+    uint32_t module_str; /* the module declaring the error; 0 = none (the library is its owner) */
     uint32_t slot_idx;
 } ta_error_key_entry_t;
 

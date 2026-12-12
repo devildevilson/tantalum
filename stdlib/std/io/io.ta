@@ -38,40 +38,52 @@ export v1 {
   class fd : output, input {
     _n : i32 = -1
 
-    fn number() : i32 { return _n }
-
-    mut fn write(bytes : view(u8)) : variant(usize, error) {
-      while true {
-        r : mut i64 = 0
-        unsafe { r = ta::syscall(1, _n, bytes.ptr, bytes.len) } // write(2)
-        if r >= 0 { return usize(r) }
-        if r != -4 { return failure(r) } // EINTR: no byte was written, try again
-      }
-    }
-
-    mut fn read(buf : view(mut u8)) : variant(usize, error) {
-      while true {
-        r : mut i64 = 0
-        unsafe { r = ta::syscall(0, _n, buf.ptr, buf.len) } // read(2)
-        if r >= 0 { return usize(r) }
-        if r != -4 { return failure(r) }
-      }
-    }
+    fn number() : i32
+    mut fn write(bytes : view(u8)) : variant(usize, error)
+    mut fn read(buf : view(mut u8)) : variant(usize, error)
   }
 
-  fn stdin() : fd { return fd{_n := 0} }
-  fn stdout() : fd { return fd{_n := 1} }
-  fn stderr() : fd { return fd{_n := 2} }
+  fn stdin() : fd
+  fn stdout() : fd
+  fn stderr() : fd
 
   // Writes all of `bytes`, with as many writes as it takes. On a failure an unknown prefix of
   // them may have been written.
-  fn write_all(o : runtime mut output, bytes : view(u8)) : error {
-    done : mut usize = 0
-    while done < bytes.len {
-      n := o.write(bytes.slice(done, bytes.len)) or return
-      if n == 0 { return failed }
-      done += n
+  fn write_all(o : runtime mut output, bytes : view(u8)) : error
+}
+
+impl fd {
+  fn number() : i32 { return _n }
+
+  mut fn write(bytes : view(u8)) : variant(usize, error) {
+    while true {
+      r : mut i64 = 0
+      unsafe { r = ta::syscall(1, _n, bytes.ptr, bytes.len) } // write(2)
+      if r >= 0 { return usize(r) }
+      if r != -4 { return failure(r) } // EINTR: no byte was written, try again
     }
+  }
+
+  mut fn read(buf : view(mut u8)) : variant(usize, error) {
+    while true {
+      r : mut i64 = 0
+      unsafe { r = ta::syscall(0, _n, buf.ptr, buf.len) } // read(2)
+      if r >= 0 { return usize(r) }
+      if r != -4 { return failure(r) }
+    }
+  }
+}
+
+fn stdin() : fd { return fd{_n := 0} }
+fn stdout() : fd { return fd{_n := 1} }
+fn stderr() : fd { return fd{_n := 2} }
+
+fn write_all(o : runtime mut output, bytes : view(u8)) : error {
+  done : mut usize = 0
+  while done < bytes.len {
+    n := o.write(bytes.slice(done, bytes.len)) or return
+    if n == 0 { return failed }
+    done += n
   }
 }
 

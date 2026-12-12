@@ -71,6 +71,12 @@ typedef struct ta_export_const_info_s {
     ta_export_const_elem_info_t *elems;      /* AGG */
 } ta_export_const_info_t;
 
+/* An exported module constant: its name and its value, ConstDef[const_ref - 1] */
+typedef struct ta_export_value_info_s {
+    uint32_t name_str;
+    uint32_t const_ref;
+} ta_export_value_info_t;
+
 /* Decoded summary of a validated TAEX export block */
 typedef struct ta_export_fn_info_s {
     uint32_t            name_str;
@@ -140,6 +146,7 @@ typedef struct ta_export_view_s {
     ta_export_fn_info_t    *fns;
     uint32_t               *pub_error_strs;
     ta_export_const_info_t *consts;
+    ta_export_value_info_t *values;
     ta_strpool_view_t       strings;
 } ta_export_view_t;
 
@@ -253,6 +260,11 @@ typedef struct ta_const_spec_s {
     uint32_t                    elem_count;
 } ta_const_spec_t;
 
+typedef struct ta_value_spec_s {
+    const char *name;      /* the constant's name in the block, e.g. "max_len" or "limits::max" */
+    uint32_t    const_ref; /* 1-based index into consts */
+} ta_value_spec_t;
+
 typedef struct ta_type_spec_s {
     uint8_t                     kind;         /* TA_TYPE_KIND_CLASS, TUPLE, VIEW, VARIANT, UNIQUE, SHARED, RUNTIME_IFACE */
     const char                 *name;
@@ -323,8 +335,10 @@ typedef struct ta_export_build_input_s {
     uint32_t               pub_error_count;
     const ta_iface_spec_t *ifaces;
     uint32_t               iface_count;
-    const ta_const_spec_t *consts;     /* field defaults, referenced 1-based */
+    const ta_const_spec_t *consts;     /* field defaults and constants, referenced 1-based */
     uint32_t               const_count;
+    const ta_value_spec_t *values;     /* exported module constants */
+    uint32_t               value_count;
 } ta_export_build_input_t;
 
 /* Builds a strictly canonical TAEX block (sorts strings, fns, errors automatically) */
@@ -398,6 +412,7 @@ typedef struct ta_error_key_spec_s {
     uint32_t    owner_idx;
     const char *path;
     uint32_t    slot_idx;
+    const char *module;   /* the declaring module; NULL or "" = none */
 } ta_error_key_spec_t;
 
 ta_status_t ta_build_errors(const ta_error_key_spec_t *entries,

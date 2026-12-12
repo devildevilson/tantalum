@@ -3,6 +3,7 @@
 
 #include "ta/format_v0.h"
 #include "ta_compiler/compiler.hpp"
+#include "ta_runtime/context.h"
 #include "ta_runtime/crypto.h"
 #include "ta_runtime/elf_verify.h"
 #include "ta_runtime/format.h"
@@ -285,6 +286,38 @@ void test_cross_library_and_module_e2e(const std::string &ta_cli,
     uint32_t fini_err = 0;
     CHECK_EQ(ta_lib_close(h, &fini_err), TA_OK);
   }
+
+  // Keep helpers static and import service dynamically. Exercise the same typed ABI
+  // (class returns, ref mut and value arguments) without a static bootstrap archive.
+  auto link_service = [&](const std::string &obj, const std::string &exp) {
+    return std::system(("\"" + ta_cli + "\" link --in \"" + obj + "\" --export-exp \"" + exp +
+                        "\" --id service --out \"" + (tmp / "service.tadyn").string() + "\"").c_str());
+  };
+  CHECK_EQ(link_service(svc_std_obj, svc_std_exp), 0);
+  const std::string link_dynamic =
+      "\"" + ta_cli + "\" link --in \"" + client_obj + "\" --in \"" + helpers_obj +
+      "\" --provider-dyn svc=\"" + (tmp / "service.tadyn").string() + "\" --export-from client" +
+      " --export-exp \"" + client_exp + "\" --id client --out \"" + (tmp / "client.tadyn").string() + "\"";
+  CHECK_EQ(std::system(link_dynamic.c_str()), 0);
+  const ta_context_edge_t edge{"svc", "v1", 0};
+  const ta_context_image_t graph[] = {
+      {"service.tadyn", "service", nullptr, nullptr, 0},
+      {"client.tadyn", "client", nullptr, &edge, 1},
+  };
+  ta_context_t *ctx = nullptr;
+  uint32_t failed = 0;
+  CHECK_EQ(ta_context_prepare(tmp.c_str(), graph, 2, nullptr, nullptr, &ctx, &failed), TA_OK);
+  CHECK_EQ(ta_context_activate(&ctx, &failed, nullptr), TA_OK);
+  auto dynamic_run = reinterpret_cast<run_all_fn_t>(ta_context_get_fn(ctx, 1, "v1", 0));
+  CHECK_TRUE(dynamic_run != nullptr);
+  CHECK_EQ(dynamic_run(3, 4, 5), 123);
+  CHECK_EQ(ta_context_close(ctx), 0u);
+  ctx = nullptr;
+  CHECK_EQ(link_service(svc_alt_obj, svc_alt_exp), 0);
+  CHECK_EQ(ta_context_prepare(tmp.c_str(), graph, 2, nullptr, nullptr, &ctx, &failed), TA_ERR_HASH_MISMATCH);
+  CHECK_TRUE(!ctx && failed == 1);
+  CHECK_EQ(link_service(svc_bad_obj, svc_bad_exp), 0);
+  CHECK_TRUE(std::system(link_dynamic.c_str()) != 0);
 
   fs::remove_all(tmp);
 }

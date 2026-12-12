@@ -5,6 +5,7 @@
 
 #include <cctype>
 #include <cerrno>
+#include <cmath>
 #include <cstdlib>
 #include <unordered_map>
 
@@ -542,6 +543,17 @@ lex_result lex_source(const std::string &src, uint32_t file_id) {
             if (d != '_') raw.push_back(d);
           }
         }
+        // An exponent: `1e10`, `2.5E-3`.
+        const size_t sign = (peek(1) == '+' || peek(1) == '-') ? 1u : 0u;
+        if ((peek() == 'e' || peek() == 'E') && std::isdigit(static_cast<unsigned char>(peek(1 + sign)))) {
+          is_float = true;
+          raw.push_back(advance());
+          if (sign) raw.push_back(advance());
+          while (i < src.size() && (std::isdigit(static_cast<unsigned char>(peek())) || peek() == '_')) {
+            char d = advance();
+            if (d != '_') raw.push_back(d);
+          }
+        }
       }
       token t;
       t.loc = loc;
@@ -549,6 +561,11 @@ lex_result lex_source(const std::string &src, uint32_t file_id) {
       if (is_float) {
         t.kind = token_kind::float_lit;
         t.float_val = std::strtod(raw.c_str(), nullptr);
+        if (std::isinf(t.float_val)) {
+          res.error = std::to_string(loc.line) + ":" + std::to_string(loc.col) +
+                      ": float literal " + raw + " exceeds f64";
+          return res;
+        }
       } else {
         t.kind = token_kind::int_lit;
         errno = 0;

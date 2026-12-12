@@ -1,0 +1,14 @@
+// SPDX-FileCopyrightText: 2026 Tantalum Project Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+module @branch@
+import counter::v1 as c
+
+export v1 {
+    fn forward() : i32 {
+        e : error = c::failure()
+        if e != c::exhausted { return 90 }
+        if ta::error_owner(e) != "counter" || ta::error_str(e) != "exhausted" { return 91 }
+        return c::tick()
+    }
+}

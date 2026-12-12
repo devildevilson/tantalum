@@ -2236,4 +2236,82 @@ parse_result parse_tokens(const std::vector<token> &tokens) {
   return p.parse_module();
 }
 
+namespace {
+
+bool same_expr(const expr *a, const expr *b);
+
+bool same_type(const type_expr *a, const type_expr *b) {
+  if (!a || !b) return a == b;
+  if (a->kind != b->kind || a->name != b->name || a->is_mut != b->is_mut || a->is_pure != b->is_pure ||
+      a->args.size() != b->args.size() || a->fn_param_is_mut != b->fn_param_is_mut ||
+      a->expr_args.size() != b->expr_args.size() || a->app_args.size() != b->app_args.size() ||
+      a->field_names != b->field_names || !same_type(a->fn_ret_type.get(), b->fn_ret_type.get())) {
+    return false;
+  }
+  for (size_t i = 0; i < a->args.size(); ++i) {
+    if (!same_type(a->args[i].get(), b->args[i].get())) return false;
+  }
+  for (size_t i = 0; i < a->expr_args.size(); ++i) {
+    if (!same_expr(a->expr_args[i].get(), b->expr_args[i].get())) return false;
+  }
+  for (size_t i = 0; i < a->app_args.size(); ++i) {
+    const auto &x = a->app_args[i], &y = b->app_args[i];
+    if (x.is_expr != y.is_expr || !same_type(x.type.get(), y.type.get()) ||
+        !same_expr(x.expr_val.get(), y.expr_val.get())) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Expressions in types: array lengths and template arguments, compared as written.
+bool same_expr(const expr *a, const expr *b) {
+  if (!a || !b) return a == b;
+  if (a->kind != b->kind || a->int_val != b->int_val || a->float_val != b->float_val ||
+      a->bool_val != b->bool_val || a->text != b->text || a->lit_prefix != b->lit_prefix || a->op != b->op ||
+      a->elems.size() != b->elems.size() || a->lambda_fn || b->lambda_fn || !a->or_body.empty() ||
+      !b->or_body.empty() || !same_expr(a->lhs.get(), b->lhs.get()) || !same_expr(a->rhs.get(), b->rhs.get()) ||
+      !same_expr(a->else_expr.get(), b->else_expr.get()) ||
+      !same_type(a->target_type.get(), b->target_type.get())) {
+    return false;
+  }
+  for (size_t i = 0; i < a->elems.size(); ++i) {
+    if (!same_expr(a->elems[i].get(), b->elems[i].get())) return false;
+  }
+  return true;
+}
+
+bool same_signature(const fn_decl &a, const fn_decl &b) {
+  if (a.name != b.name || a.ns_prefix != b.ns_prefix || a.params.size() != b.params.size() ||
+      !same_type(a.ret_type.get(), b.ret_type.get())) {
+    return false;
+  }
+  for (size_t i = 0; i < a.params.size(); ++i) {
+    const auto &p = a.params[i], &q = b.params[i];
+    if (p.is_this != q.is_this || p.is_mut != q.is_mut || p.is_copy != q.is_copy || p.is_move != q.is_move ||
+        !same_type(p.type.get(), q.type.get())) {
+      return false;
+    }
+  }
+  return true;
+}
+
+} // namespace
+
+void bind_export_declarations(module_ast &m) {
+  for (auto &decl : m.functions) {
+    if (decl.has_body || decl.is_deleted || decl.is_defaulted || decl.export_block.empty()) continue;
+    for (auto &def : m.functions) {
+      if (!def.has_body || !def.export_block.empty() || !same_signature(decl, def)) continue;
+      def.export_block = decl.export_block;
+      def.export_abi = decl.export_abi;
+      for (size_t i = 0; i < def.params.size(); ++i) {
+        if (!def.params[i].default_expr && decl.params[i].default_expr) {
+          def.params[i].default_expr = std::move(decl.params[i].default_expr);
+        }
+      }
+    }
+  }
+}
+
 } // namespace ta_comp

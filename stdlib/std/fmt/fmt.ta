@@ -12,21 +12,35 @@
 // as errors.
 //
 // A replacement field is `{}` or `{index}`, optionally followed by `:spec`, where spec is
-// `[[fill]align][+][#][0][width][type]`:
-//   align  `<` left, `>` right, `^` centre; numbers go right by default, other values left
-//   +      a sign for non-negative numbers too
-//   #      a 0x / 0X / 0b / 0o prefix for the integer types x, X, b, o
-//   0      pad a number with zeros between its sign or prefix and its digits
-//   width  the least number of bytes the field takes
-//   type   integers: d (default), x, X, b, o; strings and other values: s or none
+// `[[fill]align][+][#][0][width][.precision][type]`:
+//   align      `<` left, `>` right, `^` centre; numbers go right by default, other values left
+//   +          a sign for non-negative numbers too
+//   #          a 0x / 0X / 0b / 0o prefix for the integer types x, X, b, o; a decimal point
+//              that is always there (and trailing zeros kept by g) for floating-point numbers
+//   0          pad a number with zeros between its sign or prefix and its digits
+//   width      the least number of bytes the field takes
+//   precision  floating-point numbers only, at most 1000: digits after the point (f, e, and
+//              no type), or significant digits (g)
+//   type       integers: d (default), x, X, b, o; floating-point numbers: f, F, e, E, g, G or
+//              none; strings and other values: s or none
 // `{{` and `}}` stand for `{` and `}`. Fields are numbered automatically or all explicitly,
 // and every argument is used.
 //
-// Values: integers up to 64 bits, `bool`, byte strings `view(u8)`, `error` (its path and the
-// library that declares it), enums (the variant name) and `enum flags` sets (the names of
-// the set flags joined with `|`, then any other bits in hex; `0` for no flag). A class or an
-// enum with a method `fn format(w : ref mut fmt::writer, sp : fmt::spec) : error` is
-// written by that method, which replaces the default form of an enum.
+// Values: integers up to 64 bits, `f32` and `f64`, `bool`, byte strings `view(u8)`, `error`
+// (its path and the module that declares it), enums (the variant name) and `enum flags` sets
+// (the names of the set flags joined with `|`, then any other bits in hex; `0` for no flag).
+// A class or an enum with a method `fn format(w : ref mut fmt::writer, sp : fmt::spec) : error`
+// is written by that method, which replaces the default form of an enum.
+//
+// A floating-point number without precision is written with the fewest digits that read back
+// as the same number (of its own type: an `f32` as an `f32`): in plain notation when its
+// decimal exponent is from -4 to 15 (`0.1`, `1`, `1000000000000000`), else in scientific
+// notation (`1e+16`, `1e-05`, `2.5e-308`). `f` always takes plain and `e` scientific
+// notation. With a precision the exact binary value is rounded, half to even: `{:.2}` of
+// 0.125 is `0.12` and of 0.1 is `0.10`. `g` is C's `%g`: precision significant digits (6 by
+// default), scientific notation when the exponent is below -4 or not below the precision,
+// trailing zeros removed. Infinities and NaN are `inf`, `-inf` and `nan` (`INF`, `NAN` for
+// F, E, G) and are never padded with zeros. An exponent has a sign and at least two digits.
 
 module std/fmt
 
@@ -43,7 +57,9 @@ export v1 {
     alt : bool = false
     zero : bool = false
     width : usize = 0
-    kind : u8 = 0    // 0 for the default, or 'd', 'x', 'X', 'b', 'o', 's'
+    precision : usize = 0
+    has_precision : bool = false
+    kind : u8 = 0    // 0 for the default, or 'd', 'x', 'X', 'b', 'o', 'e', 'E', 'f', 'F', 'g', 'G', 's'
   }
 
   // The bytes written so far into a caller's buffer.
@@ -51,120 +67,143 @@ export v1 {
     _out : view(mut u8)
     _len : usize = 0
 
-    fn len() : usize { return _len }
-
+    fn len() : usize
     // Writes `bytes`; when they do not fit, writes the part that does and fails.
-    mut fn put(bytes : view(u8)) : error {
-      for c := bytes {
-        if _len == _out.len { return no_room }
-        _out[_len] = c
-        _len += 1
-      }
-    }
-
+    mut fn put(bytes : view(u8)) : error
     // Writes the byte `c`.
-    mut fn byte(c : u8) : error {
+    mut fn byte(c : u8) : error
+    // Writes `n` copies of `c`.
+    mut fn repeat(c : u8, n : usize) : error
+  }
+
+  // Formats `xs` into `out` by the compile-time format string `F`; returns the length written.
+  fn to(out : view(mut u8), F : const view(u8), xs : vaargs any) : variant(usize, error)
+  // Formats `xs` by `F` after what `w` holds: for `format` methods that write parts.
+  fn write(w : ref mut writer, F : const view(u8), xs : vaargs any) : error
+  // Formats `xs` into `out` by the format string `f` parsed at run time.
+  fn to_rt(out : view(mut u8), f : view(u8), xs : vaargs any) : variant(usize, error)
+  // Writes one value by `sp`: the building block of `to` and of `format` methods.
+  fn value(w : ref mut writer, x : any, sp : spec) : error
+}
+
+// ---------------------------------------------------------------------------
+// The exported functions
+
+impl writer {
+  fn len() : usize { return _len }
+
+  mut fn put(bytes : view(u8)) : error {
+    for c := bytes {
       if _len == _out.len { return no_room }
       _out[_len] = c
       _len += 1
     }
+  }
 
-    // Writes `n` copies of `c`.
-    mut fn repeat(c : u8, n : usize) : error {
-      for i := 0..n {
-        if _len == _out.len { return no_room }
-        _out[_len] = c
-        _len += 1
-      }
+  mut fn byte(c : u8) : error {
+    if _len == _out.len { return no_room }
+    _out[_len] = c
+    _len += 1
+  }
+
+  mut fn repeat(c : u8, n : usize) : error {
+    for i := 0..n {
+      if _len == _out.len { return no_room }
+      _out[_len] = c
+      _len += 1
     }
   }
+}
 
-  // Formats `xs` into `out` by the compile-time format string `F`; returns the length written.
-  fn to(out : view(mut u8), F : const view(u8), xs : vaargs any) : variant(usize, error) {
-    w : mut writer = {_out := out}
-    write(w, F, ...xs) or return
-    return w.len()
-  }
+fn to(out : view(mut u8), F : const view(u8), xs : vaargs any) : variant(usize, error) {
+  w : mut writer = {_out := out}
+  write(w, F, ...xs) or return
+  return w.len()
+}
 
-  // Formats `xs` by `F` after what `w` holds: for `format` methods that write parts.
-  fn write(w : ref mut writer, F : const view(u8), xs : vaargs any) : error {
-    const if problem(F, xs.len) != "" { ta::compile_error(problem(F, xs.len)) }
-    const for s := 0..segment_count(F) {
-      const if segment_is_arg(F, s) {
-        a := segment_arg(F, s)
-        tc := type_code((meta ta::typeof(xs[a])).name, (meta ta::typeof(xs[a])).is_enum,
-                        (meta ta::typeof(xs[a])).is_flags, (meta ta::typeof(xs[a])).has_method("format"))
-        const if type_problem(tc, segment_kind(F, s)) != "" {
-          ta::compile_error(type_problem(tc, segment_kind(F, s)))
-        }
-        sp : mut spec = {}
-        sp.fill = segment_fill(F, s)
-        sp.align = segment_align(F, s)
-        sp.plus = segment_plus(F, s)
-        sp.alt = segment_alt(F, s)
-        sp.zero = segment_zero(F, s)
-        sp.width = segment_width(F, s)
-        sp.kind = segment_kind(F, s)
-        value(w, xs[a], sp) or return
-      } else {
-        w.put(segment_text(F, s)) or return
+fn write(w : ref mut writer, F : const view(u8), xs : vaargs any) : error {
+  const if problem(F, xs.len) != "" { ta::compile_error(problem(F, xs.len)) }
+  const for s := 0..segment_count(F) {
+    const if segment_is_arg(F, s) {
+      a := segment_arg(F, s)
+      tc := type_code((meta ta::typeof(xs[a])).name, (meta ta::typeof(xs[a])).is_enum,
+                      (meta ta::typeof(xs[a])).is_flags, (meta ta::typeof(xs[a])).has_method("format"))
+      const if type_problem(tc, segment_kind(F, s), segment_has_precision(F, s)) != "" {
+        ta::compile_error(type_problem(tc, segment_kind(F, s), segment_has_precision(F, s)))
       }
-    }
-  }
-
-  // Formats `xs` into `out` by the format string `f` parsed at run time.
-  fn to_rt(out : view(mut u8), f : view(u8), xs : vaargs any) : variant(usize, error) {
-    if problem_rt(f, xs.len) != 0 { return bad_format }
-    if !uses_all(f, xs.len) { return arg_count }
-    w : mut writer = {_out := out}
-    pos : mut usize = 0
-    next : mut usize = 0
-    while pos < f.len {
-      sg := segment_at(f, pos, next)
-      if sg.is_arg {
-        const for i := 0..xs.len {
-          if sg.arg == i {
-            tc := type_code((meta ta::typeof(xs[i])).name, (meta ta::typeof(xs[i])).is_enum,
-                            (meta ta::typeof(xs[i])).is_flags, (meta ta::typeof(xs[i])).has_method("format"))
-            if !kind_fits(tc, sg.sp.kind) { return bad_format }
-            value(w, xs[i], sg.sp) or return
-          }
-        }
-        next = sg.arg + 1
-      } else {
-        w.put(f.slice(sg.start, sg.end)) or return
-      }
-      pos = sg.next
-    }
-    return w.len()
-  }
-
-  // Writes one value by `sp`: the building block of `to` and of `format` methods.
-  fn value(w : ref mut writer, x : any, sp : spec) : error {
-    tc := type_code((meta ta::typeof(x)).name, (meta ta::typeof(x)).is_enum, (meta ta::typeof(x)).is_flags,
-                    (meta ta::typeof(x)).has_method("format"))
-    const if tc == 7 {
-      x.format(w, sp) or return
-    } else const if tc == 1 {
-      put_int(w, x < 0, magnitude(x), sp) or return
-    } else const if tc == 2 {
-      put_text(w, x ? "true" : "false", sp) or return
-    } else const if tc == 3 {
-      put_text(w, x, sp) or return
-    } else const if tc == 4 {
-      put_error(w, x, sp) or return
-    } else const if tc == 5 {
-      name := ta::enum_name(x)
-      if name.len == 0 {
-        put_int(w, i64(x) < 0, magnitude(i64(x)), sp) or return
-      } else {
-        put_text(w, name, sp) or return
-      }
-    } else const if tc == 6 {
-      put_flags(w, x, sp) or return
+      sp : mut spec = {}
+      sp.fill = segment_fill(F, s)
+      sp.align = segment_align(F, s)
+      sp.plus = segment_plus(F, s)
+      sp.alt = segment_alt(F, s)
+      sp.zero = segment_zero(F, s)
+      sp.width = segment_width(F, s)
+      sp.precision = segment_precision(F, s)
+      sp.has_precision = segment_has_precision(F, s)
+      sp.kind = segment_kind(F, s)
+      value(w, xs[a], sp) or return
     } else {
-      ta::compile_error(type_problem(tc, 0))
+      w.put(segment_text(F, s)) or return
     }
+  }
+}
+
+fn to_rt(out : view(mut u8), f : view(u8), xs : vaargs any) : variant(usize, error) {
+  if problem_rt(f, xs.len) != 0 { return bad_format }
+  if !uses_all(f, xs.len) { return arg_count }
+  w : mut writer = {_out := out}
+  pos : mut usize = 0
+  next : mut usize = 0
+  while pos < f.len {
+    sg := segment_at(f, pos, next)
+    if sg.is_arg {
+      const for i := 0..xs.len {
+        if sg.arg == i {
+          tc := type_code((meta ta::typeof(xs[i])).name, (meta ta::typeof(xs[i])).is_enum,
+                          (meta ta::typeof(xs[i])).is_flags, (meta ta::typeof(xs[i])).has_method("format"))
+          if !kind_fits(tc, sg.sp.kind, sg.sp.has_precision) { return bad_format }
+          value(w, xs[i], sg.sp) or return
+        }
+      }
+      next = sg.arg + 1
+    } else {
+      w.put(f.slice(sg.start, sg.end)) or return
+    }
+    pos = sg.next
+  }
+  return w.len()
+}
+
+fn value(w : ref mut writer, x : any, sp : spec) : error {
+  tc := type_code((meta ta::typeof(x)).name, (meta ta::typeof(x)).is_enum, (meta ta::typeof(x)).is_flags,
+                  (meta ta::typeof(x)).has_method("format"))
+  const if tc == 7 {
+    x.format(w, sp) or return
+  } else const if tc == 1 {
+    put_int(w, x < 0, magnitude(x), sp) or return
+  } else const if tc == 2 {
+    put_text(w, x ? "true" : "false", sp) or return
+  } else const if tc == 3 {
+    put_text(w, x, sp) or return
+  } else const if tc == 4 {
+    put_error(w, x, sp) or return
+  } else const if tc == 5 {
+    name := ta::enum_name(x)
+    if name.len == 0 {
+      put_int(w, i64(x) < 0, magnitude(i64(x)), sp) or return
+    } else {
+      put_text(w, name, sp) or return
+    }
+  } else const if tc == 6 {
+    put_flags(w, x, sp) or return
+  } else const if tc == 8 {
+    const if (meta ta::typeof(x)).name == "f64" {
+      put_float(w, float_bits(x), true, sp) or return
+    } else {
+      put_float(w, float_bits(x), false, sp) or return
+    }
+  } else {
+    ta::compile_error(type_problem(tc, 0, false))
   }
 }
 
@@ -185,6 +224,10 @@ class segment {
 pure fn is_digit(c : u8) : bool { return c >= '0' && c <= '9' }
 
 pure fn is_align(c : u8) : bool { return c == '<' || c == '>' || c == '^' }
+
+pure fn is_float_kind(c : u8) : bool {
+  return c == 'e' || c == 'E' || c == 'f' || c == 'F' || c == 'g' || c == 'G'
+}
 
 // The segment that starts at `pos`; `auto_arg` is the index an automatic field takes.
 pure fn segment_at(f : view(u8), pos : usize, auto_arg : usize) : segment {
@@ -247,9 +290,21 @@ pure fn segment_at(f : view(u8), pos : usize, auto_arg : usize) : segment {
       sg.sp.width = sg.sp.width * 10 + usize(f[i] - '0')
       i += 1
     }
+    if i < f.len && f[i] == '.' {
+      i += 1
+      if i >= f.len || !is_digit(f[i]) { sg.bad = 3
+        return sg }
+      sg.sp.has_precision = true
+      while i < f.len && is_digit(f[i]) {
+        sg.sp.precision = sg.sp.precision * 10 + usize(f[i] - '0')
+        if sg.sp.precision > 1000 { sg.bad = 3
+          return sg }
+        i += 1
+      }
+    }
     if i < f.len && f[i] != '}' {
       k := f[i]
-      if k != 'd' && k != 'x' && k != 'X' && k != 'b' && k != 'o' && k != 's' { sg.bad = 3
+      if k != 'd' && k != 'x' && k != 'X' && k != 'b' && k != 'o' && k != 's' && !is_float_kind(k) { sg.bad = 3
         return sg }
       sg.sp.kind = k
       i += 1
@@ -340,7 +395,7 @@ const fn problem(f : view(u8), count : usize) : view(u8) {
   p := problem_rt(f, count)
   if p == 1 { return "format string: '{' is not closed" }
   if p == 2 { return "format string: '}' without '{' (write '}}' for a brace)" }
-  if p == 3 { return "format string: a field is not '{[index][:[[fill]align][+][#][0][width][type]]}'" }
+  if p == 3 { return "format string: a field is not '{[index][:[[fill]align][+][#][0][width][.precision][type]]}'" }
   if p == 4 { return "format string: fields are numbered automatically and explicitly at once" }
   if p == 5 { return "format string: a field has no argument" }
   if p == 6 { return "format string: an argument is not used" }
@@ -360,14 +415,16 @@ const fn segment_plus(f : view(u8), s : usize) : bool { return nth_segment(f, s)
 const fn segment_alt(f : view(u8), s : usize) : bool { return nth_segment(f, s).sp.alt }
 const fn segment_zero(f : view(u8), s : usize) : bool { return nth_segment(f, s).sp.zero }
 const fn segment_width(f : view(u8), s : usize) : usize { return nth_segment(f, s).sp.width }
+const fn segment_precision(f : view(u8), s : usize) : usize { return nth_segment(f, s).sp.precision }
+const fn segment_has_precision(f : view(u8), s : usize) : bool { return nth_segment(f, s).sp.has_precision }
 const fn segment_kind(f : view(u8), s : usize) : u8 { return nth_segment(f, s).sp.kind }
 
 // ---------------------------------------------------------------------------
 // Types of values
 
 // What a value of a type is, from its `meta`: 1 integer, 2 bool, 3 byte string, 4 error,
-// 5 enum, 6 `enum flags` or `flags(E)`, 7 a type with its own `format`, 8 a number this
-// library does not write yet, 0 anything else.
+// 5 enum, 6 `enum flags` or `flags(E)`, 7 a type with its own `format`, 8 a floating-point
+// number, 9 a number this library does not write yet, 0 anything else.
 const fn type_code(name : view(u8), is_enum : bool, is_flags : bool, has_format : bool) : u8 {
   if has_format { return 7 }
   if is_int_name(name) { return 1 }
@@ -376,7 +433,8 @@ const fn type_code(name : view(u8), is_enum : bool, is_flags : bool, has_format 
   if name == "error" { return 4 }
   if is_flags || (name.len > 6 && name.slice(0, 6) == "flags(") { return 6 }
   if is_enum { return 5 }
-  if name == "f32" || name == "f64" || name == "i128" || name == "u128" { return 8 }
+  if name == "f32" || name == "f64" { return 8 }
+  if name == "i128" || name == "u128" { return 9 }
   return 0
 }
 
@@ -385,18 +443,23 @@ const fn is_int_name(n : view(u8)) : bool {
          n == "i64" || n == "u64" || n == "isize" || n == "usize"
 }
 
-// Whether a value of type code `t` takes the spec type `k`.
-pure fn kind_fits(t : u8, k : u8) : bool {
-  if k == 0 || t == 7 { return true }
+// Whether a value of type code `t` takes the spec type `k` (and a precision, `prec`).
+pure fn kind_fits(t : u8, k : u8, prec : bool) : bool {
+  if t == 7 { return true }
+  if t == 8 { return k == 0 || is_float_kind(k) }
+  if prec { return false }
+  if k == 0 { return true }
   if t == 1 { return k == 'd' || k == 'x' || k == 'X' || k == 'b' || k == 'o' }
   return k == 's'
 }
 
-// "" when a value of type code `t` can be written with spec type `k`, else the compile error.
-const fn type_problem(t : u8, k : u8) : view(u8) {
-  if t == 8 { return "format: floating-point and 128-bit numbers are not supported yet" }
+// "" when a value of type code `t` can be written with spec type `k` (and a precision,
+// `prec`), else the compile error.
+const fn type_problem(t : u8, k : u8, prec : bool) : view(u8) {
+  if t == 9 { return "format: 128-bit numbers are not supported yet" }
   if t == 0 { return "format: this type has no format; give it 'fn format(w : ref mut fmt::writer, sp : fmt::spec) : error'" }
-  if !kind_fits(t, k) { return "format: the field type does not suit its argument" }
+  if prec && t != 8 && t != 7 { return "format: a precision is only for floating-point numbers" }
+  if !kind_fits(t, k, prec) { return "format: the field type does not suit its argument" }
   return ""
 }
 
@@ -528,6 +591,454 @@ fn put_flags(w : ref mut writer, x : any, sp : spec) : error {
 }
 
 // ---------------------------------------------------------------------------
+// Floating-point numbers
+//
+// A finite value is m · 2^e with integers m and e. Its decimal digits come from exact
+// arithmetic on big integers (Steele & White's free-format algorithm, as Burger and Dybvig
+// state it): the shortest digits between the halfway points to the neighbouring values, or
+// any number of digits of the exact value, rounded half to even.
+
+union f64_bits abi(std) {
+  f : f64
+  u : u64
+}
+
+union f32_bits abi(std) {
+  f : f32
+  u : u32
+}
+
+// The IEEE-754 bits of an `f32` or `f64`.
+fn float_bits(x : any) : u64 {
+  r : mut u64 = 0
+  const if (meta ta::typeof(x)).name == "f32" {
+    unsafe {
+      b : f32_bits = {f := x}
+      r = u64(b.u)
+    }
+  } else {
+    unsafe {
+      b : f64_bits = {f := x}
+      r = b.u
+    }
+  }
+  return r
+}
+
+// A floating-point value taken apart.
+class float_parts {
+  neg : bool = false
+  inf : bool = false
+  nan : bool = false
+  m : u64 = 0         // the value is m · 2^e
+  e : i32 = 0
+  closer : bool = false // the next lower value is half as far as the next higher one
+}
+
+// The bits of an `f64` (`wide`) or an `f32`.
+pure fn float_split(bits : u64, wide : bool) : float_parts {
+  fb : u64 = wide ? 52 : 23
+  eb : u64 = wide ? 11 : 8
+  bias : i32 = wide ? 1075 : 150
+  frac := bits & ((u64(1) << fb) - 1)
+  ex := (bits >> fb) & ((u64(1) << eb) - 1)
+  p : mut float_parts = {}
+  p.neg = ((bits >> (fb + eb)) & 1) != 0
+  if ex == (u64(1) << eb) - 1 {
+    p.inf = frac == 0
+    p.nan = frac != 0
+    return p
+  }
+  if ex == 0 {
+    p.m = frac
+    p.e = 1 - bias
+  } else {
+    p.m = frac | (u64(1) << fb)
+    p.e = i32(ex) - bias
+    p.closer = frac == 0 && ex > 1
+  }
+  return p
+}
+
+// A non-negative integer below 2^1280, in 32-bit limbs from the least significant; `_n` limbs
+// are in use and the top one is not 0.
+class big {
+  _d : array(u32, 40) = {}
+  _n : usize = 0
+
+  mut fn set(v : u64) {
+    _d[0] = u32(v & 0xFFFF_FFFF)
+    _d[1] = u32(v >> 32)
+    if (v >> 32) != 0 {
+      _n = 2
+    } else if v != 0 {
+      _n = 1
+    } else {
+      _n = 0
+    }
+  }
+
+  // this · m
+  mut fn mul(m : u32) {
+    carry : mut u64 = 0
+    for i := 0.._n {
+      t := u64(_d[i]) * u64(m) + carry
+      _d[i] = u32(t & 0xFFFF_FFFF)
+      carry = t >> 32
+    }
+    if carry != 0 {
+      _d[_n] = u32(carry)
+      _n += 1
+    }
+  }
+
+  // this · 10^k
+  mut fn mul_pow10(k : u32) {
+    left : mut u32 = k
+    while left >= 9 {
+      this.mul(1_000_000_000)
+      left -= 9
+    }
+    p : mut u32 = 1
+    for i := 0..left { p = p * 10 }
+    if p != 1 { this.mul(p) }
+  }
+
+  // this · 2^k
+  mut fn shl(k : u32) {
+    if _n == 0 { return }
+    w := usize(k / 32)
+    b := k % 32
+    if b == 0 {
+      i : mut usize = _n
+      while i > 0 {
+        i -= 1
+        _d[i + w] = _d[i]
+      }
+    } else {
+      _d[_n + w] = _d[_n - 1] >> (32 - b)
+      i : mut usize = _n - 1
+      while i > 0 {
+        _d[i + w] = (_d[i] << b) | (_d[i - 1] >> (32 - b))
+        i -= 1
+      }
+      _d[w] = _d[0] << b
+      _n += 1
+    }
+    for j := 0..w { _d[j] = 0 }
+    _n += w
+    while _n > 0 && _d[_n - 1] == 0 { _n -= 1 }
+  }
+
+  // this + o
+  mut fn add(o : ref big) {
+    n := _n > o._n ? _n : o._n
+    carry : mut u64 = 0
+    for i := 0..n {
+      a : u64 = i < _n ? u64(_d[i]) : 0
+      c : u64 = i < o._n ? u64(o._d[i]) : 0
+      t := a + c + carry
+      _d[i] = u32(t & 0xFFFF_FFFF)
+      carry = t >> 32
+    }
+    _n = n
+    if carry != 0 {
+      _d[n] = u32(carry)
+      _n += 1
+    }
+  }
+
+  // this − o, for o ≤ this
+  mut fn sub(o : ref big) {
+    borrow : mut i64 = 0
+    for i := 0.._n {
+      c : i64 = i < o._n ? i64(o._d[i]) : 0
+      t : mut i64 = i64(_d[i]) - c - borrow
+      borrow = 0
+      if t < 0 {
+        t += 4294967296
+        borrow = 1
+      }
+      _d[i] = u32(t)
+    }
+    while _n > 0 && _d[_n - 1] == 0 { _n -= 1 }
+  }
+
+  // -1, 0 or 1 as this is below, equal to or above o
+  fn cmp(o : ref big) : i32 {
+    if _n != o._n { return _n > o._n ? 1 : -1 }
+    i : mut usize = _n
+    while i > 0 {
+      i -= 1
+      if _d[i] != o._d[i] { return _d[i] > o._d[i] ? 1 : -1 }
+    }
+    return 0
+  }
+
+  // ⌊this / s⌋, below 10; this keeps the rest
+  mut fn digit(s : ref big) : u8 {
+    q : mut u8 = 0
+    while this.cmp(s) >= 0 {
+      this.sub(s)
+      q += 1
+    }
+    return q
+  }
+}
+
+// a + b against s
+fn sum_cmp(a : ref big, b : ref big, s : ref big) : i32 {
+  t : mut big = a
+  t.add(b)
+  return t.cmp(s)
+}
+
+// 2a against s
+fn twice_cmp(a : ref big, s : ref big) : i32 {
+  t : mut big = a
+  t.shl(1)
+  return t.cmp(s)
+}
+
+// The decimal digits of a value: 0.d₁d₂…dₙ · 10^k. No digits stand for 0.
+class decimal {
+  _d : array(u8, 1312) = {}
+  n : usize = 0
+  k : i32 = 0
+
+  // Digit `i` from 0 as an ASCII byte; `0` outside the digits.
+  fn at(i : i32) : u8 {
+    if i < 0 || usize(i) >= n { return '0' }
+    return _d[usize(i)]
+  }
+
+  mut fn push(d : u8) {
+    _d[n] = '0' + d
+    n += 1
+  }
+
+  // Adds one unit of the last digit; `grow` keeps the digits after the point (a carry out of
+  // the first digit makes one digit more).
+  mut fn round_up(grow : bool) {
+    i : mut usize = n
+    while i > 0 {
+      i -= 1
+      if _d[i] != '9' {
+        _d[i] += 1
+        return
+      }
+      _d[i] = '0'
+    }
+    // every digit was 9, or there was none: 10^k
+    k += 1
+    if n == 0 || grow { this.push(0) }
+    _d[0] = '1'
+  }
+}
+
+// ⌊log10(m · 2^e)⌋ + 1 or one less, for m ≠ 0.
+pure fn decimal_exponent(m : u64, e : i32) : i32 {
+  b : mut i64 = 0
+  t : mut u64 = m
+  while t != 0 {
+    b += 1
+    t = t >> 1
+  }
+  x := (i64(e) + b - 1) * 78913  // log10(2) ≈ 78913 / 2^18
+  q := x >= 0 ? x / 262144 : -((-x + 262143) / 262144)
+  return i32(q) + 1
+}
+
+// r / s = m · 2^e
+fn float_start(r : ref mut big, s : ref mut big, m : u64, e : i32) {
+  r.set(m)
+  s.set(1)
+  if e >= 0 {
+    r.shl(u32(e))
+  } else {
+    s.shl(u32(-e))
+  }
+}
+
+// The shortest digits that read back as the value m · 2^e (m ≠ 0).
+fn shortest_digits(d : ref mut decimal, p : float_parts) {
+  r : mut big = {}
+  s : mut big = {}
+  float_start(r, s, p.m, p.e)
+  // the margins to the halfway points to the neighbours: up, down
+  up : mut big = {}
+  down : mut big = {}
+  up.set(1)
+  down.set(1)
+  if p.e > 0 {
+    up.shl(u32(p.e))
+    down.shl(u32(p.e))
+  }
+  r.shl(1)
+  s.shl(1)
+  if p.closer {
+    r.shl(1)
+    s.shl(1)
+    up.shl(1)
+  }
+  k : mut i32 = decimal_exponent(p.m, p.e)
+  if k >= 0 {
+    s.mul_pow10(u32(k))
+  } else {
+    r.mul_pow10(u32(-k))
+    up.mul_pow10(u32(-k))
+    down.mul_pow10(u32(-k))
+  }
+  // A halfway point reads back as the value when m is even (ties go to even).
+  even := (p.m & 1) == 0
+  while true {
+    c := sum_cmp(r, up, s)
+    if even ? c < 0 : c <= 0 { break }
+    s.mul(10)
+    k += 1
+  }
+  d.k = k
+  d.n = 0
+  while true {
+    r.mul(10)
+    up.mul(10)
+    down.mul(10)
+    q := r.digit(s)
+    lc := r.cmp(down)
+    low := even ? lc <= 0 : lc < 0
+    hc := sum_cmp(r, up, s)
+    high := even ? hc >= 0 : hc > 0
+    if !low && !high {
+      d.push(q)
+    } else {
+      if low && !high {
+        d.push(q)
+      } else if high && !low {
+        d.push(q + 1)
+      } else {
+        d.push(twice_cmp(r, s) < 0 ? q : q + 1)
+      }
+      return
+    }
+  }
+}
+
+// The digits of m · 2^e (m ≠ 0) rounded half to even: `places` digits after the point when
+// `fixed`, else `places` significant digits.
+fn exact_digits(d : ref mut decimal, p : float_parts, fixed : bool, places : i32) {
+  r : mut big = {}
+  s : mut big = {}
+  float_start(r, s, p.m, p.e)
+  k : mut i32 = decimal_exponent(p.m, p.e)
+  if k >= 0 {
+    s.mul_pow10(u32(k))
+  } else {
+    r.mul_pow10(u32(-k))
+  }
+  while r.cmp(s) >= 0 {
+    s.mul(10)
+    k += 1
+  }
+  d.k = k
+  d.n = 0
+  count := fixed ? k + places : places
+  if count < 0 { return }  // below half a unit of the last place: 0
+  for i := 0..count {
+    r.mul(10)
+    d.push(r.digit(s))
+  }
+  c := twice_cmp(r, s)
+  odd := d.n > 0 && (d.at(i32(d.n) - 1) - '0') % 2 == 1
+  if c > 0 || (c == 0 && odd) { d.round_up(fixed) }
+}
+
+pure fn decimal_width(v : u32) : usize {
+  n : mut usize = 1
+  t : mut u32 = v / 10
+  while t != 0 {
+    n += 1
+    t = t / 10
+  }
+  return n
+}
+
+fn put_float(w : ref mut writer, bits : u64, wide : bool, sp : spec) : error {
+  p := float_split(bits, wide)
+  upper := sp.kind == 'E' || sp.kind == 'F' || sp.kind == 'G'
+  sign : view(u8) = p.neg && !p.nan ? "-" : (sp.plus && !p.nan ? "+" : "")
+  if p.inf || p.nan {
+    word : view(u8) = p.nan ? (upper ? "NAN" : "nan") : (upper ? "INF" : "inf")
+    len := sign.len + word.len
+    before := pad_before(len, sp, true)
+    w.repeat(sp.fill, before) or return
+    w.put(sign) or return
+    w.put(word) or return
+    w.repeat(sp.fill, gap(len, sp) - before) or return
+  } else {
+    put_finite(w, p, upper, sign, sp) or return
+  }
+}
+
+// A finite value with its sign (`sign`); `upper` for F, E, G.
+fn put_finite(w : ref mut writer, p : float_parts, upper : bool, sign : view(u8), sp : spec) : error {
+  kind : u8 = upper ? sp.kind + 32 : sp.kind
+  prec := i32(sp.precision)
+  d : mut decimal = {}
+  sci : mut bool = false
+  frac : mut i32 = 0  // digits after the point
+  general := kind == 'g'
+  if general {
+    sig := sp.has_precision ? (prec == 0 ? 1 : prec) : 6
+    if p.m != 0 { exact_digits(d, p, false, sig) } else { d.k = 1 }
+    x := d.k - 1
+    sci = !(x >= -4 && x < sig)
+    frac = sci ? sig - 1 : sig - 1 - x
+  } else if sp.has_precision {
+    sci = kind == 'e'
+    if p.m != 0 { exact_digits(d, p, !sci, sci ? prec + 1 : prec) } else { d.k = 1 }
+    frac = prec
+  } else {
+    if p.m != 0 { shortest_digits(d, p) } else { d.k = 1 }
+    x := d.k - 1
+    sci = kind == 'e' || (kind == 0 && !(x >= -4 && x < 16))
+    n := i32(d.n)
+    frac = sci ? (n > 0 ? n - 1 : 0) : (n > d.k ? n - d.k : 0)
+  }
+  if general && !sp.alt {
+    while frac > 0 && d.at(sci ? frac : d.k + frac - 1) == '0' { frac -= 1 }
+  }
+  point := frac > 0 || sp.alt
+  x := d.k - 1
+  ax := u32(x < 0 ? -x : x)
+  ew := decimal_width(ax) < 2 ? 2 : decimal_width(ax)
+  body := sci ? 1 + usize(frac) + 2 + ew : (d.k > 0 ? usize(d.k) : 1) + usize(frac)
+  len := sign.len + body + (point ? 1 : 0)
+  zeros := sp.zero && sp.align == 0 && sp.width > len ? sp.width - len : 0
+  before := zeros == 0 ? pad_before(len, sp, true) : 0
+  w.repeat(sp.fill, before) or return
+  w.put(sign) or return
+  w.repeat('0', zeros) or return
+  if sci {
+    w.byte(d.at(0)) or return
+    if point { w.byte('.') or return }
+    for j := 1..=frac { w.byte(d.at(j)) or return }
+    w.byte(upper ? u8('E') : u8('e')) or return
+    w.byte(x < 0 ? u8('-') : u8('+')) or return
+    w.repeat('0', ew - decimal_width(ax)) or return
+    put_digits(w, u64(ax), 10, decimal_width(ax), false) or return
+  } else {
+    if d.k > 0 {
+      for i := 0..d.k { w.byte(d.at(i)) or return }
+    } else {
+      w.byte('0') or return
+    }
+    if point { w.byte('.') or return }
+    for j := 0..frac { w.byte(d.at(d.k + j)) or return }
+  }
+  w.repeat(sp.fill, zeros == 0 ? gap(len, sp) - before : 0) or return
+}
+
+// ---------------------------------------------------------------------------
 
 enum test_color { red, green, blue }
 enum test_sparse : i32 { low = -2, high = 9 }
@@ -610,7 +1121,7 @@ test "fmt: own format of a class" {
 test "fmt: errors" {
   b : mut array(u8, 80) = {}
   e : error = test_err::oops
-  assert(check(to(b.view_mut(), "{}", e), b.view(), "test_err::oops (ta.test.std/fmt)"))
+  assert(check(to(b.view_mut(), "{}", e), b.view(), "test_err::oops (std/fmt)"))
   ok : error = error(0)
   assert(check(to(b.view_mut(), "[{}]", ok), b.view(), "[no error]"))
 }
@@ -637,6 +1148,73 @@ test "fmt: run-time format strings" {
   assert(fails(to_rt(b.view_mut(), "{:x}", "s"), bad_format))
   assert(fails(to_rt(b.view_mut(), "{} {}", 1), bad_format))
   assert(fails(to_rt(b.view_mut(), "{}", 1, 2), bad_format))
+}
+
+fn test_f64(u : u64) : f64 {
+  r : mut f64 = 0.0
+  unsafe {
+    b : f64_bits = {u := u}
+    r = b.f
+  }
+  return r
+}
+
+fn test_f32(u : u32) : f32 {
+  r : mut f32 = 0.0
+  unsafe {
+    b : f32_bits = {u := u}
+    r = b.f
+  }
+  return r
+}
+
+test "fmt: shortest floating-point numbers" {
+  b : mut array(u8, 400) = {}
+  assert(check(to(b.view_mut(), "{} {} {} {} {}", 0.1, 1.0, 1.5, 123.456, -2.0), b.view(), "0.1 1 1.5 123.456 -2"))
+  assert(check(to(b.view_mut(), "{} {} {} {}", 0.0, -0.0, 1.0 / 3.0, 0.3), b.view(), "0 -0 0.3333333333333333 0.3"))
+  assert(check(to(b.view_mut(), "{} {} {} {}", 1e15, 1e16, 1e-4, 1e-5), b.view(), "1000000000000000 1e+16 0.0001 1e-05"))
+  assert(check(to(b.view_mut(), "{} {}", 9007199254740992.0, 1.2345678901234568e17), b.view(),
+               "9007199254740992 1.2345678901234568e+17"))
+  assert(check(to(b.view_mut(), "{} {} {}", 5e-324, 1.7976931348623157e308, 2.2250738585072014e-308), b.view(),
+               "5e-324 1.7976931348623157e+308 2.2250738585072014e-308"))
+  assert(check(to(b.view_mut(), "{} {}", 1e100, 1e23), b.view(), "1e+100 1e+23"))
+  // an f32 reads back as an f32
+  assert(check(to(b.view_mut(), "{} {} {} {}", f32(0.1), f32(16777216.0), test_f32(0x7F7F_FFFF), test_f32(1)), b.view(),
+               "0.1 16777216 3.4028235e+38 1e-45"))
+  assert(check(to(b.view_mut(), "{:f} {:e} {:e} {:#}", 1e20, 1234.5, 0.0, 1.0), b.view(),
+               "100000000000000000000 1.2345e+03 0e+00 1."))
+}
+
+test "fmt: floating-point precision" {
+  b : mut array(u8, 400) = {}
+  assert(check(to(b.view_mut(), "{:.2} {:.2f} {:.1f} {:.2f} {:.3f}", 3.14159, 0.125, 0.05, 9.999, 0.0005), b.view(),
+               "3.14 0.12 0.1 10.00 0.001"))
+  assert(check(to(b.view_mut(), "{:.0} {:.0} {:.0} {:.3} {:.2}", 0.5, 1.5, 2.5, 0.0, 0.001), b.view(), "0 2 2 0.000 0.00"))
+  assert(check(to(b.view_mut(), "{:.30}", 0.1), b.view(), "0.100000000000000005551115123126"))
+  assert(check(to(b.view_mut(), "{:.2e} {:E} {:.0e} {:#.0e} {:.3e}", 1234.5, 0.00012, 5.0, 5.0, 9.9996), b.view(),
+               "1.23e+03 1.2E-04 5e+00 5.e+00 1.000e+01"))
+  assert(check(to(b.view_mut(), "{:g} {:g} {:g} {:g} {:g}", 1234567.0, 0.0001, 0.00001, 100000.0, 1000000.0), b.view(),
+               "1.23457e+06 0.0001 1e-05 100000 1e+06"))
+  assert(check(to(b.view_mut(), "{:.3g} {:#g} {:G} {:g} {:.0g}", 3.14159, 1.0, 1e-10, 0.0, 25.0), b.view(),
+               "3.14 1.00000 1E-10 0 2e+01"))
+}
+
+test "fmt: floating-point fields" {
+  b : mut array(u8, 400) = {}
+  assert(check(to(b.view_mut(), "[{:08.3f}] [{:+.1f}] [{:^9.2f}] [{:<6}] [{:*>8.1e}]", -3.14159, 2.25, 1.005, 0.5, 250.0),
+               b.view(), "[-003.142] [+2.2] [  1.00   ] [0.5   ] [*2.5e+02]"))
+  inf := test_f64(0x7FF0_0000_0000_0000)
+  nan := test_f64(0x7FF8_0000_0000_0000)
+  assert(check(to(b.view_mut(), "{} {} {} {:F} {:+} {:E}", inf, -inf, nan, inf, inf, nan), b.view(), "inf -inf nan INF +inf NAN"))
+  assert(check(to(b.view_mut(), "[{:06}] [{:>5}] [{:.2f}]", -inf, nan, inf), b.view(), "[  -inf] [  nan] [inf]"))
+  big : f64 = 1e308
+  assert(check(to(b.view_mut(), "{:.1f}", big), b.view(),
+               "100000000000000001097906362944045541740492309677311846336810682903157585404911491537163328978494688899061249669721172515611590283743140088328307009198146046031271664502933027185697489699588559043338384466165001178426897626212945177628091195786707458122783970171784415105291802893207873272974885715430223118336.0"))
+  assert(check(to_rt(b.view_mut(), "{:.2f}|{:>8.3e}", 2.0 / 3.0, f32(1.5)), b.view(), "0.67|1.500e+00"))
+  assert(fails(to_rt(b.view_mut(), "{:.2}", 1), bad_format))
+  assert(fails(to_rt(b.view_mut(), "{:x}", 1.0), bad_format))
+  assert(fails(to_rt(b.view_mut(), "{:.}", 1.0), bad_format))
+  assert(fails(to_rt(b.view_mut(), "{:.1001}", 1.0), bad_format))
 }
 
 test "fmt: the parser" {

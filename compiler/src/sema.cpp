@@ -84,6 +84,36 @@ sema_result analyzer::run() {
     }
   }
 
+  // 0.5. Exported declarations that live only in source: a binary contract names concrete
+  // functions and types, never code for its client to compile.
+  {
+    auto note = [&](const std::string &blk, const std::string &what) {
+      if (blk.empty() || blk == "ta_test") return;
+      auto &list = res_.source_only_exports[blk];
+      if (std::find(list.begin(), list.end(), what) == list.end()) list.push_back(what); // declared and defined
+    };
+    auto qual = [](const std::string &ns, const std::string &n) { return ns.empty() ? n : ns + "::" + n; };
+    for (const auto *f : flat_functions_) {
+      if (!f->owner_class.empty()) continue;
+      if (f->is_const_fn) note(f->export_block, "const fn " + qual(f->ns_prefix, f->name));
+      else if (is_template_fn(*f)) note(f->export_block, "template fn " + qual(f->ns_prefix, f->name));
+    }
+    for (const auto *c : flat_classes_) {
+      const std::string cname = qual(c->ns_prefix, c->name);
+      if (!c->template_params.empty()) {
+        note(c->export_block, std::string(c->is_union ? "template union " : "template class ") + cname);
+        continue;
+      }
+      for (const auto &m : c->methods) {
+        if (m.is_const_fn) note(c->export_block, "const fn " + cname + "." + m.name);
+        else if (is_template_fn(m)) note(c->export_block, "template fn " + cname + "." + m.name);
+      }
+    }
+    for (const auto *i : flat_interfaces_) {
+      if (!i->template_params.empty()) note(i->export_block, "template interface " + qual(i->ns_prefix, i->name));
+    }
+  }
+
   // 1. Register using aliases, const fn declarations & error declarations
   for (const auto *f_p : flat_functions_) {
     if (f_p->is_const_fn) {
@@ -463,6 +493,19 @@ sema_result analyzer::run() {
     if (ct.kind != sem_type_kind::class_t || ct.export_block.empty() || ct.export_block == "ta_test") continue;
     const std::string mname = sf.source_name.substr(sf.owner_class.size() + 2);
     if (mname == "__dtor" || mname == "operator()" || mname.find("::") != std::string::npos) continue;
+    // A method whose signature cannot cross the contract (a class of abi(native), a fn_ptr) is
+    // the library's own: a client could not name its types anyway.
+    {
+      std::set<uint32_t> seen;
+      bool crosses = check_type_exportable(sf.ret_type_id, sf.source_name, false, seen);
+      for (size_t i = 1; crosses && i < sf.params.size(); ++i) {
+        crosses = check_type_exportable(sf.params[i].type_id, sf.source_name, false, seen);
+      }
+      if (!crosses) {
+        res_.error.clear();
+        continue;
+      }
+    }
     sf.export_block = ct.export_block;
     sf.export_abi = ct.abi_profile.empty() || ct.abi_profile == "native" ? "std" : ct.abi_profile;
     sf.export_name = (ct.export_name.empty() ? ct.name : ct.export_name) + "." + mname;
@@ -1038,6 +1081,7 @@ bool analyzer::register_module_consts() {
     sem_module_const mc;
     mc.source_name = full;
     mc.global_sym = "__ta_const_" + sanitize_sym(ast_.module_name) + "_" + sanitize_sym(full);
+    mc.export_block = cd.export_block == "ta_test" ? "" : cd.export_block;
 
     if (got_ct && cv.kind == ct_eval_val::kind_t::array_v) {
       uint32_t atid = (decl_tid != UINT32_MAX) ? decl_tid : cv.type_id;

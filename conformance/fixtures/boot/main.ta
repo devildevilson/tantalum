@@ -1,0 +1,12 @@
+// SPDX-FileCopyrightText: 2026 Tantalum Project Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+import left::v1 as left
+import right::v1 as right
+
+fn main(args : view(view(u8))) : variant(i32, error) {
+    first := left::forward()
+    second := right::forward()
+    if first > 9 || second > 9 { return 99 }
+    return first * 10 + second
+}

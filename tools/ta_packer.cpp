@@ -20,6 +20,38 @@ bool in_bounds(uint64_t off, uint64_t sz, size_t total) {
 
 } // namespace
 
+bool elf_find_section(const std::vector<uint8_t> &bytes, const std::string &name, Elf64_Shdr &out) {
+    Elf64_Ehdr hdr{};
+    if (bytes.size() < sizeof(hdr)) return false;
+    std::memcpy(&hdr, bytes.data(), sizeof(hdr));
+    if (hdr.e_shentsize != sizeof(Elf64_Shdr) || hdr.e_shstrndx >= hdr.e_shnum ||
+        !in_bounds(hdr.e_shoff, hdr.e_shnum * sizeof(Elf64_Shdr), bytes.size())) return false;
+    auto section = [&](uint16_t i) {
+        Elf64_Shdr sh{};
+        std::memcpy(&sh, bytes.data() + hdr.e_shoff + i * sizeof(sh), sizeof(sh));
+        return sh;
+    };
+    const auto names = section(hdr.e_shstrndx);
+    if (!names.sh_size || !in_bounds(names.sh_offset, names.sh_size, bytes.size())) return false;
+    const auto *strings = reinterpret_cast<const char *>(bytes.data() + names.sh_offset);
+    if (strings[names.sh_size - 1] != 0) return false;
+    for (uint16_t i = 1; i < hdr.e_shnum; ++i) {
+        const auto sh = section(i);
+        if (sh.sh_name < names.sh_size && name == strings + sh.sh_name) {
+            out = sh;
+            return true;
+        }
+    }
+    return false;
+}
+
+std::span<const uint8_t> elf_section_data(const std::vector<uint8_t> &bytes, const std::string &name) {
+    Elf64_Shdr sh{};
+    if (!elf_find_section(bytes, name, sh) || sh.sh_type == SHT_NOBITS ||
+        !in_bounds(sh.sh_offset, sh.sh_size, bytes.size())) return {};
+    return {bytes.data() + sh.sh_offset, sh.sh_size};
+}
+
 bool elf_find_symbol_rva(const std::vector<uint8_t> &elf_bytes,
                          const std::string &sym_name,
                          uint64_t &out_rva,

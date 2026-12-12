@@ -375,6 +375,7 @@ void ta_export_view_free(ta_export_view_t *view) {
         }
         free(view->consts);
     }
+    free(view->values);
     if (view->fns) {
         for (uint32_t i = 0; i < view->header.fn_count; ++i) {
             free(view->fns[i].params);
@@ -447,6 +448,7 @@ ta_status_t ta_parse_export_block(const uint8_t *data, size_t len,
         !cur_read_u32(&c, &h->fn_count) ||
         !cur_read_u32(&c, &h->pub_error_count) ||
         !cur_read_u32(&c, &h->const_count) ||
+        !cur_read_u32(&c, &h->value_count) ||
         !cur_read_u32(&c, &h->string_count)) {
         return TA_ERR_TRUNCATED;
     }
@@ -1044,6 +1046,26 @@ ta_status_t ta_parse_export_block(const uint8_t *data, size_t len,
         }
     }
 
+    /* 6b. ValueDef[]: exported constants, by name */
+    if (h->value_count > 0) {
+        if ((uint64_t)h->value_count * TA_WIRE_VALUE_DEF_SIZE > (len - c.pos)) {
+            st = TA_ERR_TRUNCATED;
+            goto fail;
+        }
+        out_view->values = calloc(h->value_count, sizeof(ta_export_value_info_t));
+        if (!out_view->values) {
+            st = TA_ERR_OUT_OF_MEMORY;
+            goto fail;
+        }
+        for (uint32_t i = 0; i < h->value_count; ++i) {
+            ta_export_value_info_t *v = &out_view->values[i];
+            if (!cur_read_u32(&c, &v->name_str) || !cur_read_u32(&c, &v->const_ref)) {
+                st = TA_ERR_TRUNCATED; goto fail;
+            }
+            if (v->const_ref == 0 || v->const_ref > h->const_count) { st = TA_ERR_INVALID_INDEX; goto fail; }
+        }
+    }
+
     /* 7. String Pool (must consume exact remainder) */
     st = ta_strpool_parse(data + c.pos, len - c.pos, h->string_count, &out_view->strings);
     if (st != TA_OK) {
@@ -1114,6 +1136,17 @@ ta_status_t ta_parse_export_block(const uint8_t *data, size_t len,
             goto fail;
         }
         if (i > 0 && out_view->pub_error_strs[i - 1] >= s) {
+            st = TA_ERR_UNSORTED_TABLE;
+            goto fail;
+        }
+    }
+    for (uint32_t i = 0; i < h->value_count; ++i) {
+        uint32_t s = out_view->values[i].name_str;
+        if (s == 0 || s >= h->string_count) {
+            st = TA_ERR_INVALID_INDEX;
+            goto fail;
+        }
+        if (i > 0 && out_view->values[i - 1].name_str >= s) {
             st = TA_ERR_UNSORTED_TABLE;
             goto fail;
         }
@@ -1266,11 +1299,12 @@ ta_status_t ta_parse_manifest(const uint8_t *data, size_t len,
                 st = TA_ERR_NONZERO_RESERVED;
                 goto fail;
             }
-            if (e->is_embedded > 1 || e->has_compile_layer > 1) {
+            /* A binary library has no compile layer: templates and const fn ship as source. */
+            if (e->is_embedded > 1 || e->has_compile_layer != 0) {
                 st = TA_ERR_INVALID_FLAGS;
                 goto fail;
             }
-            if (e->has_compile_layer == 0 && !is_all_zero(e->compile_api_hash, TA_HASH_SIZE)) {
+            if (!is_all_zero(e->compile_api_hash, TA_HASH_SIZE)) {
                 st = TA_ERR_NONZERO_RESERVED;
                 goto fail;
             }
@@ -1607,7 +1641,7 @@ ta_status_t ta_parse_errors(const uint8_t *data, size_t len,
         !cur_read_u32(&c, &h->string_count)) {
         return TA_ERR_TRUNCATED;
     }
-    if (h->format_version != TA_FORMAT_VERSION_V1) return TA_ERR_UNSUPPORTED_VERSION;
+    if (h->format_version != TA_ERRORS_FORMAT_VERSION) return TA_ERR_UNSUPPORTED_VERSION;
     if (h->reserved != 0) return TA_ERR_NONZERO_RESERVED;
 
     if ((uint64_t)h->entry_count * TA_WIRE_ERROR_KEY_ENTRY_SIZE > (uint64_t)(len - c.pos)) {
@@ -1624,6 +1658,7 @@ ta_status_t ta_parse_errors(const uint8_t *data, size_t len,
                 !cur_read_bytes(&c, e->reserved, 3) ||
                 !cur_read_u32(&c, &e->owner_idx) ||
                 !cur_read_u32(&c, &e->path_str) ||
+                !cur_read_u32(&c, &e->module_str) ||
                 !cur_read_u32(&c, &e->slot_idx)) {
                 st = TA_ERR_TRUNCATED; goto fail;
             }
@@ -1637,7 +1672,8 @@ ta_status_t ta_parse_errors(const uint8_t *data, size_t len,
 
     for (uint32_t i = 0; i < h->entry_count; ++i) {
         if (out_view->entries[i].path_str == 0 ||
-            out_view->entries[i].path_str >= h->string_count) {
+            out_view->entries[i].path_str >= h->string_count ||
+            out_view->entries[i].module_str >= h->string_count) {
             st = TA_ERR_INVALID_INDEX; goto fail;
         }
     }
@@ -1865,6 +1901,12 @@ static int cmp_fn_spec_ptr(const void *a, const void *b) {
     return strcmp(fa->name, fb->name);
 }
 
+static int cmp_value_spec_ptr(const void *a, const void *b) {
+    const ta_value_spec_t *va = *(const ta_value_spec_t *const *)a;
+    const ta_value_spec_t *vb = *(const ta_value_spec_t *const *)b;
+    return strcmp(va->name, vb->name);
+}
+
 ta_status_t ta_build_export_block(const ta_export_build_input_t *in,
                                   ta_buf_t *out_buf,
                                   uint8_t out_api_hash[TA_HASH_SIZE]) {
@@ -1892,6 +1934,7 @@ ta_status_t ta_build_export_block(const ta_export_build_input_t *in,
     strset_t strs = {0};
     const ta_fn_spec_t **sorted_fns = NULL;
     const char **sorted_errs = NULL;
+    const ta_value_spec_t **sorted_values = NULL;
     ta_status_t st = TA_OK;
 
     if (!strset_add(&strs, "")) { st = TA_ERR_OUT_OF_MEMORY; goto fail; }
@@ -2101,9 +2144,28 @@ ta_status_t ta_build_export_block(const ta_export_build_input_t *in,
         }
     }
 
+    if (in->value_count > 0) {
+        if (!in->values) { st = TA_ERR_INVALID_ARG; goto fail; }
+        sorted_values = calloc(in->value_count, sizeof(const ta_value_spec_t *));
+        if (!sorted_values) { st = TA_ERR_OUT_OF_MEMORY; goto fail; }
+        for (uint32_t i = 0; i < in->value_count; ++i) {
+            const ta_value_spec_t *v = &in->values[i];
+            if (!v->name || v->name[0] == '\0') { st = TA_ERR_INVALID_ARG; goto fail; }
+            if (v->const_ref == 0 || v->const_ref > in->const_count) { st = TA_ERR_INVALID_INDEX; goto fail; }
+            sorted_values[i] = v;
+            if (!strset_add(&strs, v->name)) { st = TA_ERR_BAD_UTF8; goto fail; }
+        }
+        qsort(sorted_values, in->value_count, sizeof(const ta_value_spec_t *), cmp_value_spec_ptr);
+        for (uint32_t i = 1; i < in->value_count; ++i) {
+            if (strcmp(sorted_values[i - 1]->name, sorted_values[i]->name) == 0) {
+                st = TA_ERR_UNSORTED_TABLE; goto fail;
+            }
+        }
+    }
+
     strset_finalize(&strs);
 
-    /* Header (96 bytes) */
+    /* Header (104 bytes) */
     if (!buf_push_bytes(out_buf, TA_MAGIC_EXPORT, 4) ||
         !buf_push_u16(out_buf, TA_EXPORT_FORMAT_VERSION) ||
         !buf_push_u16(out_buf, 0) ||
@@ -2116,6 +2178,7 @@ ta_status_t ta_build_export_block(const ta_export_build_input_t *in,
         !buf_push_u32(out_buf, in->fn_count) ||
         !buf_push_u32(out_buf, in->pub_error_count) ||
         !buf_push_u32(out_buf, in->const_count) ||
+        !buf_push_u32(out_buf, in->value_count) ||
         !buf_push_u32(out_buf, strs.count)) {
         st = TA_ERR_OUT_OF_MEMORY;
         goto fail;
@@ -2388,6 +2451,15 @@ ta_status_t ta_build_export_block(const ta_export_build_input_t *in,
         }
     }
 
+    /* ValueDef[] */
+    for (uint32_t i = 0; i < in->value_count; ++i) {
+        if (!buf_push_u32(out_buf, strset_index(&strs, sorted_values[i]->name)) ||
+            !buf_push_u32(out_buf, sorted_values[i]->const_ref)) {
+            st = TA_ERR_OUT_OF_MEMORY;
+            goto fail;
+        }
+    }
+
     /* StringPool */
     if (!buf_push_strpool(out_buf, &strs)) {
         st = TA_ERR_OUT_OF_MEMORY;
@@ -2400,12 +2472,14 @@ ta_status_t ta_build_export_block(const ta_export_build_input_t *in,
 
     free(sorted_fns);
     free(sorted_errs);
+    free(sorted_values);
     strset_free(&strs);
     return TA_OK;
 
 fail:
     free(sorted_fns);
     free(sorted_errs);
+    free(sorted_values);
     strset_free(&strs);
     ta_buf_free(out_buf);
     return st;
@@ -2756,11 +2830,14 @@ ta_status_t ta_build_errors(const ta_error_key_spec_t *entries,
         if (!strset_add(&strs, entries[i].path)) {
             st = TA_ERR_BAD_UTF8; goto fail;
         }
+        if (entries[i].module && entries[i].module[0] && !strset_add(&strs, entries[i].module)) {
+            st = TA_ERR_BAD_UTF8; goto fail;
+        }
     }
     strset_finalize(&strs);
 
     if (!buf_push_bytes(out_buf, TA_MAGIC_ERRORS, 4) ||
-        !buf_push_u16(out_buf, TA_FORMAT_VERSION_V1) ||
+        !buf_push_u16(out_buf, TA_ERRORS_FORMAT_VERSION) ||
         !buf_push_u16(out_buf, 0) ||
         !buf_push_u32(out_buf, entry_count) ||
         !buf_push_u32(out_buf, strs.count)) {
@@ -2770,10 +2847,12 @@ ta_status_t ta_build_errors(const ta_error_key_spec_t *entries,
     uint8_t z3[3] = {0, 0, 0};
     for (uint32_t i = 0; i < entry_count; ++i) {
         uint32_t pidx = strset_index(&strs, entries[i].path);
+        uint32_t midx = (entries[i].module && entries[i].module[0]) ? strset_index(&strs, entries[i].module) : 0u;
         if (!buf_push_u8(out_buf, entries[i].kind) ||
             !buf_push_bytes(out_buf, z3, 3) ||
             !buf_push_u32(out_buf, entries[i].owner_idx) ||
             !buf_push_u32(out_buf, pidx) ||
+            !buf_push_u32(out_buf, midx) ||
             !buf_push_u32(out_buf, entries[i].slot_idx)) {
             st = TA_ERR_OUT_OF_MEMORY; goto fail;
         }

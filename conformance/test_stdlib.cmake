@@ -68,24 +68,44 @@ const fn segment_count(f : view(u8)) : usize { return 99 }
 
 fn render(out : view(mut u8)) : variant(usize, error) {
   m : flags(mode) = mode::read | mode::write
-  return fmt::to(out, "{} {:>5} {} [{:<4}] {:#06x} {}", point{x := 1, y := -2}, level::high, m, "s",
-                 problem(255), true)
+  return fmt::to(out, "{} {:>5} {} [{:<4}] {:#06x} {} {:.2f} {}", point{x := 1, y := -2}, level::high, m, "s",
+                 problem(255), true, 2.675, f32(0.1))
 }
 ]=])
-  file(WRITE "${WORK}/app.ta" "module app\n${app_decls}" [=[
+  file(WRITE "${WORK}/app.ta" "module app\nimport t/aux::v1 as aux\n${app_decls}" [=[
 
 test "fmt from another module" {
   b : mut array(u8, 64) = {}
   n := render(b.view_mut()) or { 0 }
   r : view(u8) = b.view().slice(0, n)
-  assert(r == "<1:-2>  high 3 [s   ] 0x00ff true")
+  assert(r == "<1:-2>  high 3 [s   ] 0x00ff true 2.67 0.1")
   e : error = app::boom
   k := fmt::to_rt(b.view_mut(), "{1}/{0}", e, level::low) or { 0 }
   r2 : view(u8) = b.view().slice(0, k)
-  assert(r2 == "low/app::boom (ta.test.app)")
+  assert(r2 == "low/app::boom (app)")
+}
+
+// In one library image errors of different modules stay apart, each owned by its module.
+error no_room
+error oops
+test "errors of the modules of one library" {
+  assert(aux::get() != oops && ta::error_owner(aux::get()) == "t/aux" && ta::error_str(aux::get()) == "oops")
+  assert(ta::error_owner(oops) == "app")
+  assert(no_room != fmt::no_room)
+  assert(ta::error_str(fmt::no_room) == "no_room" && ta::error_owner(fmt::no_room) == "std/fmt")
+  assert(ta::error_str(no_room) == "no_room" && ta::error_owner(no_room) == "app")
+  b : mut array(u8, 2) = {}
+  r := fmt::to(b.view_mut(), "abc")
+  match r {
+    usize { assert(false) }
+    error { assert(r == fmt::no_room && r != no_room) }
+  }
 }
 ]=])
-  run_tests("${WORK}/app.ta" -I "${STDLIB}" --link "${WORK}/fmt.taobj")
+  # `aux` has an inner error named like one of the program's.
+  file(WRITE "${WORK}/t/aux.ta" "module t/aux\nerror oops\nexport v1 {\n  fn get() : error { return oops }\n}\n")
+  execute_process(COMMAND "${TA}" compile "${WORK}/t/aux.ta" -o "${WORK}/aux.taobj" OUTPUT_QUIET COMMAND_ERROR_IS_FATAL ANY)
+  run_tests("${WORK}/app.ta" -I "${STDLIB}" -I "${WORK}" --link "${WORK}/fmt.taobj" --link "${WORK}/aux.taobj")
 
   # A program writing what it formats; an error prints its path in the module declaring it and
   # that module. The program's own `closed` is another error than the one of std/io.
@@ -116,7 +136,7 @@ fn main(args : view(view(u8))) : variant(i32, error) {
     COMMAND "${WORK}/main"
     RESULT_VARIABLE status OUTPUT_VARIABLE out ERROR_VARIABLE err
   )
-  set(want "<1:-2>  high 3 [s   ] 0x00ff true closed (std/io) closed (main)\n")
+  set(want "<1:-2>  high 3 [s   ] 0x00ff true 2.67 0.1 closed (std/io) closed (main)\n")
   if(NOT status STREQUAL "0" OR NOT out STREQUAL want OR NOT err STREQUAL "")
     message(FATAL_ERROR "main: expected [${want}], got exit ${status}, stdout [${out}], stderr [${err}]")
   endif()
@@ -127,8 +147,12 @@ fn main(args : view(view(u8))) : variant(i32, error) {
   compile_fails(bad_count "fmt.ta:sema error: [0-9]+:[0-9]+: compile_error: format string: a field has no argument\n  note: in 'write' called at [^\n]*fmt.ta:[0-9]+:[0-9]+\n  note: in 'fmt::to' called at [^\n]*bad_count.ta:4:10")
   file(WRITE "${WORK}/bad_kind.ta" "${bad_head}  return fmt::to(b, \"{:x}\", \"text\") or { 0 }\n}\n")
   compile_fails(bad_kind "the field type does not suit its argument")
-  file(WRITE "${WORK}/bad_float.ta" "${bad_head}  return fmt::to(b, \"{}\", 1.5) or { 0 }\n}\n")
-  compile_fails(bad_float "floating-point")
+  file(WRITE "${WORK}/bad_wide.ta" "${bad_head}  return fmt::to(b, \"{}\", i128(1)) or { 0 }\n}\n")
+  compile_fails(bad_wide "128-bit numbers are not supported yet")
+  file(WRITE "${WORK}/bad_precision.ta" "${bad_head}  return fmt::to(b, \"{:.2}\", 7) or { 0 }\n}\n")
+  compile_fails(bad_precision "a precision is only for floating-point numbers")
+  file(WRITE "${WORK}/bad_float_kind.ta" "${bad_head}  return fmt::to(b, \"{:x}\", 1.5) or { 0 }\n}\n")
+  compile_fails(bad_float_kind "the field type does not suit its argument")
   file(WRITE "${WORK}/bad_type.ta" "${bad_head}  return fmt::to(b, \"{}\", fmt::spec{}) or { 0 }\n}\n")
   compile_fails(bad_type "this type has no format")
 

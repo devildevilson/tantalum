@@ -5,6 +5,7 @@
 
 #include "ta/format_v0.h"
 #include "ta_linker.hpp"
+#include "ta_startup.hpp"
 #include "ta_packer.hpp"
 #include "ta_runtime/crypto.h"
 #include "ta_runtime/elf_verify.h"
@@ -200,11 +201,14 @@ void print_usage() {
         << "                 [--export <blk>:<abi>:<fn>:<sym>]... [--contract <blk>=<file.taexp>]...\n"
         << "  ta lib-pack    --in <a.taobj>... --out <out.talib> --id <library_id> [--sec <key.tasec>]\n"
         << "  ta link        --in <a.taobj|b.talib>... --out <out.tadyn> --id <library_id> [options]\n"
+        << "                 [--provider-dyn <prov>=<file.tadyn>[:<block>]]... [--dyn-policy <prov>=exact|publisher]...\n"
         << "                 [--provider-exp <prov>=<file.taexp>:<obj_id>:<block>]...\n"
         << "                 [--bind <scope>:<alias>=<prov>]... [--export-exp <file.taexp>]\n"
         << "  ta link --exe  --in <entry.taobj> --out <executable> [--in-lib <lib.talib>]...\n"
         << "                 [--id <entry_scope>] [--provider-exp <prov>=<file.taexp>:<obj_id>:<block>]...\n"
-        << "                 [--bind <scope>:<alias>=<prov>]...\n"
+        << "                 [--provider-dyn <prov>=<file.tadyn>[:<block>] --root <pub.takey>]...\n"
+        << "                 [--trust <doc.tatrust>]... [--boot-archive <libta_boot.a>]\n"
+        << "                 [--dyn-policy <prov>=exact|publisher]... [--bind <scope>:<alias>=<prov>]...\n"
         << "  ta build       [--file <manifest>] [-p <profile>] [--out <dir>] [-j<jobs>] [target]\n"
         << "                 [--triplet <triplet>] [--set <name=value>]...\n"
         << "                 Long options: --profile <name>, --jobs <count>\n"
@@ -213,7 +217,7 @@ void print_usage() {
         << "                 [-I <dir>]... [--dep <lib_id>]... [--emit-llvm] [--emit-mir] [--target <triplet>]\n"
         << "  ta test        <in.ta> [-I <dir>]... [--import-mod <mod>=<file.ta>]...\n"
         << "  ta run         <local.tadyn> <export-block> <function> <i32>  (child process, abi(C) i32 -> i32)\n"
-        << "  ta inspect     <file.taexp | file.taobj | file.talib | file.tadyn | file.tatrust | file.tapkg>\n"
+        << "  ta inspect     <taexe | file.taexp | file.taobj | file.talib | file.tadyn | file.tatrust | file.tapkg>\n"
         << "  ta verify      <file.taexp | file.taobj | file.talib | file.tadyn | file.tatrust | file.tapkg>\n"
         << "                 [--key <pub.takey> | --pubkey <64-hex>]\n"
         << "                 [--root <root.takey>]... [--trust <doc.tatrust>]... [--now <unix>]\n"
@@ -901,7 +905,8 @@ int cmd_inspect_taexp(const std::vector<uint8_t> &bytes) {
               << " ifaces=" << view.header.iface_count
               << " fns=" << view.header.fn_count
               << " pub_errors=" << view.header.pub_error_count
-              << " consts=" << view.header.const_count << "\n";
+              << " consts=" << view.header.const_count
+              << " values=" << view.header.value_count << "\n";
 
     // A ConstDef as source-like text: 42, -1.5, "out", {x := 1, 2}
     auto const_text = [&](auto &self, uint32_t idx) -> std::string {
@@ -977,8 +982,53 @@ int cmd_inspect_taexp(const std::vector<uint8_t> &bytes) {
             std::cout << "  [" << i << "] " << pool_sv(view.strings, view.pub_error_strs[i]) << "\n";
         }
     }
+    if (view.header.value_count > 0) {
+        std::cout << "Constants:\n";
+        for (uint32_t i = 0; i < view.header.value_count; ++i) {
+            const auto &v = view.values[i];
+            std::cout << "  " << pool_sv(view.strings, v.name_str) << " : tid=" << view.consts[v.const_ref - 1u].type_id
+                      << " = " << const_text(const_text, v.const_ref - 1u) << "\n";
+        }
+    }
 
     ta_export_view_free(&view);
+    return 0;
+}
+
+int inspect_imports(const std::vector<uint8_t> &bytes, uint32_t expected) {
+    const auto data = ta_tools::elf_section_data(bytes, TA_SEC_IMPORTS);
+    ta_imports_view_t imports{};
+    const auto st = ta_parse_imports(data.data(), data.size(), &imports);
+    if (st != TA_OK || (expected && imports.header.lib_count != expected)) {
+        std::cerr << "error: invalid .ta.imports or inconsistent import count\n";
+        ta_imports_view_free(&imports);
+        return 1;
+    }
+    std::cout << "Imports (" << imports.header.lib_count << "):\n";
+    for (uint32_t i = 0; i < imports.header.lib_count; ++i) {
+        const auto &lib = imports.libs[i];
+        std::cout << "  - " << pool_sv(imports.strings, lib.alias_str) << "::"
+                  << pool_sv(imports.strings, lib.block_str)
+                  << " api=" << hex_str(lib.expected_api_hash, TA_HASH_SIZE);
+        if (lib.policy_kind == TA_POLICY_PUBLISHER_ONLY) {
+            std::cout << " publisher";
+            if (lib.required_lib_id) std::cout << " id=" << pool_sv(imports.strings, lib.required_lib_id);
+        } else if (lib.policy_kind == TA_POLICY_EXACT_PAYLOAD_HASH) {
+            for (uint32_t j = 0; j < lib.exact_hash_cnt; ++j) {
+                const auto off = (size_t(lib.exact_hash_off) + j) * TA_HASH_SIZE;
+                std::cout << " exact=" << hex_str(imports.exact_hashes + off, TA_HASH_SIZE);
+            }
+        } else {
+            std::cout << " any-compatible";
+        }
+        std::cout << '\n';
+        for (uint32_t j = 0; j < lib.sym_cnt; ++j) {
+            const auto &sym = imports.syms[lib.sym_off + j];
+            std::cout << "    [" << sym.fn_idx << "] " << pool_sv(imports.strings, sym.fn_name_str)
+                      << " slot=" << sym.slot_idx << '\n';
+        }
+    }
+    ta_imports_view_free(&imports);
     return 0;
 }
 
@@ -1010,6 +1060,11 @@ int cmd_inspect_tadyn(const std::vector<uint8_t> &bytes) {
                   << " abi(" << e.abi_profile << ")"
                   << (e.is_embedded ? " [embedded]" : " [external]")
                   << " api=" << hex_str(e.exec_api_hash, TA_HASH_SIZE) << "\n";
+    }
+
+    if (res.manifest.header.import_lib_count && inspect_imports(bytes, res.manifest.header.import_lib_count)) {
+        ta_elf_verify_result_free(&res);
+        return 1;
     }
 
     if (res.has_sig) {
@@ -1519,6 +1574,16 @@ int cmd_compile(int argc, char **argv) {
         }
     }
     for (const auto &[blk, epath] : emit_exps) {
+        // A binary contract lists what the client calls, and nothing else: a client never compiles
+        // code of the library, so templates and `const fn` cannot cross it.
+        if (auto so = res.source_only_exports.find(blk); so != res.source_only_exports.end()) {
+            std::cerr << "error: export block '" << blk << "' of " << res.module_name
+                      << " cannot be a binary contract: it exports";
+            for (size_t k = 0; k < so->second.size(); ++k) std::cerr << (k ? ", " : " ") << so->second[k];
+            std::cerr << "\n  a module exporting templates or const fn is a source library; move them into"
+                         " their own module, which calls this one through its contract\n";
+            return 1;
+        }
         bool found = false;
         for (const auto &eb : res.exports) {
             if (eb.block_name == blk) {
@@ -1757,7 +1822,18 @@ int main(int argc, char **argv) {
         if (cmd == "inspect") {
             if (is_taex_magic(bytes))  return cmd_inspect_taexp(bytes);
             if (is_elf_rel(bytes))     return cmd_inspect_obj(bytes);
-            if (is_elf_magic(bytes))   return cmd_inspect_tadyn(bytes);
+            if (is_elf_magic(bytes) && bytes.size() >= sizeof(Elf64_Ehdr)) {
+                Elf64_Ehdr header{};
+                std::memcpy(&header, bytes.data(), sizeof(header));
+                if (header.e_type == ET_EXEC) {
+                    if (!ta_tools::inspect_startup(bytes)) {
+                        std::cerr << "error: missing or invalid executable startup plan\n";
+                        return 1;
+                    }
+                    return inspect_imports(bytes, 0);
+                }
+                return cmd_inspect_tadyn(bytes);
+            }
             if (is_trust_magic(bytes)) return cmd_inspect_trust(bytes);
             if (is_zstd_magic(bytes))  return cmd_inspect_pkg(bytes);
             std::cerr << "error: unrecognized file format (expected .taexp, .taobj, .talib, .tadyn, .tatrust or .tapkg)\n";

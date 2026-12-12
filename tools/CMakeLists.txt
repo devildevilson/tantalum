@@ -5,6 +5,7 @@ add_executable(ta
     ta_cli.cpp
     ta_packer.cpp
     ta_linker.cpp
+    ta_startup.cpp
     ta_process.cpp
 )
 
@@ -17,3 +18,7 @@ if(TA_BUILD_COMPILER)
 endif()
 target_compile_features(ta PRIVATE cxx_std_20)
 target_compile_options(ta PRIVATE -Wall -Wextra -Wpedantic -Werror)
+
+if(TARGET ta_boot)
+    add_dependencies(ta ta_boot)
+endif()

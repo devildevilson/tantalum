@@ -5,15 +5,18 @@
 
 #define _GNU_SOURCE
 
-#include "ta_runtime/loader.h"
+#include "loader_internal.h"
 #include "ta_runtime/crypto.h"
 #include "ta_runtime/format.h"
 
 #include <elf.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 typedef uint32_t (*ta_lifecycle_fn_t)(void);
@@ -29,6 +32,7 @@ typedef enum {
 typedef struct embedded_export_rec_s {
     uint32_t         export_idx;
     uint8_t         *raw_copy;
+    const void     **functions;
     ta_export_view_t view;
 } embedded_export_rec_t;
 
@@ -37,6 +41,9 @@ struct ta_lib_handle_s {
     void                  *map_base;
     size_t                 map_span;
     uintptr_t              load_bias;
+    char                  *library_id;
+    bool                   publisher_verified;
+    uint32_t               import_count;
     uint8_t               *manifest_raw;
     ta_manifest_view_t     manifest;
     ta_bindings_view_t     bindings;
@@ -123,17 +130,233 @@ static void handle_destroy_internal(ta_lib_handle_t *h) {
     if (h->embedded_exports) {
         for (uint32_t i = 0; i < h->embedded_export_count; ++i) {
             ta_export_view_free(&h->embedded_exports[i].view);
+            free(h->embedded_exports[i].functions);
             free(h->embedded_exports[i].raw_copy);
         }
         free(h->embedded_exports);
     }
     ta_bindings_view_free(&h->bindings);
     ta_manifest_view_free(&h->manifest);
+    free(h->library_id);
     free(h->manifest_raw);
     if (h->map_base && h->map_span > 0) {
         munmap(h->map_base, h->map_span);
     }
     free(h);
+}
+
+static ta_status_t bind_imports(const ta_imports_view_t *imports, uint64_t *slots,
+                                size_t slot_count, const ta_lib_read_opts_t *opts) {
+    for (uint32_t li = 0; li < imports->header.lib_count; ++li) {
+        const ta_import_lib_t *lb = &imports->libs[li];
+        ta_str_slice_t alias_s, block_s;
+        if (!ta_strpool_get(&imports->strings, lb->alias_str, &alias_s) ||
+            !ta_strpool_get(&imports->strings, lb->block_str, &block_s)) {
+            return TA_ERR_INVALID_INDEX;
+        }
+
+        const ta_import_provider_t *prov = NULL;
+        if (opts && opts->providers) {
+            for (uint32_t pi = 0; pi < opts->provider_count; ++pi) {
+                const ta_import_provider_t *cand = &opts->providers[pi];
+                if (!cand->alias || !cand->block || !cand->api_hash) continue;
+                if (strlen(cand->alias) == alias_s.len &&
+                    memcmp(cand->alias, alias_s.ptr, alias_s.len) == 0 &&
+                    strlen(cand->block) == block_s.len &&
+                    memcmp(cand->block, block_s.ptr, block_s.len) == 0) {
+                    prov = cand;
+                    break;
+                }
+            }
+        }
+        if (!prov) {
+            return TA_ERR_UNRESOLVED_IMPORT;
+        }
+        if (memcmp(prov->api_hash, lb->expected_api_hash, TA_HASH_SIZE) != 0) {
+            return TA_ERR_HASH_MISMATCH;
+        }
+
+        /* Enforce declared import security policy */
+        if (lb->policy_kind == TA_POLICY_PUBLISHER_ONLY) {
+            if (!prov->publisher_verified) {
+                return TA_ERR_TRUST_UNAUTHORIZED;
+            }
+            if (lb->required_lib_id != 0) {
+                ta_str_slice_t req_id;
+                if (!ta_strpool_get(&imports->strings, lb->required_lib_id, &req_id)) {
+                    return TA_ERR_INVALID_INDEX;
+                }
+                if (!prov->library_id ||
+                    strlen(prov->library_id) != req_id.len ||
+                    memcmp(prov->library_id, req_id.ptr, req_id.len) != 0) {
+                    return TA_ERR_TRUST_UNAUTHORIZED;
+                }
+            }
+        } else if (lb->policy_kind == TA_POLICY_EXACT_PAYLOAD_HASH) {
+            if (!prov->payload_hash) {
+                return TA_ERR_HASH_MISMATCH;
+            }
+            bool matched_exact = false;
+            for (uint32_t hi = 0; hi < lb->exact_hash_cnt; ++hi) {
+                const uint8_t *eh = imports->exact_hashes +
+                                    (size_t)(lb->exact_hash_off + hi) * TA_HASH_SIZE;
+                if (memcmp(prov->payload_hash, eh, TA_HASH_SIZE) == 0) {
+                    matched_exact = true;
+                    break;
+                }
+            }
+            if (!matched_exact) {
+                return TA_ERR_HASH_MISMATCH;
+            }
+        }
+
+        for (uint32_t si = 0; si < lb->sym_cnt; ++si) {
+            const ta_import_sym_t *sym = &imports->syms[lb->sym_off + si];
+            if (!slots ||
+                sym->slot_idx >= slot_count ||
+                sym->fn_idx >= prov->fn_count ||
+                !prov->fn_ptrs || !prov->fn_ptrs[sym->fn_idx]) {
+                return TA_ERR_UNRESOLVED_IMPORT;
+            }
+            slots[sym->slot_idx] = (uint64_t)(uintptr_t)prov->fn_ptrs[sym->fn_idx];
+        }
+    }
+    return TA_OK;
+}
+
+static ta_status_t bind_errors(const ta_lib_handle_t *h, const ta_errors_view_t *errors,
+                               const ta_imports_view_t *imports, uint32_t *eslots,
+                               size_t slot_count, const ta_lib_read_opts_t *opts) {
+    ta_status_t st;
+    for (uint32_t i = 0; i < errors->header.entry_count; ++i) {
+        const ta_error_key_entry_t *e = &errors->entries[i];
+        if (e->slot_idx >= slot_count) {
+            return TA_ERR_INVALID_INDEX;
+        }
+        ta_str_slice_t path_s;
+        if (!ta_strpool_get(&errors->strings, e->path_str, &path_s)) {
+            return TA_ERR_INVALID_INDEX;
+        }
+        ta_str_slice_t mod_s = { "", 0 };
+        if (e->module_str != 0 && !ta_strpool_get(&errors->strings, e->module_str, &mod_s)) {
+            return TA_ERR_INVALID_INDEX;
+        }
+
+        char key_buf[512];
+        if (e->kind == TA_ERR_OWN_EXPORT) {
+            if (!h) return TA_ERR_INVALID_KIND;
+            if (e->owner_idx >= h->manifest.header.export_count) {
+                return TA_ERR_INVALID_INDEX;
+            }
+            const ta_export_entry_t *ex = &h->manifest.exports[e->owner_idx];
+            ta_str_slice_t blk_s;
+            if (!ta_strpool_get(&h->manifest.strings, ex->name_str, &blk_s)) {
+                return TA_ERR_INVALID_INDEX;
+            }
+            st = ta_error_format_public_key(blk_s.ptr, blk_s.len,
+                                            ex->exec_api_hash,
+                                            path_s.ptr, path_s.len,
+                                            key_buf, sizeof(key_buf));
+            if (st != TA_OK) return st;
+        } else if (e->kind == TA_ERR_IMPORTED_API) {
+            if (!imports || e->owner_idx >= imports->header.lib_count) {
+                return TA_ERR_INVALID_INDEX;
+            }
+            const ta_import_lib_t *lb = &imports->libs[e->owner_idx];
+            ta_str_slice_t blk_s;
+            if (!ta_strpool_get(&imports->strings, lb->block_str, &blk_s)) {
+                return TA_ERR_INVALID_INDEX;
+            }
+            st = ta_error_format_public_key(blk_s.ptr, blk_s.len,
+                                            lb->expected_api_hash,
+                                            path_s.ptr, path_s.len,
+                                            key_buf, sizeof(key_buf));
+            if (st != TA_OK) return st;
+        } else { /* TA_ERR_INTERNAL_FILE */
+            if (!h || e->kind != TA_ERR_INTERNAL_FILE) return TA_ERR_INVALID_KIND;
+            /* Errors of different modules of one image differ: the module is in the key. */
+            char scoped[512];
+            const char *kp = path_s.ptr;
+            size_t kl = path_s.len;
+            if (mod_s.len != 0) {
+                int n = snprintf(scoped, sizeof(scoped), "%.*s %.*s", (int)mod_s.len, mod_s.ptr,
+                                 (int)path_s.len, path_s.ptr);
+                if (n < 0 || (size_t)n >= sizeof(scoped)) { return TA_ERR_TRUNCATED; }
+                kp = scoped;
+                kl = (size_t)n;
+            }
+            st = ta_error_format_internal_key(h->payload_hash,
+                                              kp, kl,
+                                              key_buf, sizeof(key_buf));
+            if (st != TA_OK) return st;
+        }
+
+        /* The owner is the declaring module, or else this library. */
+        ta_str_slice_t owner_s = { "", 0 };
+        if (mod_s.len != 0) owner_s = mod_s;
+        else if (h) ta_strpool_get(&h->manifest.strings, h->manifest.header.library_id_str, &owner_s);
+
+        uint32_t err_id = 0;
+        st = ta_error_intern_with_meta(opts->error_registry, key_buf,
+                                       owner_s.ptr, owner_s.len,
+                                       path_s.ptr, path_s.len, &err_id);
+        if (st != TA_OK) return st;
+        eslots[e->slot_idx] = err_id;
+    }
+    return TA_OK;
+}
+
+static void bind_hooks(uint8_t *base_p, size_t size, const ta_lib_read_opts_t *opts) {
+    for (size_t off = 0; off + 24u <= size; off += 24u) {
+        uint64_t *hooks = (uint64_t *)(base_p + off);
+        hooks[0] = (opts && opts->error_registry) ? (uint64_t)(uintptr_t)opts->error_registry : 0u;
+        hooks[1] = (uint64_t)(uintptr_t)&ta_rt_error_str_cb;
+        hooks[2] = (uint64_t)(uintptr_t)&ta_rt_error_owner_cb;
+    }
+}
+
+/* The compiler runtime checks usable AVX state as well as CPUID. Unknown
+ * requirements fail closed. Feature names are length-delimited pool slices. */
+static bool cpu_supports(const char *name, size_t len) {
+#if defined(__x86_64__)
+#define FEATURE(f) if (len == sizeof(f) - 1 && !memcmp(name, f, len)) return __builtin_cpu_supports(f) != 0
+    FEATURE("sse2");
+    FEATURE("sse3");
+    FEATURE("ssse3");
+    FEATURE("sse4.1");
+    FEATURE("sse4.2");
+    FEATURE("popcnt");
+    FEATURE("aes");
+    FEATURE("pclmul");
+    FEATURE("bmi");
+    FEATURE("bmi2");
+    FEATURE("avx");
+    FEATURE("avx2");
+    FEATURE("fma");
+    FEATURE("avx512f");
+    FEATURE("avx512bw");
+    FEATURE("avx512dq");
+    FEATURE("avx512vl");
+#undef FEATURE
+#else
+    (void)name;
+    (void)len;
+#endif
+    return false;
+}
+
+static bool compatible_cpu(const ta_manifest_view_t *manifest) {
+    if (!manifest->header.cpu_features_str) return true;
+    ta_str_slice_t list;
+    if (!ta_strpool_get(&manifest->strings, manifest->header.cpu_features_str, &list)) return false;
+    size_t start = 0;
+    for (size_t i = 0; i <= list.len; ++i) {
+        if (i == list.len || list.ptr[i] == ',') {
+            if (!cpu_supports(list.ptr + start, i - start)) return false;
+            start = i + 1;
+        }
+    }
+    return true;
 }
 
 ta_status_t ta_lib_prepare(const uint8_t *bytes, size_t len,
@@ -192,10 +415,20 @@ ta_status_t ta_lib_prepare(const uint8_t *bytes, size_t len,
     if (st != TA_OK) goto fail;
 
     /* Step 3 (host compatibility): native loader requires host triplet match */
-    if (strcmp(h->manifest.header.target_triplet, TA_TRIPLET_LINUX_X86_64_V1) != 0) {
+    if (strcmp(h->manifest.header.target_triplet, TA_TRIPLET_LINUX_X86_64_V1) != 0 ||
+        !compatible_cpu(&h->manifest)) {
         st = TA_ERR_BAD_TARGET;
         goto fail;
     }
+
+    ta_str_slice_t id;
+    if (!ta_strpool_get(&h->manifest.strings, h->manifest.header.library_id_str, &id)) {
+        st = TA_ERR_INVALID_INDEX; goto fail;
+    }
+    h->library_id = strndup(id.ptr, id.len);
+    if (!h->library_id) { st = TA_ERR_OUT_OF_MEMORY; goto fail; }
+    h->publisher_verified = vres.sig_verified && opts && opts->verify_opts &&
+                            opts->verify_opts->required_role == TA_SIG_ROLE_PUBLISHER;
 
     /* Parse .ta.bindings */
     Elf64_Shdr bind_shdr;
@@ -374,6 +607,7 @@ ta_status_t ta_lib_prepare(const uint8_t *bytes, size_t len,
         st = ta_parse_imports(bytes + imp_shdr.sh_offset, (size_t)imp_shdr.sh_size, &imports);
         if (st != TA_OK) goto fail;
         has_imports = true;
+        h->import_count = imports.header.lib_count;
     } else if (h->manifest.header.import_lib_count > 0 || h->manifest.header.import_slot_count > 0) {
         st = TA_ERR_MISSING_REQUIRED_SECTION; goto fail;
     }
@@ -395,80 +629,8 @@ ta_status_t ta_lib_prepare(const uint8_t *bytes, size_t len,
             has_islots = true;
         }
 
-        for (uint32_t li = 0; li < imports.header.lib_count; ++li) {
-            const ta_import_lib_t *lb = &imports.libs[li];
-            ta_str_slice_t alias_s, block_s;
-            if (!ta_strpool_get(&imports.strings, lb->alias_str, &alias_s) ||
-                !ta_strpool_get(&imports.strings, lb->block_str, &block_s)) {
-                st = TA_ERR_INVALID_INDEX; goto fail;
-            }
-
-            const ta_import_provider_t *prov = NULL;
-            if (opts && opts->providers) {
-                for (uint32_t pi = 0; pi < opts->provider_count; ++pi) {
-                    const ta_import_provider_t *cand = &opts->providers[pi];
-                    if (!cand->alias || !cand->block || !cand->api_hash) continue;
-                    if (strlen(cand->alias) == alias_s.len &&
-                        memcmp(cand->alias, alias_s.ptr, alias_s.len) == 0 &&
-                        strlen(cand->block) == block_s.len &&
-                        memcmp(cand->block, block_s.ptr, block_s.len) == 0) {
-                        prov = cand;
-                        break;
-                    }
-                }
-            }
-            if (!prov) {
-                st = TA_ERR_UNRESOLVED_IMPORT; goto fail;
-            }
-            if (memcmp(prov->api_hash, lb->expected_api_hash, TA_HASH_SIZE) != 0) {
-                st = TA_ERR_HASH_MISMATCH; goto fail;
-            }
-
-            /* Enforce declared import security policy */
-            if (lb->policy_kind == TA_POLICY_PUBLISHER_ONLY) {
-                if (!prov->publisher_verified) {
-                    st = TA_ERR_TRUST_UNAUTHORIZED; goto fail;
-                }
-                if (lb->required_lib_id != 0) {
-                    ta_str_slice_t req_id;
-                    if (!ta_strpool_get(&imports.strings, lb->required_lib_id, &req_id)) {
-                        st = TA_ERR_INVALID_INDEX; goto fail;
-                    }
-                    if (!prov->library_id ||
-                        strlen(prov->library_id) != req_id.len ||
-                        memcmp(prov->library_id, req_id.ptr, req_id.len) != 0) {
-                        st = TA_ERR_TRUST_UNAUTHORIZED; goto fail;
-                    }
-                }
-            } else if (lb->policy_kind == TA_POLICY_EXACT_PAYLOAD_HASH) {
-                if (!prov->payload_hash) {
-                    st = TA_ERR_HASH_MISMATCH; goto fail;
-                }
-                bool matched_exact = false;
-                for (uint32_t hi = 0; hi < lb->exact_hash_cnt; ++hi) {
-                    const uint8_t *eh = imports.exact_hashes +
-                                        (size_t)(lb->exact_hash_off + hi) * TA_HASH_SIZE;
-                    if (memcmp(prov->payload_hash, eh, TA_HASH_SIZE) == 0) {
-                        matched_exact = true;
-                        break;
-                    }
-                }
-                if (!matched_exact) {
-                    st = TA_ERR_HASH_MISMATCH; goto fail;
-                }
-            }
-
-            for (uint32_t si = 0; si < lb->sym_cnt; ++si) {
-                const ta_import_sym_t *sym = &imports.syms[lb->sym_off + si];
-                if (!has_islots ||
-                    sym->slot_idx >= h->manifest.header.import_slot_count ||
-                    sym->fn_idx >= prov->fn_count ||
-                    !prov->fn_ptrs || !prov->fn_ptrs[sym->fn_idx]) {
-                    st = TA_ERR_UNRESOLVED_IMPORT; goto fail;
-                }
-                slots[sym->slot_idx] = (uint64_t)(uintptr_t)prov->fn_ptrs[sym->fn_idx];
-            }
-        }
+        st = bind_imports(&imports, slots, h->manifest.header.import_slot_count, opts);
+        if (st != TA_OK) goto fail;
 
         /* RELRO: .ta.import_slots must be page-isolated and is always sealed RO before activation */
         if (has_islots) {
@@ -509,62 +671,9 @@ ta_status_t ta_lib_prepare(const uint8_t *bytes, size_t len,
         }
         uint32_t *eslots = (uint32_t *)(h->load_bias + (uintptr_t)eslot_shdr.sh_addr);
 
-        for (uint32_t i = 0; i < errors.header.entry_count; ++i) {
-            const ta_error_key_entry_t *e = &errors.entries[i];
-            if (e->slot_idx >= h->manifest.header.error_slot_count) {
-                st = TA_ERR_INVALID_INDEX; goto fail;
-            }
-            ta_str_slice_t path_s;
-            if (!ta_strpool_get(&errors.strings, e->path_str, &path_s)) {
-                st = TA_ERR_INVALID_INDEX; goto fail;
-            }
-
-            char key_buf[512];
-            if (e->kind == TA_ERR_OWN_EXPORT) {
-                if (e->owner_idx >= h->manifest.header.export_count) {
-                    st = TA_ERR_INVALID_INDEX; goto fail;
-                }
-                const ta_export_entry_t *ex = &h->manifest.exports[e->owner_idx];
-                ta_str_slice_t blk_s;
-                if (!ta_strpool_get(&h->manifest.strings, ex->name_str, &blk_s)) {
-                    st = TA_ERR_INVALID_INDEX; goto fail;
-                }
-                st = ta_error_format_public_key(blk_s.ptr, blk_s.len,
-                                                ex->exec_api_hash,
-                                                path_s.ptr, path_s.len,
-                                                key_buf, sizeof(key_buf));
-                if (st != TA_OK) goto fail;
-            } else if (e->kind == TA_ERR_IMPORTED_API) {
-                if (!has_imports || e->owner_idx >= imports.header.lib_count) {
-                    st = TA_ERR_INVALID_INDEX; goto fail;
-                }
-                const ta_import_lib_t *lb = &imports.libs[e->owner_idx];
-                ta_str_slice_t blk_s;
-                if (!ta_strpool_get(&imports.strings, lb->block_str, &blk_s)) {
-                    st = TA_ERR_INVALID_INDEX; goto fail;
-                }
-                st = ta_error_format_public_key(blk_s.ptr, blk_s.len,
-                                                lb->expected_api_hash,
-                                                path_s.ptr, path_s.len,
-                                                key_buf, sizeof(key_buf));
-                if (st != TA_OK) goto fail;
-            } else { /* TA_ERR_INTERNAL_FILE */
-                st = ta_error_format_internal_key(h->payload_hash,
-                                                  path_s.ptr, path_s.len,
-                                                  key_buf, sizeof(key_buf));
-                if (st != TA_OK) goto fail;
-            }
-
-            ta_str_slice_t owner_s = { "", 0 };
-            ta_strpool_get(&h->manifest.strings, h->manifest.header.library_id_str, &owner_s);
-
-            uint32_t err_id = 0;
-            st = ta_error_intern_with_meta(opts->error_registry, key_buf,
-                                           owner_s.ptr, owner_s.len,
-                                           path_s.ptr, path_s.len, &err_id);
-            if (st != TA_OK) goto fail;
-            eslots[e->slot_idx] = err_id;
-        }
+        st = bind_errors(h, &errors, has_imports ? &imports : NULL, eslots,
+                         h->manifest.header.error_slot_count, opts);
+        if (st != TA_OK) goto fail;
 
         /* RELRO: .ta.error_slots must be page-isolated and is always sealed RO before activation */
         if (!relro_isolated(&eslot_shdr, pg)) { st = TA_ERR_ELF_FORMAT; goto fail; }
@@ -583,12 +692,7 @@ ta_status_t ta_lib_prepare(const uint8_t *bytes, size_t len,
             rth_shdr.sh_size >= 24u &&
             vaddr_in_segment(rth_shdr.sh_addr, rth_shdr.sh_size, loads, load_cnt, PF_W)) {
             uint8_t *base_p = (uint8_t *)(h->load_bias + (uintptr_t)rth_shdr.sh_addr);
-            for (size_t off = 0; off + 24u <= (size_t)rth_shdr.sh_size; off += 24u) {
-                uint64_t *hooks = (uint64_t *)(base_p + off);
-                hooks[0] = (opts && opts->error_registry) ? (uint64_t)(uintptr_t)opts->error_registry : 0u;
-                hooks[1] = (uint64_t)(uintptr_t)&ta_rt_error_str_cb;
-                hooks[2] = (uint64_t)(uintptr_t)&ta_rt_error_owner_cb;
-            }
+            bind_hooks(base_p, (size_t)rth_shdr.sh_size, opts);
             /* RELRO: .ta.rt_hooks must be page-isolated and is always sealed RO before activation */
             if (!relro_isolated(&rth_shdr, pg)) { st = TA_ERR_ELF_FORMAT; goto fail; }
             {
@@ -661,29 +765,35 @@ ta_status_t ta_lib_read(const uint8_t *bytes, size_t len,
     return st == TA_OK ? activate_and_publish(handle, out_handle, out_init_error) : st;
 }
 
+ta_status_t ta_lib_prepare_fd(int fd, const ta_lib_read_opts_t *opts, ta_lib_handle_t **out_handle) {
+    if (!out_handle) return TA_ERR_INVALID_ARG;
+    *out_handle = NULL;
+    struct stat info;
+    if (fstat(fd, &info) || !S_ISREG(info.st_mode) || info.st_size < 0) return TA_ERR_IO;
+    size_t size = (size_t)info.st_size;
+    uint8_t *buf = malloc(size ? size : 1);
+    if (!buf) return TA_ERR_OUT_OF_MEMORY;
+    for (size_t pos = 0; pos < size;) {
+        ssize_t n = pread(fd, buf + pos, size - pos, (off_t)pos);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) { free(buf); return TA_ERR_IO; }
+        pos += (size_t)n;
+    }
+    /* Verification and mapping consume the same private snapshot. */
+    ta_status_t st = ta_lib_prepare(buf, size, opts, out_handle);
+    free(buf);
+    return st;
+}
+
 ta_status_t ta_lib_prepare_file(const char *path,
                                 const ta_lib_read_opts_t *opts, ta_lib_handle_t **out_handle) {
     if (!out_handle) return TA_ERR_INVALID_ARG;
     *out_handle = NULL;
     if (!path) return TA_ERR_INVALID_ARG;
-    FILE *f = fopen(path, "rb");
-    if (!f) return TA_ERR_IO;
-    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return TA_ERR_IO; }
-    long sz = ftell(f);
-    if (sz < 0) { fclose(f); return TA_ERR_IO; }
-    if (fseek(f, 0, SEEK_SET) != 0) { fclose(f); return TA_ERR_IO; }
-
-    uint8_t *buf = malloc(sz > 0 ? (size_t)sz : 1u);
-    if (!buf) { fclose(f); return TA_ERR_OUT_OF_MEMORY; }
-    if (sz > 0 && fread(buf, 1, (size_t)sz, f) != (size_t)sz) {
-        free(buf);
-        fclose(f);
-        return TA_ERR_IO;
-    }
-    fclose(f);
-
-    ta_status_t st = ta_lib_prepare(buf, (size_t)sz, opts, out_handle);
-    free(buf);
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0) return TA_ERR_IO;
+    ta_status_t st = ta_lib_prepare_fd(fd, opts, out_handle);
+    close(fd);
     return st;
 }
 
@@ -787,4 +897,79 @@ ta_status_t ta_lib_close(ta_lib_handle_t *handle, uint32_t *out_fini_error) {
 
     handle_destroy_internal(handle);
     return TA_OK;
+}
+
+ta_status_t ta_lib_check_image(const ta_lib_handle_t *h, const ta_context_image_t *image) {
+    if (strcmp(h->library_id, image->library_id) || h->import_count != image->edge_count)
+        return TA_ERR_UNRESOLVED_IMPORT;
+    if (image->payload_hash && memcmp(h->payload_hash, image->payload_hash, TA_HASH_SIZE))
+        return TA_ERR_HASH_MISMATCH;
+    return TA_OK;
+}
+
+ta_status_t ta_import_provider_from_handle(ta_lib_handle_t *h, const char *alias,
+                                           const char *block, ta_import_provider_t *out) {
+    if (!h || !alias || !block || !out) return TA_ERR_INVALID_ARG;
+    const ta_export_view_t *contract = ta_lib_get_export_contract(h, block);
+    if (!contract) return TA_ERR_UNRESOLVED_IMPORT;
+    for (uint32_t i = 0; i < h->embedded_export_count; ++i) {
+        embedded_export_rec_t *rec = &h->embedded_exports[i];
+        if (&rec->view != contract) continue;
+        uint32_t count = contract->header.fn_count;
+        if (count && !rec->functions) {
+            rec->functions = calloc(count, sizeof(*rec->functions));
+            if (!rec->functions) return TA_ERR_OUT_OF_MEMORY;
+            for (uint32_t j = 0; j < h->bindings.header.fn_bind_count; ++j) {
+                const ta_fn_binding_t *fn = &h->bindings.fn_bindings[j];
+                if (fn->export_idx == rec->export_idx && fn->fn_idx < count)
+                    rec->functions[fn->fn_idx] = (void *)(h->load_bias + fn->code_rva);
+            }
+        }
+        *out = (ta_import_provider_t){
+            alias, block, h->manifest.exports[rec->export_idx].exec_api_hash,
+            rec->functions, count, h->library_id, h->payload_hash, h->publisher_verified
+        };
+        return TA_OK;
+    }
+    return TA_ERR_UNRESOLVED_IMPORT;
+}
+
+static bool whole_pages(void *ptr, size_t size, size_t pg) {
+    return size ? ptr && (uintptr_t)ptr % pg == 0 && size % pg == 0 : !ptr;
+}
+
+ta_status_t ta_image_bind_self(const ta_program_image_t *p, const ta_lib_read_opts_t *opts) {
+    long pg = sysconf(_SC_PAGESIZE);
+    if (pg <= 0 || !whole_pages(p->import_slots, p->import_bytes, pg) ||
+        !whole_pages(p->error_slots, p->error_bytes, pg) || !whole_pages(p->hooks, p->hook_bytes, pg))
+        return TA_ERR_ELF_FORMAT;
+
+    ta_imports_view_t imports = {0};
+    ta_errors_view_t errors = {0};
+    ta_status_t st = TA_OK;
+    if (p->imports_size) {
+        st = ta_parse_imports(p->imports, p->imports_size, &imports);
+        if (st != TA_OK) goto done;
+    }
+    if (imports.header.lib_count != opts->provider_count) {
+        st = TA_ERR_UNRESOLVED_IMPORT;
+        goto done;
+    }
+    st = bind_imports(&imports, p->import_slots, p->import_bytes / sizeof(uint64_t), opts);
+    if (st != TA_OK) goto done;
+    if (p->errors_size) {
+        st = ta_parse_errors(p->errors, p->errors_size, &errors);
+        if (st != TA_OK) goto done;
+        st = bind_errors(NULL, &errors, &imports, p->error_slots, p->error_bytes / sizeof(uint32_t), opts);
+        if (st != TA_OK) goto done;
+    }
+    bind_hooks((uint8_t *)p->hooks, p->hook_bytes, opts);
+    if ((p->import_bytes && mprotect(p->import_slots, p->import_bytes, PROT_READ)) ||
+        (p->error_bytes && mprotect(p->error_slots, p->error_bytes, PROT_READ)) ||
+        (p->hook_bytes && mprotect(p->hooks, p->hook_bytes, PROT_READ)))
+        st = TA_ERR_MAP_FAILED;
+done:
+    ta_errors_view_free(&errors);
+    ta_imports_view_free(&imports);
+    return st;
 }

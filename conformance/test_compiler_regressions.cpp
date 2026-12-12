@@ -382,9 +382,35 @@ void test_temporary_mut_args(const std::string &ta, const fs::path &fixtures) {
                            "  k := keep(make())\n  k.put(1)\n"}) {
     expect_compile_fail(head + "fn f() {\n" + body + "}\n", "a temporary does not live long enough", __LINE__);
   }
+  // A float literal with an exponent must fit an f64.
+  expect_compile_fail("module m\nfn f() : f64 { return 1e400 }\n", "float literal 1e400 exceeds f64", __LINE__);
   // A binding is not a call argument: it still needs a place.
   expect_compile_fail(head + "fn f() {\n  r : ref mut acc = make()\n  r.put(1)\n}\n",
                       "temporary", __LINE__);
+}
+
+// A function declared in an export block and defined below it is the same export as one defined
+// in the block: same contract, same object, in either order.
+void test_export_declarations() {
+  const std::string inline_src = "module m\nexport c abi(C) {\n"
+                                 "  fn add(a : i32, b : i32) : i32 { return a + b }\n"
+                                 "  fn scale(a : i32, k : i32 = 3) : i32 { return a * k }\n}\n";
+  const std::string decl = "export c abi(C) {\n  fn add(a : i32, b : i32) : i32\n"
+                           "  fn scale(a : i32, k : i32 = 3) : i32\n}\n";
+  const std::string defs = "fn add(a : i32, b : i32) : i32 { return a + b }\n"
+                           "fn scale(a : i32, k : i32) : i32 { return a * k }\n";
+  ta_comp::compile_options opts;
+  const auto expected = ta_comp::compile_source(inline_src, opts);
+  for (const std::string &src : {"module m\n" + decl + defs, "module m\n" + defs + decl}) {
+    const auto got = ta_comp::compile_source(src, opts);
+    if (!got.ok() || got.taobj_bytes != expected.taobj_bytes || got.exports.size() != 1 ||
+        expected.exports.size() != 1 || got.exports[0].taexp_bytes != expected.exports[0].taexp_bytes) {
+      std::cerr << __FILE__ << ":" << __LINE__ << " out-of-line export differs from inline one: " << got.error << "\n";
+      ++g_failures;
+    }
+  }
+  expect_compile_fail("module m\nexport v1 {\n  fn f() : i32\n}\nexport v2 {\n  fn f() : i32 { return 1 }\n}\n",
+                      "'f' is declared in export block 'v1' and again in 'v2'", __LINE__);
 }
 
 } // namespace
@@ -408,6 +434,7 @@ int main(int argc, char **argv) {
   test_value_and_borrow_rules();
   test_compile_time_strings(ta, fixtures);
   test_temporary_mut_args(ta, fixtures);
+  test_export_declarations();
 
   if (g_failures == 0) {
     std::cout << "COMPILER REGRESSION TESTS PASSED\n";
