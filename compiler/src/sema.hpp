@@ -469,6 +469,9 @@ struct sema_result {
   // The analyzer holds `const sem_type &` across intern_*_type() calls in many places;
   // with std::vector a reallocation turned those into heap-use-after-free.
   std::deque<sem_type> types;
+  // Field defaults of classes imported from binary contracts, rebuilt as literal expressions;
+  // `sem_field::default_expr` points into them.
+  std::vector<expr_ptr> synthetic_exprs;
   std::vector<sem_iface> ifaces;
   std::vector<sem_witness> witnesses;
   std::vector<sem_fn> functions;

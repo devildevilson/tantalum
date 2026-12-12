@@ -80,6 +80,19 @@ void test_missing_return(const std::string &ta, const fs::path &fixtures) {
   expect_fixture_tests_pass(ta, fixtures / "returns_all_paths.ta", __LINE__);
 }
 
+void test_ignored_errors(const std::string &ta, const fs::path &fixtures) {
+  const std::string head = "module m\nerror e { bad }\nfn f() : variant(i32, error) { return e::bad }\n"
+                           "fn g() : error { return e::bad }\n";
+  const std::string msg = "is ignored: handle the error with 'or'";
+  expect_compile_fail(head + "fn h() { f() }\n", "variant(i32,error) " + msg, __LINE__);
+  expect_compile_fail(head + "fn h() : error { g() }\n", "type error " + msg, __LINE__);
+  expect_compile_fail(head + "fn h() { do { g() } }\n", msg, __LINE__);
+  expect_compile_fail(head + "fn h() { g() or { f() } }\n", msg, __LINE__);
+  expect_compile_fail(head + "fn k() : variant(i32, bool, error) { return 1 }\nfn h() { k() }\n", "or 'match'",
+                      __LINE__);
+  expect_fixture_tests_pass(ta, fixtures / "errors_handled.ta", __LINE__);
+}
+
 void test_const_arithmetic(const std::string &ta, const fs::path &fixtures) {
   auto fn_body = [](const std::string &body) { return "module m\nfn f() : i64 {\n  " + body + "\n}\n"; };
   expect_compile_fail(fn_body("return i64(-9223372036854775807 - 1) / i64(-1)"), "signed division overflow",
@@ -335,6 +348,7 @@ int main(int argc, char **argv) {
   const fs::path fixtures = argv[2];
 
   test_missing_return(ta, fixtures);
+  test_ignored_errors(ta, fixtures);
   test_const_arithmetic(ta, fixtures);
   test_loop_moves(ta, fixtures);
   test_borrow_escapes(ta, fixtures);

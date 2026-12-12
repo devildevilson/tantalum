@@ -47,7 +47,29 @@ typedef struct ta_export_field_info_s {
     uint32_t name_str;
     uint32_t type_id;
     uint32_t offset;
+    uint32_t default_const; /* CLASS: 1-based ConstDef index of the field default, 0 = none */
 } ta_export_field_info_t;
+
+typedef struct ta_export_enum_variant_info_s {
+    uint32_t name_str;
+    uint8_t  is_composite; /* `enum flags`: a combination of other variants */
+    uint64_t value;        /* two's complement bits of the underlying integer */
+} ta_export_enum_variant_info_t;
+
+typedef struct ta_export_const_elem_info_s {
+    uint32_t name_str;  /* 0 = positional */
+    uint32_t const_ref; /* 1-based ConstDef index, smaller than the owner's */
+} ta_export_const_elem_info_t;
+
+typedef struct ta_export_const_info_s {
+    uint8_t                      kind;      /* ta_const_kind_t */
+    uint32_t                     type_id;
+    uint64_t                     bits;      /* INT / FLOAT */
+    const uint8_t               *bytes;     /* BYTES: points into the parsed block */
+    uint32_t                     len;       /* BYTES */
+    uint32_t                     elem_count; /* AGG */
+    ta_export_const_elem_info_t *elems;      /* AGG */
+} ta_export_const_info_t;
 
 /* Decoded summary of a validated TAEX export block */
 typedef struct ta_export_fn_info_s {
@@ -79,6 +101,9 @@ typedef struct ta_export_type_info_s {
     uint32_t                fn_ret_tid;   /* FN_PTR */
     uint32_t                fn_param_cnt; /* FN_PTR */
     ta_fn_param_spec_t     *fn_params;    /* FN_PTR */
+    uint8_t                 enum_flags;   /* ENUM (TA_ENUM_FLAG_*); underlying type in elem_type_id */
+    uint32_t                variant_count; /* ENUM */
+    ta_export_enum_variant_info_t *variants; /* ENUM, declaration order */
 } ta_export_type_info_t;
 
 typedef struct ta_export_iface_field_info_s {
@@ -112,6 +137,7 @@ typedef struct ta_export_view_s {
     ta_export_iface_info_t *ifaces;
     ta_export_fn_info_t    *fns;
     uint32_t               *pub_error_strs;
+    ta_export_const_info_t *consts;
     ta_strpool_view_t       strings;
 } ta_export_view_t;
 
@@ -201,7 +227,29 @@ typedef struct ta_type_field_spec_s {
     const char *name; /* may be "" for anonymous tuple element */
     uint32_t    type_id;
     uint32_t    offset;
+    uint32_t    default_const; /* CLASS only: 1-based index into consts, 0 = no default */
 } ta_type_field_spec_t;
+
+typedef struct ta_enum_variant_spec_s {
+    const char *name;
+    uint64_t    value;
+    uint8_t     is_composite;
+} ta_enum_variant_spec_t;
+
+typedef struct ta_const_elem_spec_s {
+    const char *name;      /* NULL or "" = positional */
+    uint32_t    const_ref; /* 1-based index into consts, smaller than the owner's */
+} ta_const_elem_spec_t;
+
+typedef struct ta_const_spec_s {
+    uint8_t                     kind;    /* ta_const_kind_t */
+    uint32_t                    type_id;
+    uint64_t                    bits;    /* INT / FLOAT */
+    const uint8_t              *bytes;   /* BYTES */
+    uint32_t                    len;     /* BYTES */
+    const ta_const_elem_spec_t *elems;   /* AGG */
+    uint32_t                    elem_count;
+} ta_const_spec_t;
 
 typedef struct ta_type_spec_s {
     uint8_t                     kind;         /* TA_TYPE_KIND_CLASS, TUPLE, VIEW, VARIANT, UNIQUE, SHARED, RUNTIME_IFACE */
@@ -223,6 +271,9 @@ typedef struct ta_type_spec_s {
     uint32_t                    fn_ret_tid;   /* FN_PTR only */
     const ta_fn_param_spec_t   *fn_params;    /* FN_PTR only */
     uint32_t                    fn_param_cnt; /* FN_PTR only */
+    uint8_t                     enum_flags;   /* ENUM only; underlying integer type in elem_type_id */
+    const ta_enum_variant_spec_t *variants;   /* ENUM only, declaration order */
+    uint32_t                    variant_count;
 } ta_type_spec_t;
 
 typedef struct ta_iface_field_spec_s {
@@ -268,6 +319,8 @@ typedef struct ta_export_build_input_s {
     uint32_t               pub_error_count;
     const ta_iface_spec_t *ifaces;
     uint32_t               iface_count;
+    const ta_const_spec_t *consts;     /* field defaults, referenced 1-based */
+    uint32_t               const_count;
 } ta_export_build_input_t;
 
 /* Builds a strictly canonical TAEX block (sorts strings, fns, errors automatically) */

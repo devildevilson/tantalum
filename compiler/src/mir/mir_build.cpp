@@ -1508,6 +1508,9 @@ private:
     branch(std::move(failed), err_bb, ok_bb, e->loc);
 
     cur_ = ok_bb;
+    if (!bare && unit_res && needs_drop(sema_.types[src_tid].variant_alts[ei.or_ok_alt])) {
+      emit_drop(downcast(*vp, ei.or_ok_alt), e->loc); // `f() or {}` as a statement: the payload is discarded
+    }
     if (!bare && !unit_res) {
       place pay = downcast(*vp, ei.or_ok_alt);
       if (place_type(b_, sema_, pay) != ei.type_id) {

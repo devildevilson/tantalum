@@ -1022,10 +1022,11 @@ expr_info analyzer::check_expr(const expr *e, uint32_t expected_tid) {
           scopes_.pop_back();
           return record_expr(e, ei);
         }
-        if (is_bare_err) {
+        if (is_bare_err || e == or_discarded_) {
           for (const auto &bs : e->or_body) {
             if (!check_stmt(bs.get())) { scopes_.pop_back(); return ei; }
           }
+          ei.type_id = tid_unit_; // a discarded success value is dropped where it is produced
           scopes_.pop_back();
           return record_expr(e, ei);
         }

@@ -4,6 +4,10 @@
 #include "codegen_internal.hpp"
 #include "mir/mir.hpp"
 
+#include <cmath>
+#include <cstring>
+#include <deque>
+
 namespace ta_comp {
 
 namespace {
@@ -1022,10 +1026,9 @@ bool llvm_emitter::build_exported_taexps(std::vector<emitted_export_block> &out_
   auto collect_type_rec = [&](auto &self_type, auto &self_iface, uint32_t tid, block_group &bg) -> void {
     if (tid <= TA_TYPE_BUILTIN_MAX_DEFINED) return;
     const auto &t = sema_.types[tid];
-    if (t.kind == sem_type_kind::enum_t || t.kind == sem_type_kind::flags_t) return;
     if (bg.user_tids.count(tid)) return;
     bg.user_tids.insert(tid);
-    if (t.kind == sem_type_kind::view_t || t.kind == sem_type_kind::ref_t ||
+    if (t.kind == sem_type_kind::view_t || t.kind == sem_type_kind::ref_t || t.kind == sem_type_kind::flags_t ||
         t.kind == sem_type_kind::array_t ||
         t.kind == sem_type_kind::unique_t || t.kind == sem_type_kind::shared_t) {
       self_type(self_type, self_iface, t.elem_type_id, bg);
@@ -1108,22 +1111,115 @@ bool llvm_emitter::build_exported_taexps(std::vector<emitted_export_block> &out_
 
     auto map_tid = [&](uint32_t ltid) -> uint32_t {
       if (ltid <= TA_TYPE_BUILTIN_MAX_DEFINED) return ltid;
-      const auto &lt = sema_.types[ltid];
-      if (lt.kind == sem_type_kind::enum_t || lt.kind == sem_type_kind::flags_t) {
-        return lt.underlying_tid;
-      }
       return local_to_wire.at(ltid);
+    };
+
+    // Field defaults as ConstDef entries (1-based). A default is recorded when it folds to a
+    // constant: bool, integer, enum value, float, null, no-error, byte string, or a class,
+    // tuple or array initializer of such values. Other defaults run code and cannot cross a
+    // binary contract.
+    std::vector<ta_const_spec_t> const_specs;
+    std::deque<std::vector<ta_const_elem_spec_t>> const_elem_storage;
+    std::deque<std::string> const_text_storage;
+    std::string const_err;
+    auto encode_const = [&](auto &self, const expr *e, uint32_t ltid,
+                            const std::unordered_map<const expr *, expr_info> &infos) -> uint32_t {
+      const auto &t = sema_.types[ltid];
+      ta_const_spec_t cs{};
+      cs.type_id = map_tid(ltid);
+      const bool agg_type = t.kind == sem_type_kind::class_t || t.kind == sem_type_kind::tuple_t ||
+                            t.kind == sem_type_kind::array_t;
+      if (agg_type && (e->kind == expr_kind::tuple_lit || e->kind == expr_kind::type_ctor)) {
+        auto &elems = const_elem_storage.emplace_back();
+        for (size_t j = 0; j < e->elems.size(); ++j) {
+          const std::string name = j < e->elem_names.size() ? e->elem_names[j] : std::string();
+          uint32_t etid = UINT32_MAX;
+          if (t.kind == sem_type_kind::array_t) {
+            etid = t.elem_type_id;
+          } else if (!name.empty()) {
+            for (const auto &f : t.fields) {
+              if (f.name == name) etid = f.type_id;
+            }
+          } else if (j < t.fields.size()) {
+            etid = t.fields[j].type_id;
+          }
+          if (etid == UINT32_MAX || e->elems[j]->kind == expr_kind::spread) {
+            const_err = "an initializer element of " + t.name;
+            return 0;
+          }
+          uint32_t ref = self(self, e->elems[j].get(), etid, infos);
+          if (!ref) return 0;
+          if (!name.empty()) const_text_storage.push_back(name);
+          elems.push_back({name.empty() ? nullptr : const_text_storage.back().c_str(), ref});
+        }
+        cs.kind = TA_CONST_AGG;
+        cs.elems = elems.empty() ? nullptr : elems.data();
+        cs.elem_count = static_cast<uint32_t>(elems.size());
+      } else {
+        auto it = infos.find(e);
+        if (it == infos.end()) {
+          const_err = "a value of " + t.name;
+          return 0;
+        }
+        const auto &ei = it->second;
+        const sem_type_kind k = t.kind == sem_type_kind::flags_t ? sema_.types[t.underlying_tid].kind : t.kind;
+        const bool wide = k == sem_type_kind::i128 || k == sem_type_kind::u128;
+        if (k == sem_type_kind::bool_t && ei.is_const_bool) {
+          cs.kind = TA_CONST_INT;
+          cs.bits = ei.const_bool ? 1u : 0u;
+        } else if (!wide && (is_int_type(k) || k == sem_type_kind::enum_t || k == sem_type_kind::error_t) &&
+                   ei.is_const_int && (k != sem_type_kind::error_t || ei.const_int == 0)) {
+          cs.kind = TA_CONST_INT;
+          cs.bits = static_cast<uint64_t>(ei.const_int);
+        } else if (k == sem_type_kind::pointer && e->kind == expr_kind::null_lit) {
+          cs.kind = TA_CONST_INT;
+          cs.bits = 0;
+        } else if (is_float_type(k) && ei.is_const_float && std::isfinite(ei.const_float)) {
+          cs.kind = TA_CONST_FLOAT;
+          std::memcpy(&cs.bits, &ei.const_float, sizeof(cs.bits));
+        } else if (k == sem_type_kind::view_t && !t.is_mut_view && sema_.types[t.elem_type_id].kind == sem_type_kind::u8 &&
+                   ei.is_const_str) {
+          const_text_storage.push_back(ei.const_str);
+          cs.kind = TA_CONST_BYTES;
+          cs.bytes = reinterpret_cast<const uint8_t *>(const_text_storage.back().data());
+          cs.len = static_cast<uint32_t>(const_text_storage.back().size());
+        } else {
+          const_err = "a value of " + t.name;
+          return 0;
+        }
+      }
+      const_specs.push_back(cs);
+      return static_cast<uint32_t>(const_specs.size());
     };
 
     std::vector<std::vector<ta_type_field_spec_t>> field_storage(named_types.size());
     std::vector<std::vector<uint32_t>> alt_storage(named_types.size());
     std::vector<std::vector<ta_fn_param_spec_t>> fnptr_param_storage(named_types.size());
+    std::vector<std::vector<ta_enum_variant_spec_t>> variant_storage(named_types.size());
     std::vector<ta_type_spec_t> type_specs(named_types.size());
     for (size_t i = 0; i < named_types.size(); ++i) {
       const auto &t = sema_.types[named_types[i].second];
       ta_type_spec_t ts{};
       ts.name = named_types[i].first.c_str();
-      if (t.kind == sem_type_kind::view_t) {
+      if (t.kind == sem_type_kind::enum_t) {
+        auto &vs = variant_storage[i];
+        vs.reserve(t.enum_variants.size());
+        for (const auto &v : t.enum_variants) {
+          vs.push_back({v.name.c_str(), static_cast<uint64_t>(v.value), static_cast<uint8_t>(v.is_composite_mask ? 1 : 0)});
+        }
+        ts.kind = TA_TYPE_KIND_ENUM;
+        ts.size = t.size;
+        ts.align = t.align ? t.align : 1u;
+        ts.elem_type_id = map_tid(t.underlying_tid);
+        ts.enum_flags = t.is_flags_enum ? TA_ENUM_FLAG_FLAGS : 0;
+        ts.variants = vs.empty() ? nullptr : vs.data();
+        ts.variant_count = static_cast<uint32_t>(vs.size());
+      } else if (t.kind == sem_type_kind::flags_t) {
+        ts.kind = TA_TYPE_KIND_FLAGS;
+        ts.size = t.size;
+        ts.align = t.align ? t.align : 1u;
+        ts.elem_type_id = map_tid(t.elem_type_id);
+      } else if (t.kind == sem_type_kind::view_t) {
         ts.kind = TA_TYPE_KIND_VIEW;
         ts.size = 16;
         ts.align = 8;
@@ -1186,7 +1282,7 @@ bool llvm_emitter::build_exported_taexps(std::vector<emitted_export_block> &out_
         auto &fs = field_storage[i];
         fs.reserve(t.fields.size());
         for (const auto &f : t.fields) {
-          fs.push_back({f.name.c_str(), map_tid(f.type_id), 0});
+          fs.push_back({f.name.c_str(), map_tid(f.type_id), 0, 0});
         }
         ts.kind = TA_TYPE_KIND_UNION;
         ts.size = t.size;
@@ -1196,9 +1292,21 @@ bool llvm_emitter::build_exported_taexps(std::vector<emitted_export_block> &out_
       } else {
         auto &fs = field_storage[i];
         fs.reserve(t.fields.size());
+        const auto infos = sema_.fn_expr_info.find("__field_defaults__" + t.name);
         for (const auto &f : t.fields) {
+          uint32_t dflt = 0;
+          if (t.kind == sem_type_kind::class_t && f.default_expr) {
+            if (infos != sema_.fn_expr_info.end()) dflt = encode_const(encode_const, f.default_expr, f.type_id, infos->second);
+            if (!dflt) {
+              out_err = std::to_string(f.default_expr->loc.line) + ":" + std::to_string(f.default_expr->loc.col) +
+                        ": default of field '" + f.name + "' of exported class '" + named_types[i].first +
+                        "' is not a constant that a binary contract can carry" +
+                        (const_err.empty() ? std::string() : " (" + const_err + ")");
+              return false;
+            }
+          }
           fs.push_back({t.kind == sem_type_kind::class_t ? f.name.c_str() : "",
-                        map_tid(f.type_id), f.offset});
+                        map_tid(f.type_id), f.offset, dflt});
         }
         ts.kind = (t.kind == sem_type_kind::class_t) ? TA_TYPE_KIND_CLASS : TA_TYPE_KIND_TUPLE;
         ts.abi_profile = (t.kind == sem_type_kind::class_t && !t.abi_profile.empty())
@@ -1297,6 +1405,8 @@ bool llvm_emitter::build_exported_taexps(std::vector<emitted_export_block> &out_
     ein.pub_error_count = static_cast<uint32_t>(pub_errs.size());
     ein.ifaces = iface_specs.empty() ? nullptr : iface_specs.data();
     ein.iface_count = static_cast<uint32_t>(iface_specs.size());
+    ein.consts = const_specs.empty() ? nullptr : const_specs.data();
+    ein.const_count = static_cast<uint32_t>(const_specs.size());
 
     ta_buf_t ebuf{};
     uint8_t api_hash[TA_HASH_SIZE]{};

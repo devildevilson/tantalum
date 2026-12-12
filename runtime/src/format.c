@@ -313,6 +313,43 @@ static bool valid_type_id(uint32_t tid, uint32_t type_count) {
     return false;
 }
 
+/* Built-in integer types that may underlie an ENUM TypeDef. */
+static bool is_enum_underlying(uint32_t tid) {
+    return (tid >= TA_TYPE_I8 && tid <= TA_TYPE_U64) || tid == TA_TYPE_USIZE || tid == TA_TYPE_ISIZE;
+}
+
+static uint32_t enum_underlying_size(uint32_t tid) {
+    switch (tid) {
+        case TA_TYPE_I8: case TA_TYPE_U8: return 1u;
+        case TA_TYPE_I16: case TA_TYPE_U16: return 2u;
+        case TA_TYPE_I32: case TA_TYPE_U32: return 4u;
+        default: return 8u;
+    }
+}
+
+/* Whether constant `idx` may stand for a value of `tid`: an INT for bool, integers, error,
+   pointer or an ENUM; a FLOAT for f32/f64; BYTES for view(u8); an AGG for a class, tuple or
+   array. The constant's own type must be `tid`. */
+static bool const_fits_type(const ta_export_view_t *v, uint32_t idx, uint32_t tid) {
+    const ta_export_const_info_t *k = &v->consts[idx];
+    if (k->type_id != tid) return false;
+    const ta_export_type_info_t *t = tid >= TA_TYPE_USER_BASE ? &v->types[tid - TA_TYPE_USER_BASE] : NULL;
+    switch (k->kind) {
+        case TA_CONST_INT:
+            if (t) return t->kind == TA_TYPE_KIND_ENUM || t->kind == TA_TYPE_KIND_FLAGS;
+            return tid == TA_TYPE_BOOL || is_enum_underlying(tid) || tid == TA_TYPE_ERROR ||
+                   (tid == TA_TYPE_POINTER && k->bits == 0);
+        case TA_CONST_FLOAT:
+            return tid == TA_TYPE_F32 || tid == TA_TYPE_F64;
+        case TA_CONST_BYTES:
+            return t && t->kind == TA_TYPE_KIND_VIEW && !t->is_mut && t->elem_type_id == TA_TYPE_U8;
+        case TA_CONST_AGG:
+            return t && (t->kind == TA_TYPE_KIND_CLASS || t->kind == TA_TYPE_KIND_TUPLE || t->kind == TA_TYPE_KIND_ARRAY);
+        default:
+            return false;
+    }
+}
+
 static bool valid_pass_mode(uint8_t m) {
     return m <= TA_PASS_COPY;
 }
@@ -328,7 +365,14 @@ void ta_export_view_free(ta_export_view_t *view) {
             free(view->types[i].fields);
             free(view->types[i].alt_type_ids);
             free(view->types[i].fn_params);
+            free(view->types[i].variants);
         }
+    }
+    if (view->consts) {
+        for (uint32_t i = 0; i < view->header.const_count; ++i) {
+            free(view->consts[i].elems);
+        }
+        free(view->consts);
     }
     if (view->fns) {
         for (uint32_t i = 0; i < view->header.fn_count; ++i) {
@@ -401,6 +445,7 @@ ta_status_t ta_parse_export_block(const uint8_t *data, size_t len,
         !cur_read_u32(&c, &h->iface_count) ||
         !cur_read_u32(&c, &h->fn_count) ||
         !cur_read_u32(&c, &h->pub_error_count) ||
+        !cur_read_u32(&c, &h->const_count) ||
         !cur_read_u32(&c, &h->string_count)) {
         return TA_ERR_TRUNCATED;
     }
@@ -479,22 +524,25 @@ ta_status_t ta_parse_export_block(const uint8_t *data, size_t len,
                         if (!valid_type_id(tid, h->type_count)) { st = TA_ERR_INVALID_INDEX; goto fail; }
                     }
                     if (f_cnt > 0) {
-                        if ((uint64_t)f_cnt * 12u > (len - c.pos)) { st = TA_ERR_TRUNCATED; goto fail; }
+                        if ((uint64_t)f_cnt * 16u > (len - c.pos)) { st = TA_ERR_TRUNCATED; goto fail; }
                         out_view->types[i].fields = calloc(f_cnt, sizeof(ta_export_field_info_t));
                         if (!out_view->types[i].fields) { st = TA_ERR_OUT_OF_MEMORY; goto fail; }
                         out_view->types[i].field_count = f_cnt;
                     }
                     for (uint32_t k = 0; k < f_cnt; ++k) {
-                        uint32_t fname = 0, tid = 0, off = 0;
-                        if (!cur_read_u32(&c, &fname) || !cur_read_u32(&c, &tid) || !cur_read_u32(&c, &off)) {
+                        uint32_t fname = 0, tid = 0, off = 0, dflt = 0;
+                        if (!cur_read_u32(&c, &fname) || !cur_read_u32(&c, &tid) || !cur_read_u32(&c, &off) ||
+                            !cur_read_u32(&c, &dflt)) {
                             st = TA_ERR_TRUNCATED; goto fail;
                         }
-                        if (fname == 0 || fname >= h->string_count || !valid_type_id(tid, h->type_count)) {
+                        if (fname == 0 || fname >= h->string_count || !valid_type_id(tid, h->type_count) ||
+                            dflt > h->const_count) {
                             st = TA_ERR_INVALID_INDEX; goto fail;
                         }
                         out_view->types[i].fields[k].name_str = fname;
                         out_view->types[i].fields[k].type_id = tid;
                         out_view->types[i].fields[k].offset = off;
+                        out_view->types[i].fields[k].default_const = dflt;
                     }
                     for (uint32_t k = 0; k < i_cnt; ++k) {
                         uint32_t if_idx = 0;
@@ -608,6 +656,15 @@ ta_status_t ta_parse_export_block(const uint8_t *data, size_t len,
                     out_view->types[i].align = 8u;
                     break;
                 }
+                case TA_TYPE_KIND_FLAGS: {
+                    uint32_t tid = 0;
+                    if (!cur_read_u32(&c, &tid)) { st = TA_ERR_TRUNCATED; goto fail; }
+                    if (tid < TA_TYPE_USER_BASE || !valid_type_id(tid, h->type_count)) {
+                        st = TA_ERR_INVALID_INDEX; goto fail;
+                    }
+                    out_view->types[i].elem_type_id = tid; /* size and align: those of the enum */
+                    break;
+                }
                 case TA_TYPE_KIND_UNIQUE:
                 case TA_TYPE_KIND_SHARED: {
                     uint32_t tid = 0;
@@ -676,6 +733,43 @@ ta_status_t ta_parse_export_block(const uint8_t *data, size_t len,
                         }
                         out_view->types[i].fn_params[p].type_id = ptid;
                         out_view->types[i].fn_params[p].pass_mode = pm;
+                    }
+                    break;
+                }
+                case TA_TYPE_KIND_ENUM: {
+                    uint32_t utid = 0, vcnt = 0;
+                    uint8_t eflags = 0, r3[3];
+                    if (!cur_read_u32(&c, &utid) || !cur_read_u8(&c, &eflags) || !cur_read_bytes(&c, r3, 3) ||
+                        !cur_read_u32(&c, &vcnt)) {
+                        st = TA_ERR_TRUNCATED; goto fail;
+                    }
+                    if (!is_all_zero(r3, 3)) { st = TA_ERR_NONZERO_RESERVED; goto fail; }
+                    if (!is_enum_underlying(utid) || (eflags & ~TA_ENUM_FLAG_FLAGS) != 0) {
+                        st = TA_ERR_INVALID_KIND; goto fail;
+                    }
+                    if ((uint64_t)vcnt * 16u > (len - c.pos)) { st = TA_ERR_TRUNCATED; goto fail; }
+                    out_view->types[i].elem_type_id = utid;
+                    out_view->types[i].enum_flags = eflags;
+                    out_view->types[i].size = enum_underlying_size(utid);
+                    out_view->types[i].align = enum_underlying_size(utid);
+                    if (vcnt > 0) {
+                        out_view->types[i].variants = calloc(vcnt, sizeof(ta_export_enum_variant_info_t));
+                        if (!out_view->types[i].variants) { st = TA_ERR_OUT_OF_MEMORY; goto fail; }
+                        out_view->types[i].variant_count = vcnt;
+                    }
+                    for (uint32_t k = 0; k < vcnt; ++k) {
+                        uint32_t vname = 0;
+                        uint8_t comp = 0, vr3[3];
+                        uint64_t val = 0;
+                        if (!cur_read_u32(&c, &vname) || !cur_read_u8(&c, &comp) || !cur_read_bytes(&c, vr3, 3) ||
+                            !cur_read_u64(&c, &val)) {
+                            st = TA_ERR_TRUNCATED; goto fail;
+                        }
+                        if (!is_all_zero(vr3, 3)) { st = TA_ERR_NONZERO_RESERVED; goto fail; }
+                        if (comp > 1 || (comp && !(eflags & TA_ENUM_FLAG_FLAGS))) { st = TA_ERR_INVALID_KIND; goto fail; }
+                        out_view->types[i].variants[k].name_str = vname;
+                        out_view->types[i].variants[k].is_composite = comp;
+                        out_view->types[i].variants[k].value = val;
                     }
                     break;
                 }
@@ -870,7 +964,66 @@ ta_status_t ta_parse_export_block(const uint8_t *data, size_t len,
         }
     }
 
-    /* 6. String Pool (must consume exact remainder) */
+    /* 6. ConstDef[]: field default values; an aggregate refers only to earlier entries */
+    if (h->const_count > 0) {
+        if ((uint64_t)h->const_count * 12u > (len - c.pos)) {
+            st = TA_ERR_TRUNCATED;
+            goto fail;
+        }
+        out_view->consts = calloc(h->const_count, sizeof(ta_export_const_info_t));
+        if (!out_view->consts) {
+            st = TA_ERR_OUT_OF_MEMORY;
+            goto fail;
+        }
+        for (uint32_t i = 0; i < h->const_count; ++i) {
+            ta_export_const_info_t *k = &out_view->consts[i];
+            uint8_t r3[3];
+            if (!cur_read_u8(&c, &k->kind) || !cur_read_bytes(&c, r3, 3) || !cur_read_u32(&c, &k->type_id)) {
+                st = TA_ERR_TRUNCATED; goto fail;
+            }
+            if (!is_all_zero(r3, 3)) { st = TA_ERR_NONZERO_RESERVED; goto fail; }
+            if (!valid_type_id(k->type_id, h->type_count)) { st = TA_ERR_INVALID_INDEX; goto fail; }
+            switch (k->kind) {
+                case TA_CONST_INT:
+                case TA_CONST_FLOAT:
+                    if (!cur_read_u64(&c, &k->bits)) { st = TA_ERR_TRUNCATED; goto fail; }
+                    break;
+                case TA_CONST_BYTES: {
+                    if (!cur_read_u32(&c, &k->len)) { st = TA_ERR_TRUNCATED; goto fail; }
+                    uint64_t padded = ((uint64_t)k->len + 3u) & ~(uint64_t)3u;
+                    if (padded > (len - c.pos)) { st = TA_ERR_TRUNCATED; goto fail; }
+                    k->bytes = data + c.pos;
+                    if (!is_all_zero(data + c.pos + k->len, (size_t)(padded - k->len))) {
+                        st = TA_ERR_NONZERO_RESERVED; goto fail;
+                    }
+                    c.pos += (size_t)padded;
+                    break;
+                }
+                case TA_CONST_AGG: {
+                    if (!cur_read_u32(&c, &k->elem_count)) { st = TA_ERR_TRUNCATED; goto fail; }
+                    if ((uint64_t)k->elem_count * 8u > (len - c.pos)) { st = TA_ERR_TRUNCATED; goto fail; }
+                    if (k->elem_count > 0) {
+                        k->elems = calloc(k->elem_count, sizeof(ta_export_const_elem_info_t));
+                        if (!k->elems) { st = TA_ERR_OUT_OF_MEMORY; goto fail; }
+                    }
+                    for (uint32_t e = 0; e < k->elem_count; ++e) {
+                        if (!cur_read_u32(&c, &k->elems[e].name_str) || !cur_read_u32(&c, &k->elems[e].const_ref)) {
+                            st = TA_ERR_TRUNCATED; goto fail;
+                        }
+                        if (k->elems[e].const_ref == 0 || k->elems[e].const_ref > i) {
+                            st = TA_ERR_INVALID_INDEX; goto fail;
+                        }
+                    }
+                    break;
+                }
+                default:
+                    st = TA_ERR_INVALID_KIND;
+                    goto fail;
+            }
+        }
+    }
+
+    /* 7. String Pool (must consume exact remainder) */
     st = ta_strpool_parse(data + c.pos, len - c.pos, h->string_count, &out_view->strings);
     if (st != TA_OK) {
         goto fail;
@@ -929,6 +1082,45 @@ ta_status_t ta_parse_export_block(const uint8_t *data, size_t len,
         if (i > 0 && out_view->pub_error_strs[i - 1] >= s) {
             st = TA_ERR_UNSORTED_TABLE;
             goto fail;
+        }
+    }
+    for (uint32_t i = 0; i < h->type_count; ++i) {
+        ta_export_type_info_t *t = &out_view->types[i];
+        if (t->kind == TA_TYPE_KIND_FLAGS) {
+            const ta_export_type_info_t *e = &out_view->types[t->elem_type_id - TA_TYPE_USER_BASE];
+            if (e->kind != TA_TYPE_KIND_ENUM || !(e->enum_flags & TA_ENUM_FLAG_FLAGS)) {
+                st = TA_ERR_INVALID_KIND;
+                goto fail;
+            }
+            t->size = e->size;
+            t->align = e->align;
+        }
+        for (uint32_t k = 0; k < t->variant_count; ++k) {
+            if (t->variants[k].name_str == 0 || t->variants[k].name_str >= h->string_count) {
+                st = TA_ERR_INVALID_INDEX;
+                goto fail;
+            }
+        }
+        if (t->kind != TA_TYPE_KIND_CLASS) continue;
+        for (uint32_t k = 0; k < t->field_count; ++k) {
+            uint32_t d = t->fields[k].default_const;
+            if (d != 0 && !const_fits_type(out_view, d - 1u, t->fields[k].type_id)) {
+                st = TA_ERR_INVALID_KIND;
+                goto fail;
+            }
+        }
+    }
+    for (uint32_t i = 0; i < h->const_count; ++i) {
+        const ta_export_const_info_t *k = &out_view->consts[i];
+        if (!const_fits_type(out_view, i, k->type_id)) {
+            st = TA_ERR_INVALID_KIND;
+            goto fail;
+        }
+        for (uint32_t e = 0; e < k->elem_count; ++e) {
+            if (k->elems[e].name_str >= h->string_count) {
+                st = TA_ERR_INVALID_INDEX;
+                goto fail;
+            }
         }
     }
 
@@ -1684,10 +1876,25 @@ ta_status_t ta_build_export_block(const ta_export_build_input_t *in,
                 t->kind != TA_TYPE_KIND_VARIANT &&
                 t->kind != TA_TYPE_KIND_UNIQUE && t->kind != TA_TYPE_KIND_SHARED &&
                 t->kind != TA_TYPE_KIND_RUNTIME_IFACE &&
-                t->kind != TA_TYPE_KIND_ARRAY && t->kind != TA_TYPE_KIND_FN_PTR) {
+                t->kind != TA_TYPE_KIND_ARRAY && t->kind != TA_TYPE_KIND_FN_PTR &&
+                t->kind != TA_TYPE_KIND_ENUM && t->kind != TA_TYPE_KIND_FLAGS) {
                 st = TA_ERR_INVALID_KIND; goto fail;
             }
             if (!strset_add(&strs, t->name)) { st = TA_ERR_BAD_UTF8; goto fail; }
+            if (t->kind == TA_TYPE_KIND_ENUM) {
+                if (!is_enum_underlying(t->elem_type_id) || (t->enum_flags & ~TA_ENUM_FLAG_FLAGS) != 0) {
+                    st = TA_ERR_INVALID_KIND; goto fail;
+                }
+                if (t->variant_count && !t->variants) { st = TA_ERR_INVALID_ARG; goto fail; }
+                for (uint32_t k = 0; k < t->variant_count; ++k) {
+                    const ta_enum_variant_spec_t *v = &t->variants[k];
+                    if (!v->name || v->name[0] == '\0' || v->is_composite > 1 ||
+                        (v->is_composite && !(t->enum_flags & TA_ENUM_FLAG_FLAGS))) {
+                        st = TA_ERR_INVALID_ARG; goto fail;
+                    }
+                    if (!strset_add(&strs, v->name)) { st = TA_ERR_BAD_UTF8; goto fail; }
+                }
+            }
             if (t->kind == TA_TYPE_KIND_RUNTIME_IFACE) {
                 if (t->iface_idx >= in->iface_count || t->ownership > TA_OWN_MUT_BORROW) {
                     st = TA_ERR_INVALID_INDEX; goto fail;
@@ -1695,6 +1902,13 @@ ta_status_t ta_build_export_block(const ta_export_build_input_t *in,
             }
             if (t->kind == TA_TYPE_KIND_VIEW || t->kind == TA_TYPE_KIND_REF) {
                 if (t->is_mut > 1 || !valid_type_id(t->elem_type_id, in->type_count)) {
+                    st = TA_ERR_INVALID_INDEX; goto fail;
+                }
+            }
+            if (t->kind == TA_TYPE_KIND_FLAGS) {
+                uint32_t e = t->elem_type_id - TA_TYPE_USER_BASE;
+                if (t->elem_type_id < TA_TYPE_USER_BASE || e >= in->type_count ||
+                    in->types[e].kind != TA_TYPE_KIND_ENUM || !(in->types[e].enum_flags & TA_ENUM_FLAG_FLAGS)) {
                     st = TA_ERR_INVALID_INDEX; goto fail;
                 }
             }
@@ -1741,8 +1955,32 @@ ta_status_t ta_build_export_block(const ta_export_build_input_t *in,
                 if (fn && fn[0] != '\0') {
                     if (!strset_add(&strs, fn)) { st = TA_ERR_BAD_UTF8; goto fail; }
                 }
-                if (!valid_type_id(t->fields[k].type_id, in->type_count)) {
+                if (!valid_type_id(t->fields[k].type_id, in->type_count) ||
+                    (t->fields[k].default_const != 0 &&
+                     (t->kind != TA_TYPE_KIND_CLASS || t->fields[k].default_const > in->const_count))) {
                     st = TA_ERR_INVALID_INDEX; goto fail;
+                }
+            }
+        }
+    }
+
+    if (in->const_count > 0) {
+        if (!in->consts) { st = TA_ERR_INVALID_ARG; goto fail; }
+        for (uint32_t i = 0; i < in->const_count; ++i) {
+            const ta_const_spec_t *k = &in->consts[i];
+            if (!valid_type_id(k->type_id, in->type_count)) { st = TA_ERR_INVALID_INDEX; goto fail; }
+            if (k->kind < TA_CONST_INT || k->kind > TA_CONST_AGG) { st = TA_ERR_INVALID_KIND; goto fail; }
+            if (k->kind == TA_CONST_BYTES && k->len && !k->bytes) { st = TA_ERR_INVALID_ARG; goto fail; }
+            if (k->kind == TA_CONST_AGG) {
+                if (k->elem_count && !k->elems) { st = TA_ERR_INVALID_ARG; goto fail; }
+                for (uint32_t e = 0; e < k->elem_count; ++e) {
+                    if (k->elems[e].const_ref == 0 || k->elems[e].const_ref > i) {
+                        st = TA_ERR_INVALID_INDEX; goto fail;
+                    }
+                    if (k->elems[e].name && k->elems[e].name[0] != '\0' &&
+                        !strset_add(&strs, k->elems[e].name)) {
+                        st = TA_ERR_BAD_UTF8; goto fail;
+                    }
                 }
             }
         }
@@ -1836,6 +2074,7 @@ ta_status_t ta_build_export_block(const ta_export_build_input_t *in,
         !buf_push_u32(out_buf, in->iface_count) ||
         !buf_push_u32(out_buf, in->fn_count) ||
         !buf_push_u32(out_buf, in->pub_error_count) ||
+        !buf_push_u32(out_buf, in->const_count) ||
         !buf_push_u32(out_buf, strs.count)) {
         st = TA_ERR_OUT_OF_MEMORY;
         goto fail;
@@ -1870,7 +2109,25 @@ ta_status_t ta_build_export_block(const ta_export_build_input_t *in,
                 uint32_t fidx = strset_index(&strs, t->fields[k].name);
                 if (!buf_push_u32(out_buf, fidx) ||
                     !buf_push_u32(out_buf, t->fields[k].type_id) ||
-                    !buf_push_u32(out_buf, t->fields[k].offset)) {
+                    !buf_push_u32(out_buf, t->fields[k].offset) ||
+                    !buf_push_u32(out_buf, t->fields[k].default_const)) {
+                    st = TA_ERR_OUT_OF_MEMORY;
+                    goto fail;
+                }
+            }
+        } else if (t->kind == TA_TYPE_KIND_ENUM) {
+            if (!buf_push_u32(out_buf, t->elem_type_id) ||
+                !buf_push_u8(out_buf, t->enum_flags) ||
+                !buf_push_bytes(out_buf, z3, 3) ||
+                !buf_push_u32(out_buf, t->variant_count)) {
+                st = TA_ERR_OUT_OF_MEMORY;
+                goto fail;
+            }
+            for (uint32_t k = 0; k < t->variant_count; ++k) {
+                if (!buf_push_u32(out_buf, strset_index(&strs, t->variants[k].name)) ||
+                    !buf_push_u8(out_buf, t->variants[k].is_composite) ||
+                    !buf_push_bytes(out_buf, z3, 3) ||
+                    !buf_push_u64(out_buf, t->variants[k].value)) {
                     st = TA_ERR_OUT_OF_MEMORY;
                     goto fail;
                 }
@@ -1908,6 +2165,11 @@ ta_status_t ta_build_export_block(const ta_export_build_input_t *in,
                     st = TA_ERR_OUT_OF_MEMORY;
                     goto fail;
                 }
+            }
+        } else if (t->kind == TA_TYPE_KIND_FLAGS) {
+            if (!buf_push_u32(out_buf, t->elem_type_id)) {
+                st = TA_ERR_OUT_OF_MEMORY;
+                goto fail;
             }
         } else if (t->kind == TA_TYPE_KIND_VIEW || t->kind == TA_TYPE_KIND_REF) {
             if (!buf_push_u32(out_buf, t->elem_type_id) ||
@@ -2044,6 +2306,36 @@ ta_status_t ta_build_export_block(const ta_export_build_input_t *in,
     for (uint32_t i = 0; i < in->pub_error_count; ++i) {
         uint32_t eidx = strset_index(&strs, sorted_errs[i]);
         if (!buf_push_u32(out_buf, eidx)) {
+            st = TA_ERR_OUT_OF_MEMORY;
+            goto fail;
+        }
+    }
+
+    /* ConstDef[] */
+    for (uint32_t i = 0; i < in->const_count; ++i) {
+        const ta_const_spec_t *k = &in->consts[i];
+        uint8_t z3[3] = {0, 0, 0};
+        if (!buf_push_u8(out_buf, k->kind) || !buf_push_bytes(out_buf, z3, 3) ||
+            !buf_push_u32(out_buf, k->type_id)) {
+            st = TA_ERR_OUT_OF_MEMORY;
+            goto fail;
+        }
+        bool ok = true;
+        if (k->kind == TA_CONST_INT || k->kind == TA_CONST_FLOAT) {
+            ok = buf_push_u64(out_buf, k->bits);
+        } else if (k->kind == TA_CONST_BYTES) {
+            uint32_t pad = (4u - (k->len & 3u)) & 3u;
+            ok = buf_push_u32(out_buf, k->len) && (k->len == 0 || buf_push_bytes(out_buf, k->bytes, k->len)) &&
+                 (pad == 0 || buf_push_bytes(out_buf, z3, pad));
+        } else {
+            ok = buf_push_u32(out_buf, k->elem_count);
+            for (uint32_t e = 0; ok && e < k->elem_count; ++e) {
+                const char *n = k->elems[e].name;
+                ok = buf_push_u32(out_buf, (n && n[0]) ? strset_index(&strs, n) : 0u) &&
+                     buf_push_u32(out_buf, k->elems[e].const_ref);
+            }
+        }
+        if (!ok) {
             st = TA_ERR_OUT_OF_MEMORY;
             goto fail;
         }

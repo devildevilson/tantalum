@@ -95,6 +95,27 @@ bool analyzer::load_library_import(const import_decl &imp) {
     } else if (wt.kind == TA_TYPE_KIND_RUNTIME_IFACE) {
       uint32_t ltid = intern_runtime_iface_type(wire_iface_to_local[wt.iface_idx], wt.ownership);
       wire_to_local[wtid] = ltid;
+    } else if (wt.kind == TA_TYPE_KIND_ENUM) {
+      sem_type stype;
+      stype.kind = sem_type_kind::enum_t;
+      stype.name = alias + "::" + tname;
+      stype.underlying_tid = wt.elem_type_id; // built-in ids match init_builtin_types()
+      stype.is_flags_enum = (wt.enum_flags & TA_ENUM_FLAG_FLAGS) != 0;
+      stype.size = res_.types[wt.elem_type_id].size;
+      stype.align = res_.types[wt.elem_type_id].align;
+      stype.can_default_construct = true;
+      uint64_t mask = 0;
+      for (uint32_t k = 0; k < wt.variant_count; ++k) {
+        const auto &wv = wt.variants[k];
+        stype.enum_variants.push_back({pool_str(view.strings, wv.name_str), static_cast<int64_t>(wv.value),
+                                       wv.is_composite != 0});
+        if (!wv.is_composite) mask |= wv.value;
+      }
+      stype.all_flags_mask = stype.is_flags_enum ? mask : 0;
+      uint32_t ltid = static_cast<uint32_t>(res_.types.size());
+      res_.types.push_back(std::move(stype));
+      named_types_[alias + "::" + tname] = ltid;
+      wire_to_local[wtid] = ltid;
     }
   }
 
@@ -121,6 +142,12 @@ bool analyzer::load_library_import(const import_decl &imp) {
         uint32_t etid = 0;
         if (!map_wire_tid(wt.elem_type_id, etid)) continue;
         wire_to_local[wtid] = intern_view_type(etid, wt.is_mut != 0);
+        progress = true;
+      } else if (wt.kind == TA_TYPE_KIND_FLAGS) {
+        uint32_t etid = 0;
+        if (!map_wire_tid(wt.elem_type_id, etid)) continue;
+        wire_to_local[wtid] = intern_flags_type(etid, imp.loc);
+        if (!ok()) return false;
         progress = true;
       } else if (wt.kind == TA_TYPE_KIND_REF) {
         uint32_t etid = 0;
@@ -176,6 +203,91 @@ bool analyzer::load_library_import(const import_decl &imp) {
     }
   }
 
+  // A field default from ConstDef[], rebuilt as the literal expression it was folded from, so
+  // that the consumer checks and lowers it like a default written in its own source.
+  auto literal = [&](auto &self, uint32_t idx) -> expr_ptr {
+    const auto &k = view.consts[idx];
+    auto e = std::make_unique<expr>();
+    e->loc = imp.loc;
+    auto negated = [&](expr_ptr inner) {
+      auto u = std::make_unique<expr>();
+      u->kind = expr_kind::unary;
+      u->loc = imp.loc;
+      u->op = token_kind::minus;
+      u->lhs = std::move(inner);
+      return u;
+    };
+    auto int_literal = [&](uint64_t bits, bool is_signed) {
+      auto l = std::make_unique<expr>();
+      l->kind = expr_kind::int_lit;
+      l->loc = imp.loc;
+      const bool neg = is_signed && static_cast<int64_t>(bits) < 0;
+      l->int_val = neg ? (~bits + 1u) : bits;
+      return neg ? negated(std::move(l)) : std::move(l);
+    };
+    auto cast_call = [&](const std::string &callee, expr_ptr arg) {
+      e->kind = expr_kind::call;
+      e->lhs = std::make_unique<expr>();
+      e->lhs->kind = expr_kind::ident;
+      e->lhs->loc = imp.loc;
+      e->lhs->text = callee;
+      e->elems.push_back(std::move(arg));
+    };
+    switch (k.kind) {
+      case TA_CONST_INT:
+        if (k.type_id >= TA_TYPE_USER_BASE) {
+          const auto &et = res_.types[wire_to_local.at(k.type_id)];
+          expr_ptr arg = int_literal(k.bits, is_signed_int(res_.types[et.underlying_tid].kind));
+          if (et.kind == sem_type_kind::flags_t) {
+            // `flags(alias::E)(bits)`
+            auto named = std::make_unique<type_expr>();
+            named->loc = imp.loc;
+            named->name = res_.types[et.elem_type_id].name;
+            auto fl = std::make_unique<type_expr>();
+            fl->kind = type_expr_kind::flags_t;
+            fl->loc = imp.loc;
+            fl->args.push_back(std::move(named));
+            e->kind = expr_kind::call;
+            e->lhs = std::make_unique<expr>();
+            e->lhs->kind = expr_kind::type_value;
+            e->lhs->loc = imp.loc;
+            e->lhs->target_type = std::move(fl);
+            e->elems.push_back(std::move(arg));
+          } else {
+            cast_call(et.name, std::move(arg));
+          }
+        } else if (k.type_id == TA_TYPE_BOOL) {
+          e->kind = expr_kind::bool_lit;
+          e->bool_val = k.bits != 0;
+        } else if (k.type_id == TA_TYPE_POINTER) {
+          e->kind = expr_kind::null_lit;
+        } else if (k.type_id == TA_TYPE_ERROR) {
+          cast_call("error", int_literal(0, false));
+        } else {
+          return int_literal(k.bits, is_signed_int(res_.types[k.type_id].kind));
+        }
+        return e;
+      case TA_CONST_FLOAT: {
+        double d = 0.0;
+        std::memcpy(&d, &k.bits, sizeof(d));
+        e->kind = expr_kind::float_lit;
+        e->float_val = std::signbit(d) ? -d : d;
+        return std::signbit(d) ? negated(std::move(e)) : std::move(e);
+      }
+      case TA_CONST_BYTES:
+        e->kind = expr_kind::string_lit;
+        e->text.assign(reinterpret_cast<const char *>(k.bytes), k.len);
+        return e;
+      default:
+        e->kind = expr_kind::tuple_lit;
+        for (uint32_t j = 0; j < k.elem_count; ++j) {
+          e->elems.push_back(self(self, k.elems[j].const_ref - 1u));
+          e->elem_names.push_back(k.elems[j].name_str ? pool_str(view.strings, k.elems[j].name_str) : std::string());
+        }
+        return e;
+    }
+  };
+
   // 2b. Populate fields of imported classes, tuples & unions
   for (uint32_t i = 0; i < view.header.type_count; ++i) {
     const auto &wt = view.types[i];
@@ -192,6 +304,10 @@ bool analyzer::load_library_import(const import_decl &imp) {
       std::string fname = wt.fields[k].name_str ? pool_str(view.strings, wt.fields[k].name_str)
                                                 : std::to_string(k);
       res_.types[ltid].fields.push_back({fname, ftid, wt.fields[k].offset, true});
+      if (wt.kind == TA_TYPE_KIND_CLASS && wt.fields[k].default_const) {
+        res_.synthetic_exprs.push_back(literal(literal, wt.fields[k].default_const - 1u));
+        res_.types[ltid].fields.back().default_expr = res_.synthetic_exprs.back().get();
+      }
     }
   }
 

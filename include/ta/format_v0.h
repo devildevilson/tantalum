@@ -21,7 +21,7 @@ extern "C" {
  * ============================================================================ */
 
 #define TA_FORMAT_VERSION_V1 1u
-#define TA_EXPORT_FORMAT_VERSION 2u
+#define TA_EXPORT_FORMAT_VERSION 3u
 
 /* 4-byte section/file magics */
 #define TA_MAGIC_LEN 4u
@@ -147,8 +147,21 @@ typedef enum ta_type_kind_e {
     TA_TYPE_KIND_RUNTIME_IFACE = 10u,
     TA_TYPE_KIND_EXTERNAL_TYPE = 11u,
     TA_TYPE_KIND_ARRAY         = 12u,
-    TA_TYPE_KIND_FN_PTR        = 13u
+    TA_TYPE_KIND_FN_PTR        = 13u,
+    TA_TYPE_KIND_ENUM          = 14u,
+    TA_TYPE_KIND_FLAGS         = 15u  /* flags(E): a set of the bits of `enum flags` E */
 } ta_type_kind_t;
+
+/* ENUM TypeDef flags */
+#define TA_ENUM_FLAG_FLAGS 1u /* `enum flags`: variants are bit masks */
+
+/* ConstDef kinds: constant values of class field defaults (TAEX v3) */
+typedef enum ta_const_kind_e {
+    TA_CONST_INT   = 1u, /* bits : u64; bool, integer, enum, null pointer or no-error value */
+    TA_CONST_FLOAT = 2u, /* bits : u64 of an IEEE-754 binary64 value */
+    TA_CONST_BYTES = 3u, /* len : u32 + bytes, zero-padded to 4; a view(u8) string */
+    TA_CONST_AGG   = 4u  /* count : u32 + (name_str, const_ref)[]; class, tuple or array initializer */
+} ta_const_kind_t;
 
 /* runtime I ownership kind */
 typedef enum ta_runtime_iface_ownership_e {
@@ -238,7 +251,7 @@ typedef enum ta_obj_kind_e {
 enum {
     TA_WIRE_MANIFEST_HEADER_SIZE = 92u,
     TA_WIRE_EXPORT_ENTRY_SIZE    = 92u,
-    TA_WIRE_EXPORT_HEADER_SIZE   = 96u,
+    TA_WIRE_EXPORT_HEADER_SIZE   = 100u,
     TA_WIRE_DEP_API_REF_SIZE     = 36u,
     TA_WIRE_PUB_ERROR_DEF_SIZE   = 4u,
     TA_WIRE_BINDING_HEADER_SIZE  = 16u,
@@ -322,6 +335,7 @@ typedef struct ta_export_header_s {
     uint32_t iface_count;
     uint32_t fn_count;
     uint32_t pub_error_count;
+    uint32_t const_count;
     uint32_t string_count;
 } ta_export_header_t;
 

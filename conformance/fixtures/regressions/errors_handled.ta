@@ -1,0 +1,50 @@
+// SPDX-FileCopyrightText: 2026 Tantalum Project Contributors
+// SPDX-License-Identifier: Apache-2.0
+//
+// A statement whose value carries an error handles it with `or`; `or {}` discards it, and a
+// discarded success value is still destroyed.
+
+module errors_handled
+
+error e { bad }
+
+static drops : mut i32 = 0
+
+class tracked {
+  v : i32
+  dtor { drops += 1 }
+}
+
+fn make(ok : bool) : variant(tracked, error) {
+  if ok { return tracked{v := 1} }
+  return e::bad
+}
+
+fn check(ok : bool) : error {
+  if !ok { return e::bad }
+}
+
+fn count(ok : bool) : variant(i32, error) {
+  if ok { return 7 }
+  return e::bad
+}
+
+fn relay(ok : bool) : error {
+  check(ok) or return
+}
+
+test "or handles a discarded error" {
+  drops = 0
+  make(true) or {}
+  assert(drops == 1)
+  make(false) or {}
+  assert(drops == 1)
+  check(false) or {}
+  n : mut i32 = 0
+  count(false) or { n += 10 }
+  count(true) or { n += 100 }
+  check(false) or { n += 1 }
+  assert(n == 11)
+  assert(relay(false) == e::bad)
+  assert(relay(true) == error(0))
+}

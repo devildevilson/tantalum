@@ -900,7 +900,63 @@ int cmd_inspect_taexp(const std::vector<uint8_t> &bytes) {
               << " types=" << view.header.type_count
               << " ifaces=" << view.header.iface_count
               << " fns=" << view.header.fn_count
-              << " pub_errors=" << view.header.pub_error_count << "\n";
+              << " pub_errors=" << view.header.pub_error_count
+              << " consts=" << view.header.const_count << "\n";
+
+    // A ConstDef as source-like text: 42, -1.5, "out", {x := 1, 2}
+    auto const_text = [&](auto &self, uint32_t idx) -> std::string {
+        const ta_export_const_info_t &k = view.consts[idx];
+        if (k.kind == TA_CONST_INT) {
+            const bool sgn = k.type_id == TA_TYPE_I8 || k.type_id == TA_TYPE_I16 || k.type_id == TA_TYPE_I32 ||
+                             k.type_id == TA_TYPE_I64 || k.type_id == TA_TYPE_ISIZE;
+            return sgn ? std::to_string(static_cast<int64_t>(k.bits)) : std::to_string(k.bits);
+        }
+        if (k.kind == TA_CONST_FLOAT) {
+            double d = 0.0;
+            std::memcpy(&d, &k.bits, sizeof(d));
+            std::ostringstream os;
+            os << d;
+            return os.str();
+        }
+        if (k.kind == TA_CONST_BYTES) {
+            std::string out = "\"";
+            for (uint32_t b = 0; b < k.len; ++b) {
+                unsigned char ch = k.bytes[b];
+                if (ch == '"' || ch == '\\') { out += '\\'; out += static_cast<char>(ch); }
+                else if (ch >= 0x20 && ch < 0x7f) out += static_cast<char>(ch);
+                else { char hx[8]; std::snprintf(hx, sizeof hx, "\\x%02x", ch); out += hx; }
+            }
+            return out + "\"";
+        }
+        std::string out = "{";
+        for (uint32_t e = 0; e < k.elem_count; ++e) {
+            if (e) out += ", ";
+            if (k.elems[e].name_str) out += std::string(pool_sv(view.strings, k.elems[e].name_str)) + " := ";
+            out += self(self, k.elems[e].const_ref - 1u);
+        }
+        return out + "}";
+    };
+    for (uint32_t i = 0; i < view.header.type_count; ++i) {
+        const ta_export_type_info_t &t = view.types[i];
+        if (t.kind == TA_TYPE_KIND_ENUM) {
+            std::cout << "Enum " << pool_sv(view.strings, t.name_str)
+                      << ((t.enum_flags & TA_ENUM_FLAG_FLAGS) ? " (flags)" : "")
+                      << " : tid=" << t.elem_type_id << "\n";
+            for (uint32_t k = 0; k < t.variant_count; ++k) {
+                std::cout << "  " << pool_sv(view.strings, t.variants[k].name_str) << " = "
+                          << static_cast<int64_t>(t.variants[k].value)
+                          << (t.variants[k].is_composite ? " (composite)" : "") << "\n";
+            }
+        } else if (t.kind == TA_TYPE_KIND_CLASS) {
+            std::cout << "Class " << pool_sv(view.strings, t.name_str) << " (size=" << t.size << ")\n";
+            for (uint32_t k = 0; k < t.field_count; ++k) {
+                const auto &f = t.fields[k];
+                std::cout << "  " << pool_sv(view.strings, f.name_str) << " : tid=" << f.type_id << " @" << f.offset;
+                if (f.default_const) std::cout << " = " << const_text(const_text, f.default_const - 1u);
+                std::cout << "\n";
+            }
+        }
+    }
 
     if (view.header.fn_count > 0) {
         std::cout << "Functions:\n";

@@ -137,6 +137,83 @@ fn main(args : view(view(u8))) : variant(i32, error) {
   reject_syscall(float "at most 64 bits or a pointer" "${main_head} unsafe { r := ta::syscall(1, 1.5) }\n return 0 }")
   reject_syscall(wide "at most 64 bits or a pointer" "${main_head} x : i128 = 1\n unsafe { r := ta::syscall(1, x) }\n return 0 }")
   reject_syscall(number "number must be an integer" "${main_head} p : pointer = null\n unsafe { r := ta::syscall(p) }\n return 0 }")
+elseif(CASE STREQUAL "contract")
+  # Enums, `flags(E)` and constant field defaults reach a consumer through a binary contract.
+  file(WRITE "${WORK}/kit.ta" [=[
+module kit
+
+export v1 {
+  enum stream : u8 { input, output, diag = 7 }
+  enum flags perm : u16 { read, write, exec, rw = read | write }
+  class point {
+    x : i32 = -7
+    y : u64 = 18446744073709551615
+  }
+  class config {
+    s : stream = stream::diag
+    p : flags(perm) = perm::rw
+    name : view(u8) = "kit \"v1\""
+    scale : f32 = -0.5
+    on : bool = true
+    at : point = {y := 3}
+    pair : {i8, i64} = {-1, 2}
+    raw : pointer = null
+    plain : i32
+  }
+  fn describe(c : config) : i64 { return i64(c.s) * 100 + i64(c.at.x) }
+}
+]=])
+  file(WRITE "${WORK}/app.ta" [=[
+import kit::v1 as k
+
+fn main(args : view(view(u8))) : variant(i32, error) {
+  c := k::config{}
+  if c.s != k::stream::diag || i32(k::stream::output) != 1 { return 2 }
+  if !(k::perm::write in c.p) || k::perm::exec in c.p { return 3 }
+  if c.name != "kit \"v1\"" || c.scale != -0.5 || !c.on || c.plain != 0 { return 4 }
+  if c.at.x != -7 || c.at.y != 3 { return 5 }
+  pt := k::point{}
+  if pt.y != 18446744073709551615 { return 8 }
+  if c.pair[0] != -1 || c.pair[1] != 2 || c.raw != null { return 6 }
+  d := k::config{s := k::stream::input}
+  if k::describe(c) != 693 || k::describe(d) != -7 { return 7 }
+  return 0
+}
+]=])
+  foreach(step
+      "compile;${WORK}/kit.ta;-o;${WORK}/kit.taobj;--emit-exp;v1=${WORK}/kit.taexp"
+      "lib-pack;--in;${WORK}/kit.taobj;--out;${WORK}/kit.talib;--id;kit"
+      "compile;--exe;${WORK}/app.ta;-o;${WORK}/app.taobj;--import-exp;kit::v1=${WORK}/kit.taexp"
+      "link;--exe;--in;${WORK}/app.taobj;--in-lib;${WORK}/kit.talib;--provider-exp;kit=${WORK}/kit.taexp:kit:v1;--bind;main:k=kit;--out;${WORK}/app")
+    execute_process(COMMAND "${TA}" ${step} OUTPUT_QUIET COMMAND_ERROR_IS_FATAL ANY)
+  endforeach()
+  check_run(app 0 "")
+
+  execute_process(COMMAND "${TA}" inspect "${WORK}/kit.taexp" OUTPUT_VARIABLE dump COMMAND_ERROR_IS_FATAL ANY)
+  foreach(line "Enum perm \\(flags\\)" "  rw = 3 \\(composite\\)" "  diag = 7"
+               "  name : tid=[0-9]+ @[0-9]+ = \"kit \\\\\"v1\\\\\"\"" "  at : tid=[0-9]+ @[0-9]+ = {y := 3}"
+               "  pair : tid=[0-9]+ @[0-9]+ = {-1, 2}" "  y : tid=9 @8 = 18446744073709551615")
+    if(NOT dump MATCHES "${line}")
+      message(FATAL_ERROR "inspect of kit.taexp lacks [${line}]:\n${dump}")
+    endif()
+  endforeach()
+
+  # A default that runs code cannot cross a binary contract, also in a class reached only
+  # through an exported one.
+  file(WRITE "${WORK}/dynamic.ta" [=[
+module dynamic
+
+fn seed() : i32 { return 5 }
+class inner { v : i32 = seed() }
+export v1 {
+  class outer { i : inner }
+}
+]=])
+  execute_process(COMMAND "${TA}" compile "${WORK}/dynamic.ta" -o "${WORK}/dynamic.taobj"
+                  RESULT_VARIABLE status ERROR_VARIABLE stderr)
+  if(NOT status STREQUAL "1" OR NOT stderr MATCHES "4:25: default of field 'v' of exported class 'inner' is not a constant")
+    message(FATAL_ERROR "non-constant default: exit ${status}, stderr [${stderr}]")
+  endif()
 else()
   message(FATAL_ERROR "unknown taexe test case [${CASE}]")
 endif()

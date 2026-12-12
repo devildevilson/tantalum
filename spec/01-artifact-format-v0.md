@@ -165,7 +165,7 @@ ExportEntry {
 ```text
 ExportHeader {
     magic           : [u8; 4]  = "TAEX"
-    format_version  : u16      = 2
+    format_version  : u16      = 3
     reserved        : u16      = 0
     target_triplet  : [u8; 32] // канонический ASCII + '\0'-паддинг, напр. "linux-x86_64-v1"
     abi_profile     : [u8; 16] // "std", "C", и т.д. ("native" запрещён для публичного экспорта)
@@ -175,14 +175,17 @@ ExportHeader {
     iface_count     : u32      // IfaceDef[]    (сортировка по имени)
     fn_count        : u32      // FnDef[]       (сортировка по каноническому имени)
     pub_error_count : u32      // PubErrorDef[] (сортировка по пути)
+    const_count     : u32      // ConstDef[]    (порядок построения, см. ниже)
     string_count    : u32
 }
 ```
 
+За заголовком идут таблицы `DepApiRef[]`, `TypeDef[]`, `IfaceDef[]`, `FnDef[]`, `PubErrorDef[]`, `ConstDef[]` и пул строк — в этом порядке.
+
 - **`TypeId : u32`:** `0..63` — встроенные скаляры (`0=unit`, `1=bool`, `2=i8`, `3=u8`, `4=i16`, `5=u16`, `6=i32`, `7=u32`, `8=i64`, `9=u64`, `10=f32`, `11=f64`, `12=usize`, `13=isize`, `14=pointer`, `15=error`); `64 + i` — запись `TypeDef[i]`.
 - **`DepApiRef`:** `{ api_hash : [u8; 32], block_name_str : u32 }` — внешние экспорт-блоки, чьи типы используются в сигнатурах (замкнутость контракта).
 - **`TypeDef` (`kind : u8`):**
-  - `1 = CLASS`: `name_str`, `abi_profile`, `size : u32`, `align : u32`, `flags`, `parents[]` (`type_id`, `offset`), `fields[]` (`name_str`, `type_id`, `offset`), `impl_ifaces[]` (`iface_idx`). Конкретные `inst`-специализации записываются сюда как обычные `CLASS`.
+  - `1 = CLASS`: `name_str`, `abi_profile`, `size : u32`, `align : u32`, `flags`, `parents[]` (`type_id`, `offset`), `fields[]` (`name_str`, `type_id`, `offset`, `default_const : u32`), `impl_ifaces[]` (`iface_idx`). Конкретные `inst`-специализации записываются сюда как обычные `CLASS`. `default_const` — значение поля по умолчанию: `0` — нет (поле обнуляется), `k` — `ConstDef[k - 1]` того же типа, что и поле.
   - `2 = OPAQUE`: `name_str`, `flags`.
   - `3 = TUPLE`: `size`, `align`, `elems[]` (`name_str_or_0`, `type_id`, `offset`).
   - `4 = UNION`: `size`, `align`, `alts[]` (`name_str`, `type_id`).
@@ -192,10 +195,21 @@ ExportHeader {
   - `8 = UNIQUE` / `9 = SHARED`: `inner_type_id`.
   - `10 = RUNTIME_IFACE`: `iface_idx`, `ownership : u8` (`0=borrow`, `1=unique`, `2=shared`).
   - `11 = EXTERNAL_TYPE`: `dep_api_idx`, `remote_type_name_str`.
+  - `12 = ARRAY`: `elem_type_id`, `len : u64`, `size : u32`, `align : u32`.
+  - `13 = FN_PTR`: `ret_type_id`, `params[]` (`type_id`, `pass_mode`).
+  - `14 = ENUM`: `underlying_type_id` (встроенное целое `i8..u64`, `usize`, `isize`), `flags : u8` (бит `0` — `enum flags`), `variants[]` (`name_str`, `is_composite : u8`, `value : u64`) в порядке объявления. `value` — биты значения в дополнительном коде; `is_composite` (только у `enum flags`) помечает варианты-комбинации вроде `rw = read | write`. Размер и выравнивание — как у базового типа. Потребитель видит варианты как `alias::E::name`.
+  - `15 = FLAGS`: `enum_type_id` — запись `ENUM` с битом `flags`; тип `flags(E)` с размером и выравниванием `E`.
 - **`IfaceDef`:** `name_str`, `req_fields[]` (`name_str`, `type_id`, `is_mut`), `req_methods[]` (`name_str`, `receiver_kind`, `params[]`, `ret_type_id`).
 - **`FnDef`:** `name_str`, `calling_conv_str` (`0` = наследовать `ExportHeader.target_cc`), `flags` (`pure`, `unsafe_boundary`, `drop_has_error`), `reserved : u16 = 0`, `params[]` (`type_id`, `pass_mode`), `ret_type_id`.
-- **`pass_mode`:** `0 = VALUE`, `1 = MUT_VALUE`, `2 = MOVE`, `3 = COPY`. Ссылочный параметр использует отдельный `TypeDef REF` с признаком изменяемости. Получатель метода описывается `receiver_kind`. TAEX версии 2 фиксирует новый контракт передачи значений. Артефакты со старой версией TAEX требуется пересобрать вместе с потребителями.
+- **`pass_mode`:** `0 = VALUE`, `1 = MUT_VALUE`, `2 = MOVE`, `3 = COPY`. Ссылочный параметр использует отдельный `TypeDef REF` с признаком изменяемости. Получатель метода описывается `receiver_kind`. TAEX версии 2 зафиксировала контракт передачи значений; версия 3 добавляет `ENUM`, `FLAGS` и значения полей по умолчанию (`ConstDef`). Читатель принимает только текущую версию: артефакты со старой версией TAEX пересобираются вместе с потребителями.
 - **`PubErrorDef`:** `path_str` (канонический ключ при `intern` = `(block_name, exec_api_hash, path)`).
+- **`ConstDef`:** `kind : u8`, `reserved : [u8; 3]`, `type_id`, далее по виду:
+  - `1 = INT`: `bits : u64` — `bool`, целое, вариант `ENUM`, значение `FLAGS`, `null` для `pointer`, «нет ошибки» (`0`) для `error`;
+  - `2 = FLOAT`: `bits : u64` — IEEE-754 binary64, конечное; для `f32` / `f64`;
+  - `3 = BYTES`: `len : u32`, байты, нулевое выравнивание до 4 — строка для `VIEW` из `u8` без `mut`;
+  - `4 = AGG`: `count : u32`, `elems[]` (`name_str_or_0`, `const_ref : u32`) — инициализатор `CLASS`, `TUPLE` или `ARRAY` (`{y := 3}`, `{-1, 2}`); `const_ref` ссылается на `ConstDef[const_ref - 1]` только из более ранних записей, поэтому таблица ацикличная. Поля, не названные в инициализаторе, получают своё значение по умолчанию у потребителя.
+
+  Значение по умолчанию поля экспортируемого класса пересекает бинарный контракт, только если сворачивается в такую константу. Значение, которое вычисляется кодом (вызов функции и т. п.), — ошибка компиляции модуля-владельца; правило распространяется и на классы, видимые только через поля экспортируемых.
 
 ### 5.3. `.ta.bindings`
 

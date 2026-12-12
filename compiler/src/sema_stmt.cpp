@@ -512,8 +512,24 @@ bool analyzer::check_stmt(const stmt *s) {
     }
 
     case stmt_kind::expr_stmt: {
+      const expr *prev_discarded = or_discarded_;
+      or_discarded_ = (s->expr1->kind == expr_kind::or_else && s->expr1->or_is_block) ? s->expr1.get() : nullptr;
       expr_info ei = check_expr(s->expr1.get(), UINT32_MAX);
+      or_discarded_ = prev_discarded;
       if (!ok()) return false;
+      // An error is never dropped silently: it is propagated or handled with `or`, or
+      // discarded explicitly with `or {}`.
+      const auto &rt = res_.types[ei.type_id];
+      bool carries_error = rt.kind == sem_type_kind::error_t;
+      if (rt.kind == sem_type_kind::variant_t) {
+        for (uint32_t alt : rt.variant_alts) carries_error = carries_error || alt == tid_err_;
+      }
+      if (carries_error) {
+        fail(s->expr1->loc, "result of type " + rt.name +
+                            " is ignored: handle the error with 'or' ('or return', 'or { ... }', 'or {}' to discard it)" +
+                            (rt.kind == sem_type_kind::variant_t && rt.variant_alts.size() > 2 ? " or 'match'" : ""));
+        return false;
+      }
       bool is_bare_lval = (s->expr1->kind == expr_kind::ident ||
                            s->expr1->kind == expr_kind::field ||
                            s->expr1->kind == expr_kind::index ||

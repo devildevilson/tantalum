@@ -10,6 +10,7 @@
 #include "ta_runtime/format.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <map>
@@ -310,6 +311,9 @@ private:
   uint32_t cur_ret_type_ = 0;
 
   bool cur_is_test_ = false;
+  // The `or { ... }` expression that is a whole statement: its value is discarded, so the
+  // block need not yield a fallback (`write(s, b) or {}`).
+  const expr *or_discarded_ = nullptr;
   bool cur_is_const_fn_ = false; // checking the body of a `const fn` instance
 
   bool cur_in_ctor_ = false;

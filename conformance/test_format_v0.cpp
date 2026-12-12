@@ -237,11 +237,11 @@ void test_taex_canonical_roundtrip() {
 
     ta_export_build_input_t in_a{
         TA_TRIPLET_LINUX_X86_64_V1, TA_ABI_PROFILE_STD, TA_CC_SYSV_AMD64,
-        nullptr, 0, fns_a, 2, errs_a, 2, nullptr, 0
+        nullptr, 0, fns_a, 2, errs_a, 2, nullptr, 0, nullptr, 0
     };
     ta_export_build_input_t in_b{
         TA_TRIPLET_LINUX_X86_64_V1, TA_ABI_PROFILE_STD, TA_CC_SYSV_AMD64,
-        nullptr, 0, fns_b, 2, errs_b, 2, nullptr, 0
+        nullptr, 0, fns_b, 2, errs_b, 2, nullptr, 0, nullptr, 0
     };
 
     ta_buf_t buf_a{}, buf_b{};
@@ -279,7 +279,7 @@ void test_taex_negative_cases() {
     {
         ta_export_build_input_t custom_in{
             "abracadabra777", "gpu.std140", "my_fastcc",
-            nullptr, 0, nullptr, 0, nullptr, 0, nullptr, 0
+            nullptr, 0, nullptr, 0, nullptr, 0, nullptr, 0, nullptr, 0
         };
         ta_buf_t cbuf{};
         CHECK_EQ(ta_build_export_block(&custom_in, &cbuf, nullptr), TA_OK);
@@ -294,7 +294,7 @@ void test_taex_negative_cases() {
 
     ta_export_build_input_t in{
         TA_TRIPLET_LINUX_X86_64_V1, TA_ABI_PROFILE_STD, TA_CC_SYSV_AMD64,
-        nullptr, 0, nullptr, 0, nullptr, 0, nullptr, 0
+        nullptr, 0, nullptr, 0, nullptr, 0, nullptr, 0, nullptr, 0
     };
     ta_buf_t buf{};
     CHECK_EQ(ta_build_export_block(&in, &buf, nullptr), TA_OK);
@@ -324,11 +324,106 @@ void test_taex_negative_cases() {
     ta_buf_free(&buf);
 }
 
+/* ENUM, FLAGS and ConstDef field defaults: canonical round trip and rejections. */
+void test_taex_enums_and_defaults() {
+    const ta_enum_variant_spec_t perm_vars[3] = {
+        {"read", 1, 0}, {"write", 2, 0}, {"rw", 3, 1}
+    };
+    const ta_type_field_spec_t pair_fields[2] = {{"", TA_TYPE_I8, 0, 0}, {"", TA_TYPE_I64, 8, 0}};
+    ta_type_field_spec_t box_fields[5] = {
+        {"m", 65, 0, 1}, {"s", 67, 8, 2}, {"t", TA_TYPE_I64, 24, 3}, {"p", 68, 32, 5}, {"plain", TA_TYPE_I32, 48, 0}
+    };
+    ta_type_spec_t types[5]{};
+    types[0].kind = TA_TYPE_KIND_CLASS; types[0].name = "box"; types[0].size = 56; types[0].align = 8;
+    types[0].fields = box_fields; types[0].field_count = 5;
+    types[1].kind = TA_TYPE_KIND_FLAGS; types[1].name = "flags(perm)"; types[1].size = 2; types[1].align = 2;
+    types[1].elem_type_id = 66;
+    types[2].kind = TA_TYPE_KIND_ENUM; types[2].name = "perm"; types[2].size = 2; types[2].align = 2;
+    types[2].elem_type_id = TA_TYPE_U16; types[2].enum_flags = TA_ENUM_FLAG_FLAGS;
+    types[2].variants = perm_vars; types[2].variant_count = 3;
+    types[3].kind = TA_TYPE_KIND_VIEW; types[3].name = "view(u8)"; types[3].elem_type_id = TA_TYPE_U8;
+    types[4].kind = TA_TYPE_KIND_TUPLE; types[4].name = "{i8, i64}"; types[4].size = 16; types[4].align = 8;
+    types[4].fields = pair_fields; types[4].field_count = 2;
+
+    const uint8_t hi[2] = {'h', 'i'};
+    const ta_const_elem_spec_t pair_elems[2] = {{nullptr, 4}, {nullptr, 3}};
+    ta_const_spec_t consts[5]{};
+    consts[0].kind = TA_CONST_INT; consts[0].type_id = 65; consts[0].bits = 3;
+    consts[1].kind = TA_CONST_BYTES; consts[1].type_id = 67; consts[1].bytes = hi; consts[1].len = 2;
+    consts[2].kind = TA_CONST_INT; consts[2].type_id = TA_TYPE_I64; consts[2].bits = static_cast<uint64_t>(-3);
+    consts[3].kind = TA_CONST_INT; consts[3].type_id = TA_TYPE_I8; consts[3].bits = static_cast<uint64_t>(-1);
+    consts[4].kind = TA_CONST_AGG; consts[4].type_id = 68; consts[4].elems = pair_elems; consts[4].elem_count = 2;
+
+    ta_export_build_input_t in{
+        TA_TRIPLET_LINUX_X86_64_V1, TA_ABI_PROFILE_STD, TA_CC_SYSV_AMD64,
+        types, 5, nullptr, 0, nullptr, 0, nullptr, 0, consts, 5
+    };
+    ta_buf_t buf{};
+    CHECK_EQ(ta_build_export_block(&in, &buf, nullptr), TA_OK);
+    ta_export_view_t v{};
+    CHECK_EQ(ta_parse_export_block(buf.data, buf.len, &v), TA_OK);
+    CHECK_EQ(v.header.format_version, 3u);
+    CHECK_EQ(v.header.const_count, 5u);
+    CHECK_EQ(v.types[2].kind, TA_TYPE_KIND_ENUM);
+    CHECK_EQ(v.types[2].variant_count, 3u);
+    CHECK_EQ(v.types[2].variants[2].value, 3u);
+    CHECK_EQ(v.types[2].variants[2].is_composite, 1);
+    ta_str_slice_t vname{};
+    CHECK_TRUE(ta_strpool_get(&v.strings, v.types[2].variants[1].name_str, &vname));
+    CHECK_TRUE(std::string_view(vname.ptr, vname.len) == "write");
+    CHECK_EQ(v.types[1].kind, TA_TYPE_KIND_FLAGS);
+    CHECK_EQ(v.types[1].size, 2u);
+    CHECK_EQ(v.types[0].fields[3].default_const, 5u);
+    CHECK_EQ(v.types[0].fields[4].default_const, 0u);
+    CHECK_EQ(v.consts[1].len, 2u);
+    CHECK_TRUE(std::memcmp(v.consts[1].bytes, "hi", 2) == 0);
+    CHECK_EQ(v.consts[2].bits, static_cast<uint64_t>(-3));
+    CHECK_EQ(v.consts[4].elem_count, 2u);
+    CHECK_EQ(v.consts[4].elems[0].const_ref, 4u);
+    ta_export_view_free(&v);
+
+    /* An older format version is not read */
+    std::vector<uint8_t> old(buf.data, buf.data + buf.len);
+    old[4] = 2;
+    CHECK_EQ(ta_parse_export_block(old.data(), old.size(), &v), TA_ERR_UNSUPPORTED_VERSION);
+    ta_buf_free(&buf);
+
+    /* A default of a different type than its field */
+    box_fields[2].default_const = 2;
+    CHECK_EQ(ta_build_export_block(&in, &buf, nullptr), TA_OK);
+    CHECK_EQ(ta_parse_export_block(buf.data, buf.len, &v), TA_ERR_INVALID_KIND);
+    ta_buf_free(&buf);
+    box_fields[2].default_const = 3;
+
+    /* An aggregate may refer only to earlier constants */
+    const ta_const_elem_spec_t forward[2] = {{nullptr, 4}, {nullptr, 5}};
+    consts[4].elems = forward;
+    CHECK_EQ(ta_build_export_block(&in, &buf, nullptr), TA_ERR_INVALID_INDEX);
+    consts[4].elems = pair_elems;
+
+    /* A composite variant needs `enum flags`; FLAGS needs a flags enum */
+    ta_type_spec_t plain_enum = types[2];
+    plain_enum.enum_flags = 0;
+    ta_export_build_input_t enum_only = in;
+    enum_only.types = &plain_enum;
+    enum_only.type_count = 1;
+    enum_only.consts = nullptr;
+    enum_only.const_count = 0;
+    CHECK_EQ(ta_build_export_block(&enum_only, &buf, nullptr), TA_ERR_INVALID_ARG);
+    types[1].elem_type_id = 67;
+    CHECK_EQ(ta_build_export_block(&in, &buf, nullptr), TA_ERR_INVALID_INDEX);
+    types[1].elem_type_id = 66;
+
+    /* Only integer types underlie an enum */
+    types[2].elem_type_id = TA_TYPE_F32;
+    CHECK_EQ(ta_build_export_block(&in, &buf, nullptr), TA_ERR_INVALID_KIND);
+}
+
 void test_tadyn_verify_payload_hash_and_ed25519() {
     ta_fn_spec_t fn{"hello", nullptr, TA_FN_FLAG_PURE, TA_TYPE_U32, nullptr, 0};
     ta_export_build_input_t ein{
         TA_TRIPLET_LINUX_X86_64_V1, TA_ABI_PROFILE_STD, TA_CC_SYSV_AMD64,
-        nullptr, 0, &fn, 1, nullptr, 0, nullptr, 0
+        nullptr, 0, &fn, 1, nullptr, 0, nullptr, 0, nullptr, 0
     };
     ta_buf_t taex{};
     uint8_t api_hash[TA_HASH_SIZE]{};
@@ -562,6 +657,7 @@ int main() {
 
     test_taex_canonical_roundtrip();
     test_taex_negative_cases();
+    test_taex_enums_and_defaults();
     test_tadyn_verify_payload_hash_and_ed25519();
     test_tadyn_security_rejections();
 
