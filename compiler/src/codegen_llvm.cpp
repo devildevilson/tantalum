@@ -8,6 +8,8 @@
 #include <cmath>
 #include <cstring>
 #include <deque>
+#include <set>
+#include <string_view>
 
 namespace ta_comp {
 
@@ -184,6 +186,42 @@ compile_output llvm_emitter::emit() {
     }
   }
   if (program_main) emit_exe_entry(*program_main);
+  // A static of an imported module no body here uses is not required from the link: a hidden
+  // declaration would still name it.
+  for (const auto &sv : sema_.static_vars) {
+    if (!sv.is_extern) continue;
+    auto it = static_var_vals_.find(sv.global_sym);
+    if (it != static_var_vals_.end() && !LLVMGetFirstUse(it->second)) {
+      LLVMDeleteGlobal(it->second);
+      static_var_vals_.erase(it);
+    }
+  }
+  if (opts_.local_unit) {
+    // Code of one link unit: a definition of the module no client there names stays local, and
+    // one nothing reaches is dropped below.
+    const std::set<std::string> keep(opts_.keep_symbols.begin(), opts_.keep_symbols.end());
+    auto ours = [&](const char *name, size_t len) {
+      const std::string_view n(name, len);
+      return n.starts_with("__ta_m_") || n.starts_with("__ta_stat_") || n.starts_with("__ta_const_") ||
+             n.starts_with("__ta_fn_thunk__");
+    };
+    for (LLVMValueRef f = LLVMGetFirstFunction(mod_); f; f = LLVMGetNextFunction(f)) {
+      size_t len = 0;
+      const char *name = LLVMGetValueName2(f, &len);
+      if (!LLVMIsDeclaration(f) && LLVMGetLinkage(f) == LLVMExternalLinkage && ours(name, len) &&
+          !keep.contains(std::string(name, len))) {
+        LLVMSetLinkage(f, LLVMInternalLinkage);
+      }
+    }
+    for (LLVMValueRef g = LLVMGetFirstGlobal(mod_); g; g = LLVMGetNextGlobal(g)) {
+      size_t len = 0;
+      const char *name = LLVMGetValueName2(g, &len);
+      if (!LLVMIsDeclaration(g) && LLVMGetLinkage(g) == LLVMExternalLinkage && ours(name, len) &&
+          !keep.contains(std::string(name, len))) {
+        LLVMSetLinkage(g, LLVMInternalLinkage);
+      }
+    }
+  }
 
   char *ver_err = nullptr;
   if (LLVMVerifyModule(mod_, LLVMReturnStatusAction, &ver_err) != 0) {
@@ -222,8 +260,9 @@ compile_output llvm_emitter::emit() {
   LLVMTargetDataRef dl = LLVMCreateTargetDataLayout(tm);
   LLVMSetModuleDataLayout(mod_, dl);
 
-  if (!opts_.opt_level.empty() && opts_.opt_level != "O0") {
-    std::string passes = "default<" + opts_.opt_level + ">";
+  if (opts_.local_unit || (!opts_.opt_level.empty() && opts_.opt_level != "O0")) {
+    std::string passes = !opts_.opt_level.empty() && opts_.opt_level != "O0" ? "default<" + opts_.opt_level + ">" : "";
+    if (opts_.local_unit) passes = passes.empty() ? "globaldce" : "globaldce," + passes;
     LLVMPassBuilderOptionsRef pbo = LLVMCreatePassBuilderOptions();
     LLVMErrorRef perr = LLVMRunPasses(mod_, passes.c_str(), tm, pbo);
     LLVMDisposePassBuilderOptions(pbo);
@@ -276,7 +315,7 @@ compile_output llvm_emitter::emit() {
   // Build .ta.obj ("TAOB") metadata section and wrap into TAELF .taobj
   std::vector<ta_obj_export_frag_spec_t> exps;
   for (const auto &sf : sema_.functions) {
-    if (!sf.export_block.empty()) {
+    if (!sf.export_block.empty() && !opts_.local_unit) {
       exps.push_back({sf.export_block.c_str(),
                       sf.export_abi.empty() ? TA_ABI_PROFILE_STD : sf.export_abi.c_str(),
                       sf.export_name.c_str(),
@@ -356,7 +395,7 @@ compile_output llvm_emitter::emit() {
 
   // Canonical .taexp contract of every public export block; embedded into the object so the
   // linker can check any .taexp it is given against the code it describes.
-  if (!build_exported_taexps(out.exports, out.error)) {
+  if (!opts_.local_unit && !build_exported_taexps(out.exports, out.error)) {
     ta_buf_free(&meta_buf);
     return out;
   }
@@ -764,8 +803,22 @@ void llvm_emitter::declare_static_vars() {
       }
     }
     LLVMValueRef g = LLVMAddGlobal(mod_, sty, sv.global_sym.c_str());
+    if (sv.is_extern) {
+      // The storage of an imported module's static is in that module's code.
+      LLVMSetLinkage(g, LLVMExternalLinkage);
+      LLVMSetVisibility(g, LLVMHiddenVisibility);
+      LLVMSetAlignment(g, st.align ? st.align : 1u);
+      static_var_vals_[sv.global_sym] = g;
+      continue;
+    }
     LLVMSetInitializer(g, init_c);
-    LLVMSetLinkage(g, LLVMPrivateLinkage);
+    if (sv.is_module_level) {
+      // A module's static is reachable from bodies of the module compiled into its clients.
+      LLVMSetLinkage(g, LLVMExternalLinkage);
+      LLVMSetVisibility(g, LLVMHiddenVisibility);
+    } else {
+      LLVMSetLinkage(g, LLVMPrivateLinkage);
+    }
     LLVMSetGlobalConstant(g, sv.is_mut ? 0 : 1);
     LLVMSetAlignment(g, st.align ? st.align : 1u);
     static_var_vals_[sv.global_sym] = g;

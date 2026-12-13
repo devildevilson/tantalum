@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
+#include "ta_elf_symbols.hpp"
 #include "ta_linker.hpp"
 #include "ta_startup.hpp"
 #include "ta_exe_start.hpp"
@@ -1438,6 +1439,16 @@ int cmd_link(int argc, char **argv) {
     std::vector<std::string> executable_error_owners;
     if (executable && !prepare_executable(objs, lib_id)) return 1;
 
+    /* A .talib bound as a provider keeps its code to itself: each symbol it defines gets a name of
+     * its own here, so it neither collides with nor serves the same module's code compiled into
+     * the image. Only the bindings below reach its exports. */
+    auto isolated = [&](const LoadedObj &o) {
+        return o.kind == TA_OBJ_KIND_TALIB && provider_obj_ids.contains(o.id);
+    };
+    auto isolated_name = [&](const LoadedObj &o, const std::string &sym) {
+        return "__ta_lib" + std::to_string(&o - objs.data()) + "_" + sym;
+    };
+
     /* Resolve --provider-exp declarations from .taexp contracts + loaded provider objects */
     for (const auto &ps : provider_exps) {
         std::vector<uint8_t> ebytes;
@@ -1476,7 +1487,7 @@ int cmd_link(int argc, char **argv) {
             bool matched = false;
             for (const auto &ef : pobj->exports) {
                 if (ef.block_name == ps.block && ef.export_fn_name == fname) {
-                    pd.fn_syms[fi] = ef.elf_sym;
+                    pd.fn_syms[fi] = isolated(*pobj) ? isolated_name(*pobj, ef.elf_sym) : ef.elf_sym;
                     matched = true;
                     break;
                 }
@@ -1567,7 +1578,9 @@ int cmd_link(int argc, char **argv) {
     };
     std::map<std::string, bool> exporting_modules; // module -> its exports form the block
     for (const auto &o : objs) {
-        if (!contributes(o)) continue;
+        // An object with neither exports nor a contract (a module's code compiled for this image
+        // from its HIR) adds nothing to the block.
+        if (!contributes(o) || (o.exports.empty() && o.contracts.empty())) continue;
         exporting_modules[o.module] = true;
         for (const auto &r : o.link_ids)
             if (!r.declaring_module.empty()) exporting_modules[r.declaring_module] = true;
@@ -1702,6 +1715,25 @@ int cmd_link(int argc, char **argv) {
             }
             oc_args.push_back("--redefine-sym");
             oc_args.push_back(imp.local_sym + "=" + fit->second);
+        }
+
+        if (isolated(o)) {
+            std::vector<std::string> defined, undefined;
+            if (!ta_tools::elf_global_symbols(o.raw, defined, undefined)) {
+                std::cerr << "error: cannot read the symbols of " << o.path << "\n";
+                return 1;
+            }
+            std::set<std::string> targets;
+            for (const auto &l : o.link_ids) targets.insert(l.target_sym);
+            for (const auto &sym : defined) {
+                if (targets.contains(sym)) continue; /* renamed with the link-time IDs below */
+                if (!is_safe_elf_sym(sym)) {
+                    std::cerr << "error: invalid ELF symbol name in " << o.path << ": " << sym << "\n";
+                    return 1;
+                }
+                oc_args.push_back("--redefine-sym");
+                oc_args.push_back(sym + "=" + isolated_name(o, sym));
+            }
         }
 
         /* Uniquify link-time ID target symbols so static names never collide across objects */

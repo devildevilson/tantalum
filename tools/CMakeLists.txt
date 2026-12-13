@@ -7,6 +7,7 @@ add_executable(ta
     ta_linker.cpp
     ta_startup.cpp
     ta_process.cpp
+    ta_elf_symbols.cpp
 )
 
 target_link_libraries(ta PRIVATE ta_runtime)

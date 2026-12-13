@@ -820,6 +820,7 @@ bool analyzer::flatten_top_level(const module_ast &m) {
       fail(tic.cond->loc, "top-level 'const if' condition must be a compile-time 'bool'");
       return false;
     }
+    res_.top_if_choices.push_back(ci.const_bool);
     if (ci.const_bool) {
       if (tic.then_mod && !flatten_top_level(*tic.then_mod)) return false;
     } else {
@@ -946,6 +947,7 @@ bool analyzer::register_all_static_vars() {
                                 sp->type.get(), sp->init.get(), sp->loc)) {
       return false;
     }
+    res_.static_vars.back().is_module_level = true;
   }
   for (const auto &sf : res_.functions) {
     if (sf.is_extern || sf.is_fn_thunk || !sf.body) continue;

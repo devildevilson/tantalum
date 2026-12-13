@@ -8,6 +8,7 @@
 #include "ta_runtime/format.h"
 #include "mir/mir.hpp"
 #include "lexer.hpp"
+#include "module_hir.hpp"
 #include "parser.hpp"
 #include "sema.hpp"
 #include "tavl.hpp"
@@ -121,6 +122,12 @@ const char *flow_check_name(mir::flow_check k) {
 
 } // namespace
 
+// The language edition a module's HIR is prepared for.
+constexpr const char *k_edition = "v0";
+
+compile_output compile_parsed(module_ast mod, bool main_bound, const module_hir_config *main_config,
+                              const compile_options &opts);
+
 compile_output compile_source(const std::string &source, const compile_options &opts) {
   compile_output out;
 
@@ -164,24 +171,25 @@ compile_output compile_source(const std::string &source, const compile_options &
     merge_module_ast(parsed.mod, std::move(eparsed.mod));
   }
 
-  // Resolve imported .taexp contracts and imported source modules (explicit opts + sys_roots + search_paths)
-  std::vector<imported_export_input> resolved_exps = opts.library_exports;
-  std::vector<resolved_source_module> resolved_mods;
+  return compile_parsed(std::move(parsed.mod), false, nullptr, opts);
+}
 
-  for (const auto &sm : opts.source_modules) {
-    auto mlex = lex_source(sm.source);
-    if (!mlex.ok()) {
-      out.error = "lex error in imported module '" + sm.mod_name + "': " + mlex.error;
-      return out;
-    }
-    auto mparsed = parse_tokens(mlex.tokens);
-    if (!mparsed.ok()) {
-      out.error = "parse error in imported module '" + sm.mod_name + "': " + mparsed.error;
-      return out;
-    }
-    mparsed.mod.source_files = {sm.path.empty() ? sm.mod_name : sm.path};
-    resolved_mods.push_back({sm.mod_name, std::move(mparsed.mod)});
+compile_output compile_module_hir(const std::vector<uint8_t> &hir, const compile_options &opts) {
+  compile_output out;
+  module_ast mod;
+  module_hir_config config;
+  std::string err;
+  if (!read_module_hir(hir.data(), hir.size(), mod, config, err)) {
+    out.error_file = opts.source_name;
+    out.error = "invalid module HIR: " + err;
+    return out;
   }
+  return compile_parsed(std::move(mod), true, &config, opts);
+}
+
+compile_output compile_parsed(module_ast mod, bool main_bound, const module_hir_config *main_config,
+                              const compile_options &opts) {
+  compile_output out;
 
   // Build `ta::build` TAVL configuration from compiler defaults + --define-file + --define
   tavl_value build_cfg = tavl_value::make_object();
@@ -219,6 +227,50 @@ compile_output compile_source(const std::string &source, const compile_options &
       return out;
     }
   }
+  // A module's HIR is used only under the configuration it was prepared for.
+  const module_hir_config config{opts.compiler_id, opts.target_triplet, k_edition, build_cfg};
+  if (main_config) {
+    if (auto why = module_hir_config_mismatch(*main_config, config); !why.empty()) {
+      out.error_file = opts.source_name;
+      out.error = "module HIR of '" + mod.module_name + "' cannot be used here: " + why;
+      return out;
+    }
+  }
+
+  // Resolve imported .taexp contracts and imported source modules (explicit opts + sys_roots + search_paths)
+  std::vector<imported_export_input> resolved_exps = opts.library_exports;
+  std::vector<resolved_source_module> resolved_mods;
+
+  for (const auto &sm : opts.source_modules) {
+    const std::string where = sm.path.empty() ? sm.mod_name : sm.path;
+    if (!sm.hir.empty()) {
+      resolved_source_module rm{sm.mod_name, {}, true};
+      module_hir_config have;
+      std::string err;
+      if (!read_module_hir(sm.hir.data(), sm.hir.size(), rm.ast, have, err)) {
+        out.error = "invalid module HIR '" + where + "': " + err;
+        return out;
+      }
+      if (auto why = module_hir_config_mismatch(have, config); !why.empty()) {
+        out.error = "module HIR '" + where + "' cannot be used here: " + why;
+        return out;
+      }
+      resolved_mods.push_back(std::move(rm));
+      continue;
+    }
+    auto mlex = lex_source(sm.source);
+    if (!mlex.ok()) {
+      out.error = "lex error in imported module '" + sm.mod_name + "': " + mlex.error;
+      return out;
+    }
+    auto mparsed = parse_tokens(mlex.tokens);
+    if (!mparsed.ok()) {
+      out.error = "parse error in imported module '" + sm.mod_name + "': " + mparsed.error;
+      return out;
+    }
+    mparsed.mod.source_files = {where};
+    resolved_mods.push_back({sm.mod_name, std::move(mparsed.mod)});
+  }
 
   // Collect all import declarations recursively (including inside top-level `const if`),
   // and iteratively resolve transitive imports from loaded source modules until fixed point!
@@ -230,7 +282,7 @@ compile_output compile_source(const std::string &source, const compile_options &
       if (tic.else_mod) self(self, *tic.else_mod);
     }
   };
-  collect_imports(collect_imports, parsed.mod);
+  collect_imports(collect_imports, mod);
   size_t scanned_mods = 0;
 
   // Ordered search roots: system roots first, then user/package search_paths
@@ -379,12 +431,12 @@ compile_output compile_source(const std::string &source, const compile_options &
     out.error = "sema error: " + error;
     return false;
   };
-  if (!bind(parsed.mod)) return out;
-  for (auto &rm : resolved_mods) if (!bind(rm.ast)) return out;
+  if (!main_bound && !bind(mod)) return out;
+  for (auto &rm : resolved_mods) if (!rm.bound && !bind(rm.ast)) return out;
 
   sema_context sctx;
   sctx.target_triplet = opts.target_triplet;
-  sctx.source_name = opts.source_name;
+  sctx.source_name = mod.source_files.empty() ? opts.source_name : mod.source_files.front();
   sctx.build_config = &build_cfg;
   sctx.library_exports = &resolved_exps;
   sctx.source_modules = &resolved_mods;
@@ -480,7 +532,7 @@ compile_output compile_source(const std::string &source, const compile_options &
     }
   }
 
-  auto sema = analyze_module(parsed.mod, opts.include_tests, sctx);
+  auto sema = analyze_module(mod, opts.include_tests, sctx);
   if (!sema.ok()) {
     out.error = "sema error: " + sema.error;
     out.error_file = sema.error_file;
@@ -523,7 +575,7 @@ compile_output compile_source(const std::string &source, const compile_options &
       const auto &f = *first;
       const std::string where = std::to_string(f.loc.line) + ":" + std::to_string(f.loc.col) + ": ";
       out.error = f.internal ? "internal error: " + where + "in " + first_fn + ": " + f.msg : "error: " + where + f.msg;
-      out.error_file = f.loc.file_id < parsed.mod.source_files.size() ? parsed.mod.source_files[f.loc.file_id] : opts.source_name;
+      out.error_file = f.loc.file_id < mod.source_files.size() ? mod.source_files[f.loc.file_id] : opts.source_name;
       out.error_line = f.loc.line;
       out.error_col = f.loc.col;
       return out;
@@ -533,7 +585,7 @@ compile_output compile_source(const std::string &source, const compile_options &
     const auto &s = m.skipped.front();
     out.error = "unsupported: " + std::to_string(s.loc.line) + ":" + std::to_string(s.loc.col) + ": in function '" +
                 sema.functions[s.fn_index].source_name + "': " + s.reason;
-    out.error_file = s.loc.file_id < parsed.mod.source_files.size() ? parsed.mod.source_files[s.loc.file_id] : opts.source_name;
+    out.error_file = s.loc.file_id < mod.source_files.size() ? mod.source_files[s.loc.file_id] : opts.source_name;
     out.error_line = s.loc.line;
     out.error_col = s.loc.col;
     return out;
@@ -550,7 +602,15 @@ compile_output compile_source(const std::string &source, const compile_options &
   }
 
   auto res = emit_llvm_taobj(sema, opts, m);
+  if (!res.ok()) return res;
   if (opts.emit_mir) res.mir_text = mir::print_module(sema, m);
+  if (opts.emit_module_hir) {
+    res.module_hir = write_module_hir(mod, sema.top_if_choices, config);
+    if (res.module_hir.empty()) {
+      res.error = "internal error: the top-level 'const if' choices do not match the module";
+      return res;
+    }
+  }
   res.selection_report = std::move(sema.selection_report);
   return res;
 }

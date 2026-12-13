@@ -342,6 +342,8 @@ struct sem_static_var {
   bool is_mut = false;
   bool zero_init = false;
   sem_const_elem init;
+  bool is_module_level = false; // a static of a module, not of a function
+  bool is_extern = false;       // a static of an imported module: its storage is that module's
 };
 
 struct call_arg_source {
@@ -511,6 +513,8 @@ struct sema_result {
   std::vector<sem_import_req> import_reqs;
   std::vector<compiled_import> library_imports;
   std::vector<std::string> selection_report;
+  // The branch each top-level `const if` of the module took, in the order they were evaluated.
+  std::vector<bool> top_if_choices;
   std::string alloc_fn_sym;
   std::string free_fn_sym;
   uint32_t alloc_ret_tid = 0;
@@ -529,6 +533,7 @@ struct sema_result {
 struct resolved_source_module {
   std::string mod_name;
   module_ast ast;
+  bool bound = false; // read from its HIR: its `impl` blocks are already bound
 };
 
 struct sema_context {

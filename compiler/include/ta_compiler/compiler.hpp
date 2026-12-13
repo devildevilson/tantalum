@@ -23,6 +23,7 @@ struct imported_module_input {
   std::string mod_name;        // e.g. "helpers"
   std::string source;          // .ta source code
   std::string path;            // where it was read from, for diagnostics (may be empty)
+  std::vector<uint8_t> hir;    // the module's prepared HIR (.tamod) instead of its source
 };
 
 struct compile_options {
@@ -49,6 +50,13 @@ struct compile_options {
   std::vector<std::pair<std::string, std::string>> extra_sources;
   bool emit_exe_entry = false; // check the entry function and emit the private executable adapter
   std::string exe_entry = "main";
+  // Fill `compile_output::module_hir` with the module's HIR, for its clients to compile against.
+  bool emit_module_hir = false;
+  // The module is code of one link unit, not a library: no export block or contract of it is
+  // emitted, and only the definitions `keep_symbols` need are (the symbols its clients there
+  // leave undefined; others are ignored). Used with `compile_module_hir`.
+  bool local_unit = false;
+  std::vector<std::string> keep_symbols;
 };
 
 struct compiled_test_entry {
@@ -91,6 +99,7 @@ struct compile_output {
   // compile time.
   std::vector<std::string> selection_report;
   std::vector<compiled_test_entry> tests;
+  std::vector<uint8_t> module_hir; // `compile_options::emit_module_hir`: the .tamod bytes
   std::string error;
   std::string error_file;
   uint32_t error_line = 0;
@@ -100,6 +109,10 @@ struct compile_output {
 };
 
 compile_output compile_source(const std::string &source, const compile_options &opts);
+
+// Compiles a module from its HIR (a .tamod), prepared by a compilation with `emit_module_hir`
+// for the same compiler, target and `ta::build` configuration.
+compile_output compile_module_hir(const std::vector<uint8_t> &hir, const compile_options &opts);
 
 } // namespace ta_comp
 

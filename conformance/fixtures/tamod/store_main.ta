@@ -1,0 +1,14 @@
+// SPDX-FileCopyrightText: 2026 Tantalum Project Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+import demo/store::v1 as s
+import demo/store::t as t
+import mod demo/user
+
+fn main(args : view(view(u8))) : variant(i32, error) {
+  a := s::next()
+  b := t::peek(i32)
+  c := user::poke()
+  d := s::next()
+  return a + b + c + d
+}

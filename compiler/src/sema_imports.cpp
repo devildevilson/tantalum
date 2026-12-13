@@ -263,6 +263,7 @@ bool analyzer::load_source_names(const resolved_source_module &found, const std:
   std::vector<const error_decl *> m_errors;
   std::vector<const enum_decl *> m_enums;
   std::vector<const const_decl *> m_consts;
+  std::vector<const static_decl *> m_statics;
   std::vector<const interface_decl *> m_interfaces;
   std::vector<const class_decl *> m_classes;
   std::vector<const impl_decl *> m_impls;
@@ -274,6 +275,7 @@ bool analyzer::load_source_names(const resolved_source_module &found, const std:
     for (const auto &x : m.errors) m_errors.push_back(&x);
     for (const auto &x : m.enums) m_enums.push_back(&x);
     for (const auto &x : m.consts) m_consts.push_back(&x);
+    for (const auto &x : m.statics) m_statics.push_back(&x);
     for (const auto &x : m.interfaces) m_interfaces.push_back(&x);
     for (const auto &x : m.classes) m_classes.push_back(&x);
     for (const auto &x : m.impls) m_impls.push_back(&x);
@@ -657,6 +659,20 @@ bool analyzer::load_source_names(const resolved_source_module &found, const std:
         compute_struct_layout(res_.types[tid]);
       }
     }
+  }
+
+  // Its statics: a body of the module compiled here (a template instance) uses the module's one
+  // storage, which the module's own code defines.
+  for (const auto *sp : m_statics) {
+    src_scope_guard g_static(*this, scope);
+    const std::string qname = sp->ns_prefix.empty() ? sp->name : sp->ns_prefix + "::" + sp->name;
+    const std::string gsym = "__ta_stat_" + sanitize_sym(mast.module_name) + "__" + sanitize_sym(qname);
+    if (!register_single_static(inst.prefix + qname, gsym, "", "", sp->is_mut, sp->type.get(), sp->init.get(),
+                                sp->loc)) {
+      return false;
+    }
+    res_.static_vars.back().is_module_level = true;
+    res_.static_vars.back().is_extern = true;
   }
 
   // Helper to register external function / method from imported source module

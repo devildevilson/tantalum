@@ -456,6 +456,22 @@ if(TA_BUILD_TOOLS)
           "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/regressions"
       )
 
+      # A module's HIR (.tamod) between independent compilations
+      add_executable(test_tamod_hir
+        test_tamod_hir.cpp
+      )
+      target_include_directories(test_tamod_hir PRIVATE "${PROJECT_SOURCE_DIR}/compiler/src")
+      target_link_libraries(test_tamod_hir PRIVATE ta_compiler ta_runtime)
+      target_compile_features(test_tamod_hir PRIVATE cxx_std_20)
+      target_compile_options(test_tamod_hir PRIVATE -Wall -Wextra -Wpedantic -Werror)
+
+      add_test(
+        NAME conformance_tamod_hir
+        COMMAND test_tamod_hir
+          "${CMAKE_CURRENT_SOURCE_DIR}/fixtures"
+          "${PROJECT_SOURCE_DIR}/stdlib"
+      )
+
       # MIR lowering: golden printouts and the validator over the fixture corpus
       add_executable(test_mir
         test_mir.cpp
@@ -538,6 +554,10 @@ if(TA_BUILD_TOOLS AND TA_BUILD_COMPILER)
         "-DTA=$<TARGET_FILE:ta>" "-DSRC=${CMAKE_SOURCE_DIR}" "-DDYNAMIC=${tamod_dynamic}"
         "-DWORK=${CMAKE_CURRENT_BINARY_DIR}/tamod_select"
         -P "${CMAKE_CURRENT_SOURCE_DIR}/test_tamod_select.cmake")
+    add_test(NAME conformance_tamod_unit COMMAND "${CMAKE_COMMAND}"
+        "-DTA=$<TARGET_FILE:ta>" "-DSRC=${CMAKE_SOURCE_DIR}" "-DDYNAMIC=${tamod_dynamic}" "-DNM=${CMAKE_NM}"
+        "-DWORK=${CMAKE_CURRENT_BINARY_DIR}/tamod_unit"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/test_tamod_unit.cmake")
 endif()
 
 if(TA_BUILD_TOOLS AND TA_BUILD_COMPILER AND TARGET ta_boot)

@@ -4,6 +4,7 @@
  */
 
 #include "ta/format_v0.h"
+#include "ta_elf_symbols.hpp"
 #include "ta_linker.hpp"
 #include "ta_startup.hpp"
 #include "ta_packer.hpp"
@@ -213,9 +214,10 @@ void print_usage() {
         << "                 [--triplet <triplet>] [--set <name=value>]...\n"
         << "                 Long options: --profile <name>, --jobs <count>\n"
         << "  ta compile     [--exe [--entry <function>]] <in.ta> -o <out.taobj> [--emit-exp <blk>=<out.taexp>]...\n"
-        << "                 [--import-exp <lib>::<blk>=<file.taexp>]... [--import-mod <mod>=<file.ta>]...\n"
+        << "                 [--import-exp <lib>::<blk>=<file.taexp>]... [--import-mod <mod>=<file.ta|file.tamod>]...\n"
         << "                 [-I <dir>]... [--dep <lib_id>]... [--emit-llvm] [--emit-mir] [--target <triplet>]\n"
-        << "                 [--emit-import-map <file>] [--emit-selection <file>]\n"
+        << "                 [--emit-import-map <file>] [--emit-selection <file>] [--emit-mod <out.tamod>]\n"
+        << "  ta compile     <in.tamod> -o <out.taobj> [--for <client.taobj>]...  (a module from its HIR)\n"
         << "  ta test        <in.ta> [-I <dir>]... [--import-mod <mod>=<file.ta>]...\n"
         << "  ta run         <local.tadyn> <export-block> <function> <i32>  (child process, abi(C) i32 -> i32)\n"
         << "  ta inspect     <taexe | file.taexp | file.taobj | file.talib | file.tadyn | file.tatrust | file.tapkg>\n"
@@ -1458,8 +1460,10 @@ int cmd_compile(int argc, char **argv) {
     std::string out_path;
     std::string import_map;
     std::string selection_path;
+    std::string module_hir_path;
     ta_comp::compile_options opts;
     std::vector<std::pair<std::string, std::string>> emit_exps; // (block_name, out_path)
+    auto is_tamod = [](std::string_view path) { return path.ends_with(".tamod"); };
 
     for (int i = 2; i < argc; ++i) {
         std::string_view arg = argv[i];
@@ -1483,6 +1487,22 @@ int cmd_compile(int argc, char **argv) {
         else if (arg == "--emit-selection" && i + 1 < argc) {
             selection_path = argv[++i];
             opts.selection_report = true;
+        }
+        else if (arg == "--emit-mod" && i + 1 < argc) {
+            module_hir_path = argv[++i];
+            opts.emit_module_hir = true;
+        }
+        else if (arg == "--for" && i + 1 < argc) {
+            // The module is code of the link unit of this client: keep what the client leaves undefined.
+            const std::string client = argv[++i];
+            std::vector<uint8_t> raw;
+            std::vector<std::string> defined;
+            if (!read_file_bytes(client, raw) ||
+                !ta_tools::elf_global_symbols(raw, defined, opts.keep_symbols)) {
+                std::cerr << "error: cannot read the symbols of --for object: " << client << "\n";
+                return 1;
+            }
+            opts.local_unit = true;
         }
         else if (arg == "--emit-exp" && i + 1 < argc) {
             std::string spec = argv[++i];
@@ -1528,8 +1548,12 @@ int cmd_compile(int argc, char **argv) {
                 std::cerr << "error: cannot read --import-mod file: " << fpath << "\n";
                 return 1;
             }
+            if (is_tamod(fpath)) {
+                opts.source_modules.push_back({std::move(mname), {}, fpath, std::move(raw)});
+                continue;
+            }
             std::string msrc(reinterpret_cast<const char *>(raw.data()), raw.size());
-            opts.source_modules.push_back({std::move(mname), std::move(msrc), fpath});
+            opts.source_modules.push_back({std::move(mname), std::move(msrc), fpath, {}});
         }
         else if (!arg.starts_with("-")) in_paths.emplace_back(arg);
         else {
@@ -1560,9 +1584,18 @@ int cmd_compile(int argc, char **argv) {
     }
 
     opts.source_name = in_path;
-    auto res = ta_comp::compile_source(src, opts);
+    if (is_tamod(in_path) && in_paths.size() > 1) {
+        std::cerr << "error: a module from its HIR (.tamod) is compiled alone\n";
+        return 1;
+    }
+    auto res = is_tamod(in_path) ? ta_comp::compile_module_hir(src_bytes, opts) : ta_comp::compile_source(src, opts);
     if (!res.ok()) {
         std::cerr << (res.error_file.empty() ? in_path : res.error_file) << ":" << res.error << "\n";
+        return 1;
+    }
+    if (!module_hir_path.empty() &&
+        !write_file_bytes(module_hir_path, res.module_hir.data(), res.module_hir.size())) {
+        std::cerr << "error: cannot write .tamod: " << module_hir_path << "\n";
         return 1;
     }
     if (opts.emit_mir) {
@@ -1668,9 +1701,13 @@ int cmd_test(int argc, char **argv) {
                 std::cerr << "error: cannot read --import-mod file\n";
                 return 1;
             }
-            opts.source_modules.push_back({spec.substr(0, eq),
-                                           std::string(reinterpret_cast<const char *>(raw.data()), raw.size()),
-                                           spec.substr(eq + 1)});
+            if (spec.ends_with(".tamod")) {
+                opts.source_modules.push_back({spec.substr(0, eq), {}, spec.substr(eq + 1), std::move(raw)});
+            } else {
+                opts.source_modules.push_back({spec.substr(0, eq),
+                                               std::string(reinterpret_cast<const char *>(raw.data()), raw.size()),
+                                               spec.substr(eq + 1), {}});
+            }
         }
         else if (!arg.starts_with("-")) in_paths.emplace_back(arg);
         else {

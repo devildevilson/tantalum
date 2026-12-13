@@ -1,0 +1,24 @@
+// SPDX-FileCopyrightText: 2026 Tantalum Project Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+// A static of a module used directly by its template: every client's instance must reach the
+// module's one storage, while a provider of the binary block keeps its own.
+module demo/store
+
+static hits : mut i32 = 0
+
+fn bump() : i32 {
+  hits += 1
+  return hits
+}
+
+export v1 {
+  fn next() : i32 { return bump() }
+}
+
+namespace t {
+  fn peek(T : type) : i32 {
+    hits += 10
+    return hits
+  }
+}

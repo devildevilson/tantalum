@@ -1,0 +1,12 @@
+// SPDX-FileCopyrightText: 2026 Tantalum Project Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+// A client compiled on its own, with its own instance of the template. As a library it exports
+// poke and nothing of demo/store.
+module demo/user
+
+import demo/store::t as t
+
+export v1 {
+  fn poke() : i32 { return t::peek(i32) }
+}
