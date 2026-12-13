@@ -8,6 +8,9 @@ import mod helpers as h
 
 // Extend an imported library class locally in this module's visibility scope!
 impl svc::point {
+  fn manhattan() : i32
+}
+impl svc::point {
   fn manhattan() : i32 {
     return this.x + this.y
   }

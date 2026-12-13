@@ -48,6 +48,9 @@ import std/fmt::v1 as fmt
 enum level { low, high }
 enum flags mode : u8 { read, write }
 impl flags(mode) {
+  fn format(w : ref mut fmt::writer, sp : fmt::spec) : error
+}
+impl flags(mode) {
   // in place of the names of the flags: the bits
   fn format(w : ref mut fmt::writer, sp : fmt::spec) : error {
     fmt::value(w, u8(this), sp) or return
@@ -89,11 +92,12 @@ test "fmt from another module" {
 error no_room
 error oops
 test "errors of the modules of one library" {
-  assert(aux::get() != oops && ta::error_owner(aux::get()) == "t/aux" && ta::error_str(aux::get()) == "oops")
-  assert(ta::error_owner(oops) == "app")
+  assert(aux::get() != oops && ta::error_module(aux::get()) == "t/aux" && ta::error_str(aux::get()) == "oops")
+  assert(ta::error_module(oops) == "app")
+  assert(ta::error_owner(oops) == ta::error_owner(aux::get()))
   assert(no_room != fmt::no_room)
-  assert(ta::error_str(fmt::no_room) == "no_room" && ta::error_owner(fmt::no_room) == "std/fmt")
-  assert(ta::error_str(no_room) == "no_room" && ta::error_owner(no_room) == "app")
+  assert(ta::error_str(fmt::no_room) == "no_room" && ta::error_module(fmt::no_room) == "std/fmt")
+  assert(ta::error_str(no_room) == "no_room" && ta::error_module(no_room) == "app")
   b : mut array(u8, 2) = {}
   r := fmt::to(b.view_mut(), "abc")
   match r {

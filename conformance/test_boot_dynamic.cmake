@@ -28,10 +28,16 @@ endforeach()
 run("${TA}" compile "${fix}/counter.ta" -o counter.taobj --emit-exp v1=counter.taexp -O2)
 set(counter --in counter.taobj --export-exp counter.taexp --id org.ta.counter --out counter.tadyn)
 run("${TA}" link ${counter} --sec publisher.tasec)
+set(counter_id org.ta.counter)
 foreach(branch left right)
     configure_file("${fix}/branch.ta.in" "${WORK}/${branch}.ta" @ONLY)
     run("${TA}" compile "${branch}.ta" -o "${branch}.taobj" --emit-exp "v1=${branch}.taexp"
         --import-exp counter::v1=counter.taexp -O2)
+    execute_process(COMMAND "${TA}" inspect "${WORK}/${branch}.taexp"
+                    OUTPUT_VARIABLE contract COMMAND_ERROR_IS_FATAL ANY)
+    if(NOT contract MATCHES "pub_errors=0")
+        message(FATAL_ERROR "importing counter re-exported its errors in ${branch}")
+    endif()
     set(${branch} --in "${branch}.taobj" --out "${branch}.tadyn" --id "org.ta.${branch}"
         --export-exp "${branch}.taexp" --root publisher.takey --sec publisher.tasec)
 endforeach()
@@ -76,7 +82,7 @@ module left
 import counter::v1 as c
 export v1 {
     fn forward() : i32 {
-        if ta::error_owner(c::exhausted) != "counter" { return 91 }
+        if ta::error_owner(c::exhausted) != "org.ta.counter" || ta::error_module(c::exhausted) != "counter" { return 91 }
         return 0
     }
 }
@@ -127,6 +133,10 @@ kind = exe
 sources = [main.ta]
 deps = [{name = left, link = dynamic}, {name = right, link = dynamic}]
 ]=])
+set(counter_id counter)
+foreach(branch left right)
+    configure_file("${fix}/branch.ta.in" "${WORK}/${branch}.ta" @ONLY)
+endforeach()
 run("${TA}" build app --out built -j4)
 execute_process(COMMAND "${WORK}/built/demo/bin/linux-x86_64-v1/app" RESULT_VARIABLE result)
 if(NOT result STREQUAL "12")

@@ -247,7 +247,7 @@ void test_multifile_forward_decl(const std::string &ta_bin) {
   write_text_file(
       b,
       "module split_mod\n"
-      "fn add_pair(x : i32, y : i32) : i32 { return x + y }\n");
+      "impl { fn add_pair(x : i32, y : i32) : i32 { return x + y } }\n");
 
   std::string cmd = "\"" + ta_bin + "\" test -O2 \"" + a.string() + "\" \"" + b.string() + "\"";
   CHECK_EQ(std::system(cmd.c_str()), 0);

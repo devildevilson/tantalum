@@ -10,8 +10,8 @@ namespace ta_tools {
 
 // Assembled by ta link. The linker appends the read-only error tables: the message for an error
 // out of `main`, and the path and owner `ta::error_str` / `ta::error_owner` give. Each object
-// that uses those built-ins holds a `{registry, error_str, error_owner}` hook triple; the linker
-// gathers them into the `ta_rt_hooks` section, and `_start` fills every triple before `main`.
+// that uses those built-ins holds a `{registry, error_str, error_owner, error_module}` hook record; the linker
+// gathers them into the `ta_rt_hooks` section, and `_start` fills every record before `main`.
 inline constexpr char exe_start_asm[] = R"asm(
 .set SYS_write, 1
 .set SYS_mmap, 9
@@ -38,6 +38,16 @@ _start:
 .Lfill_hooks:
     cmpq %rcx, %rax
     jae .Lhooks_done
+    cmpq $4, (%rax)
+    jne .Llegacy_hooks
+    leaq .Lerror_module(%rip), %r8
+    movq %r8, 24(%rax)
+    movq %rdx, (%rax)
+    movq %rsi, 8(%rax)
+    movq %rdi, 16(%rax)
+    addq $32, %rax
+    jmp .Lfill_hooks
+.Llegacy_hooks:
     movq %rdx, (%rax)
     movq %rsi, 8(%rax)
     movq %rdi, 16(%rax)
@@ -161,6 +171,9 @@ _start:
 # and for an id that no linked object declares.
 .Lerror_str:
     leaq .Lerror_paths(%rip), %rax
+    jmp .Lerror_view
+.Lerror_module:
+    leaq .Lerror_modules(%rip), %rax
     jmp .Lerror_view
 .Lerror_owner:
     leaq .Lerror_owners(%rip), %rax

@@ -8,7 +8,7 @@ export v1 {
     fn forward() : i32 {
         e : error = c::failure()
         if e != c::exhausted { return 90 }
-        if ta::error_owner(e) != "counter" || ta::error_str(e) != "exhausted" { return 91 }
+        if ta::error_owner(e) != "@counter_id@" || ta::error_module(e) != "counter" || ta::error_str(e) != "exhausted" { return 91 }
         return c::tick()
     }
 }

@@ -284,6 +284,7 @@ struct OwnedLinkIdReq {
     std::string target_sym;
     uint64_t    target_offset = 0;
     uint8_t     is_domain_count = 0;
+    std::string declaring_module{};
 };
 
 /* Canonical TAEX contract embedded as .ta.contract.<module>:<block> (covered by payload_hash). */
@@ -307,6 +308,13 @@ struct LoadedObj {
     std::vector<OwnedLinkIdReq>  link_ids;
     std::vector<std::string>     dep_libs;
     std::vector<OwnedContract>   contracts;
+    std::string error_module(const std::string &path) const {
+        for (const auto &r : link_ids) {
+            if (r.domain_key == "__ta_err_own" && r.entity_key == path && !r.declaring_module.empty())
+                return r.declaring_module;
+        }
+        return module;
+    }
 };
 
 /* Parses every .ta.contract.* section of an already verified ET_REL image. Each must be a valid
@@ -420,6 +428,19 @@ bool load_and_verify_obj(const std::string &path,
             l.is_domain_count
         });
     }
+    // An archive's id names the library, while its individual errors retain their module.
+    for (auto &r : out.link_ids) {
+        if (r.domain_key != "__ta_err_packed_own" && r.domain_key != "__ta_err_packed_int") continue;
+        auto space = r.entity_key.find(' ');
+        if (out.kind != TA_OBJ_KIND_TALIB || space == std::string::npos || !space || space + 1 == r.entity_key.size()) {
+            ta_obj_verify_result_free(&vres);
+            std::cerr << "error: invalid archived error declaration\n";
+            return false;
+        }
+        r.declaring_module = r.entity_key.substr(0, space);
+        r.entity_key.erase(0, space + 1);
+        r.domain_key = r.domain_key == "__ta_err_packed_own" ? "__ta_err_own" : "__ta_err_int";
+    }
     for (uint32_t i = 0; i < vres.meta.header.dep_lib_count; ++i) {
         out.dep_libs.push_back(pool_str(vres.meta.strings, vres.meta.dep_lib_strs[i]));
     }
@@ -434,11 +455,12 @@ bool write_exe_start(const fs::path &path, const std::vector<OwnedLinkIdReq> &er
     out << exe_start_asm
         << ".set .Lerror_status, " << TA_EXE_ERROR_STATUS << '\n'
         << ".set .Lerror_count, " << errors.size() << '\n';
-    // Three tables indexed by the error id; entry 0 is for an id nothing declares.
+    // Four tables indexed by the error id; entry 0 is for an id nothing declares.
     std::vector<std::string> messages{"error: unknown program error\n"};
-    std::vector<std::string> paths{""};
+    std::vector<std::string> paths{""}, modules{""};
     for (size_t i = 0; i < errors.size(); ++i) {
-        messages.push_back("error: " + errors[i].entity_key + " (" + owners[i] + ")\n");
+        modules.push_back(errors[i].declaring_module);
+        messages.push_back("error: " + errors[i].entity_key + " (" + modules.back() + ")\n");
         paths.push_back(errors[i].entity_key);
     }
     std::vector<std::string> owner_names{""};
@@ -458,6 +480,7 @@ bool write_exe_start(const fs::path &path, const std::vector<OwnedLinkIdReq> &er
     table(".Lerrors", messages);
     table(".Lerror_paths", paths);
     table(".Lerror_owners", owner_names);
+    table(".Lerror_modules", modules);
     out.close();
     return static_cast<bool>(out);
 }
@@ -479,17 +502,20 @@ bool split_error_key(const std::string &key, std::string &scope, std::string &pa
 /* The error ids of an executable, 1.. in order of first use. An error is one per module declaring
  * it and its path there: the declaring object, the objects importing that module from its source
  * and those importing its library through a .taexp (by the provider bound to their alias) name
- * the same one. Its owner is the declaring module. */
+ * the same one. A packed module retains the archive id as owner. */
 bool assign_executable_errors(std::vector<LoadedObj> &objects,
                               const std::function<const LoadedObj *(const LoadedObj &, const std::string &)> &provider_of,
                               const std::function<bool(const LoadedObj &, const std::string &)> &is_dynamic,
                               std::vector<OwnedLinkIdReq> &errors, std::vector<std::string> &owners) {
     std::map<std::pair<std::string, std::string>, uint32_t> ids; // (module, path) -> id
+    std::map<std::string, std::string> owner_of;
     std::map<std::pair<std::string, std::string>, bool> declared; // (module, path) -> exported
     for (const auto &object : objects) {
         for (const auto &request : object.link_ids) {
             if (request.domain_key == "__ta_err_own" || request.domain_key == "__ta_err_int") {
-                declared[{object.module, request.entity_key}] = request.domain_key == "__ta_err_own";
+                const auto &mod = request.declaring_module.empty() ? object.module : request.declaring_module;
+                owner_of[mod] = object.module;
+                declared[{mod, request.entity_key}] = request.domain_key == "__ta_err_own";
             }
         }
     }
@@ -502,7 +528,8 @@ bool assign_executable_errors(std::vector<LoadedObj> &objects,
                 return false;
             }
             ++object_slots;
-            std::string module = object.module, path = request.entity_key;
+            std::string module = request.declaring_module.empty() ? object.module : request.declaring_module;
+            std::string path = request.entity_key;
             if (request.domain_key == "__ta_err_src_own" || request.domain_key == "__ta_err_src_int") {
                 if (!split_error_key(request.entity_key, module, path)) {
                     std::cerr << "error: invalid error reference in '" << object.id << "'\n";
@@ -527,7 +554,7 @@ bool assign_executable_errors(std::vector<LoadedObj> &objects,
                               << object.id << "'\n";
                     return false;
                 }
-                module = provider->module;
+                module = provider->error_module(path);
                 auto dit = declared.find({module, path});
                 if (dit == declared.end() || !dit->second) {
                     std::cerr << "error: provider '" << provider->id << "' bound to '" << object.id << ":" << alias
@@ -546,8 +573,9 @@ bool assign_executable_errors(std::vector<LoadedObj> &objects,
             if (fresh) {
                 OwnedLinkIdReq named = request;
                 named.entity_key = path;
+                named.declaring_module = module;
                 errors.push_back(std::move(named));
-                owners.push_back(module);
+                owners.push_back(owner_of.at(module));
             }
         }
         uint64_t address = 0, size = 0;
@@ -909,6 +937,11 @@ int cmd_lib_pack(int argc, char **argv) {
                 return 1;
             }
             all_link_ids.push_back(l);
+            if (l.domain_key == "__ta_err_own" || l.domain_key == "__ta_err_int") {
+                auto &packed = all_link_ids.back();
+                packed.domain_key = l.domain_key == "__ta_err_own" ? "__ta_err_packed_own" : "__ta_err_packed_int";
+                packed.entity_key = (l.declaring_module.empty() ? o.module : l.declaring_module) + " " + l.entity_key;
+            }
             keep_syms.insert(l.target_sym);
         }
         for (const auto &d : o.dep_libs) all_deps.insert(d);
@@ -1533,7 +1566,12 @@ int cmd_link(int argc, char **argv) {
         return !executable && (!export_from_ids.empty() ? export_from_ids.contains(o.id) : !provider_obj_ids.contains(o.id));
     };
     std::map<std::string, bool> exporting_modules; // module -> its exports form the block
-    for (const auto &o : objs) exporting_modules[o.module] = exporting_modules[o.module] || contributes(o);
+    for (const auto &o : objs) {
+        if (!contributes(o)) continue;
+        exporting_modules[o.module] = true;
+        for (const auto &r : o.link_ids)
+            if (!r.declaring_module.empty()) exporting_modules[r.declaring_module] = true;
+    }
     std::map<std::string, std::string> public_error_module; // a public error path -> its module
 
     /* Prepare rewritten scratch objects: rebind service imports & unique link-id targets */
@@ -1687,9 +1725,9 @@ int cmd_link(int argc, char **argv) {
                 // In a .tadyn an error of a module whose exports make up the export block and
                 // that it exports is public: keyed by the block and its path, which importers of
                 // the library name too. Every other error is the image's own, keyed by its
-                // module and path. Either way its owner is the declaring module.
+                // module and path. The owning library is identified by the image manifest.
                 if (!executable || (boot && l.domain_key == "__ta_err_lib")) {
-                    std::string module = o.module, path = l.entity_key;
+                    std::string module = l.declaring_module.empty() ? o.module : l.declaring_module, path = l.entity_key;
                     bool exported = l.domain_key == "__ta_err_own";
                     if (l.domain_key != "__ta_err_own" && l.domain_key != "__ta_err_int") {
                         std::string scope;
@@ -1719,7 +1757,7 @@ int cmd_link(int argc, char **argv) {
                                           << o.id << "'\n";
                                 return 1;
                             }
-                            module = provider->module;
+                            module = provider->error_module(path);
                         }
                     }
                     const bool is_public = exported && exporting_modules[module];
@@ -1792,7 +1830,7 @@ int cmd_link(int argc, char **argv) {
     std::vector<uint8_t> boot_errors;
     if (boot) {
         for (size_t i = 0; i < executable_errors.size(); ++i)
-            startup.errors.emplace_back(executable_error_owners[i], executable_errors[i].entity_key);
+            startup.errors.push_back({executable_error_owners[i], executable_errors[i].declaring_module, executable_errors[i].entity_key});
         if (!program_errors(nullptr, boot_errors)) {
             std::cerr << "error: cannot encode startup errors\n";
             return 1;

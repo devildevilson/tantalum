@@ -276,7 +276,7 @@ test "checked byte-buffer placement: ta::construct, ta::destroy, ta::view_as*" {
 
   // Fallible ctor via ta::construct returns error
   gbuf := buf.slice(usize(4), usize(5))
-  e_fail := ta::construct(guarded_byte, gbuf, guarded_byte{-5})
+  e_fail := ta::construct(guarded_byte, gbuf, {x := -5})
   assert(e_fail == bad_init)
 
   e_ok := ta::construct(guarded_byte, gbuf, guarded_byte{200})

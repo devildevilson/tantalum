@@ -1099,6 +1099,7 @@ bool analyzer::register_special_class_op(const fn_decl &f, sem_fn &sf, const std
     ci.is_deleted = f.is_deleted;
     for (const auto &p : sf.params) {
       if (p.is_this) continue;
+      ci.param_names.push_back(p.name);
       ci.param_types.push_back(p.type_id);
       ci.param_is_mut.push_back(p.is_mut);
       ci.param_is_copy.push_back(p.is_copy);
@@ -1129,6 +1130,11 @@ bool analyzer::register_special_class_op(const fn_decl &f, sem_fn &sf, const std
         ct.default_ctor_symbol = sf.elf_symbol;
         ct.default_ctor_returns_error = ci.returns_error;
       }
+    }
+    if (!ci.param_types.empty() && ci.param_types.size() == ct.fields.size() &&
+        std::equal(ci.param_types.begin(), ci.param_types.end(), ct.fields.begin(),
+                   [](uint32_t ty, const sem_field &f) { return ty == f.type_id; })) {
+      ct.fields_ctor_replaced = true;
     }
     ct.ctors.push_back(std::move(ci));
     if (!f.is_deleted) {

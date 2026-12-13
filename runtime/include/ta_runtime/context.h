@@ -31,6 +31,7 @@ typedef struct {
     const char *key;
     const char *owner;
     const char *path;
+    const char *module;
 } ta_static_error_t;
 
 /* Already mapped executable. Slot and hook ranges are disjoint whole pages.

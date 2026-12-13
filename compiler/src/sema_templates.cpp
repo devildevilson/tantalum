@@ -941,10 +941,16 @@ bool analyzer::eval_ct_expr(const expr *e, ct_env &env, ct_eval_val &out) {
         return false;
       }
       const std::string &cn = e->lhs->text;
-      if (cn == "ta::sizeof" || cn == "ta::alignof") {
+      if (cn == "ta::sizeof" || cn == "ta::alignof" || cn == "ta::lenof") {
         if (e->elems.size() != 1) { fail(e->loc, cn + " expects 1 arg"); return false; }
         ct_eval_val av;
         if (!eval_ct_expr(e->elems[0].get(), env, av)) return false;
+        if (cn == "ta::lenof") {
+          int64_t count = 0;
+          if (!field_count(av.type_id, e->loc, count)) return false;
+          out = {ct_eval_val::kind_t::int_v, tid_usize_, false, count, 0.0, ""};
+          return true;
+        }
         uint64_t sz = (cn == "ta::sizeof") ? res_.types[av.type_id].size : res_.types[av.type_id].align;
         out = {ct_eval_val::kind_t::int_v, tid_usize_, false, static_cast<int64_t>(sz), 0.0, ""};
         return true;

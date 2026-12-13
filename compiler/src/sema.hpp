@@ -67,6 +67,7 @@ struct sem_field {
 };
 
 struct sem_ctor_info {
+  std::vector<std::string> param_names;
   std::string elf_symbol;
   std::vector<uint32_t> param_types;
   std::vector<bool> param_is_mut;
@@ -111,6 +112,7 @@ struct sem_type {
   std::string dtor_symbol;            // class_t custom dtor ELF symbol
   bool dtor_returns_error = false;    // class_t custom dtor returns `error`
   std::vector<sem_ctor_info> ctors;   // class_t custom constructors
+  bool fields_ctor_replaced = false;
   bool default_ctor_deleted = false;
   bool default_ctor_defaulted = false;
   bool has_custom_default_ctor = false;
@@ -267,6 +269,7 @@ enum class expr_builtin_op {
   shared_strong_count,// s.strong_count()
   sizeof_op,
   alignof_op,
+  lenof_op,
   swap_op,
   class_to_tuple,
   link_id_slot,
@@ -282,6 +285,7 @@ enum class expr_builtin_op {
   view_as_mut_op,
   error_str_op,
   error_owner_op,
+  error_module_op,
   syscall_op          // ta::syscall(n, args...) -> i64 (unsafe, linux-x86_64)
 };
 
@@ -374,7 +378,7 @@ struct expr_info {
   bool is_all_fields_ctor = false; // builds class fields from field_arg_indices / defaults
   uint32_t ctor_class_tid = 0;
   std::vector<uint32_t> field_arg_indices; // per-field arg index into e->elems (UINT32_MAX = default)
-  bool is_const_field = false; // e.g. arr.len / tup.len / Ts.len
+  bool is_const_field = false; // e.g. arr.len / tup.len
   bool is_tuple_const_index = false; // e.g. tup[0] with compile-time constant index
   bool is_error_slot = false;  // global u32 error slot in .ta.error_slots
   bool is_fn_args_tuple = false; // built-in `args` tuple

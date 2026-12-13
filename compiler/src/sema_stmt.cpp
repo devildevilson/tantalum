@@ -216,6 +216,10 @@ bool analyzer::check_stmt(const stmt *s) {
           res_.types[expected].kind == sem_type_kind::class_t &&
           res_.types[ei.type_id].kind == sem_type_kind::tuple_t) {
         const auto &ct = res_.types[expected];
+        if (ct.fields_ctor_replaced) {
+          fail(s->loc, "tuple conversion would bypass the constructor of '" + ct.name + "'");
+          return false;
+        }
         const auto &tt = res_.types[ei.type_id];
         std::vector<uint32_t> fmap(ct.fields.size(), UINT32_MAX);
         if (tt.is_named_tuple) {
@@ -259,6 +263,8 @@ bool analyzer::check_stmt(const stmt *s) {
                          "' converting tuple to class '" + ct.name + "'");
             return false;
           }
+          if (fmap[fi] == UINT32_MAX && !ct.fields[fi].default_expr &&
+              !check_implicit_default(ct.fields[fi].type_id, s->loc)) return false;
         }
         if (!check_value_consumed(s->expr1.get(), ei.type_id)) return false;
         if (!check_fn_allows_drop_error(expected, s->loc)) return false;

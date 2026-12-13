@@ -273,7 +273,7 @@ test "ta:: namespace, ta::sizeof, ta::typeof, ta::tuple, and tuple indexing" {
   assert(pt.x == 10 && pt.y == 4.5)
   assert(pt.0 == 10 && pt.1 == 4.5)
   assert(pt[0] == 10 && pt[1] == 4.5)
-  assert(ta::tuple(point2d).len == usize(2))
+  assert(ta::lenof(ta::tuple(point2d)) == usize(2))
   assert(ta::sizeof(ta::tuple(point2d)[0]) == usize(4))
   assert(ta::sizeof(ta::tuple(point2d)[1]) == usize(8))
   assert(sum_field_sizes(point2d) == usize(12))

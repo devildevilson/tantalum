@@ -17,6 +17,7 @@ struct ta_error_registry_s {
     uint64_t        hash_seed;  /* per-registry random seed against collision DoS */
     char          **keys;       /* index (id - 1) -> heap-owned NUL-terminated canonical key */
     char          **paths;      /* index (id - 1) -> technical path (e.g. "abc::def::err1") */
+    char          **modules;
     char          **owners;     /* index (id - 1) -> technical owner library/module ID */
     uint32_t       *buckets;    /* open-addressing hash table storing error_id (0 = empty) */
     uint32_t        bucket_cap; /* always power of 2 (or 0 before first insert) */
@@ -70,10 +71,12 @@ void ta_error_registry_destroy(ta_error_registry_t *reg) {
         free(reg->keys[i]);
         free(reg->paths[i]);
         free(reg->owners[i]);
+        free(reg->modules[i]);
     }
     free(reg->keys);
     free(reg->paths);
     free(reg->owners);
+    free(reg->modules);
     free(reg->buckets);
     reg->keys = NULL;
     reg->paths = NULL;
@@ -100,6 +103,15 @@ ta_status_t ta_error_intern_with_meta(ta_error_registry_t *reg,
                                       const char *owner, size_t owner_len,
                                       const char *path, size_t path_len,
                                       uint32_t *out_error_id) {
+    return ta_error_intern_origin(reg, canonical_key, owner, owner_len, owner, owner_len,
+                                  path, path_len, out_error_id);
+}
+
+ta_status_t ta_error_intern_origin(ta_error_registry_t *reg, const char *canonical_key,
+                                   const char *owner, size_t owner_len,
+                                   const char *module, size_t module_len,
+                                   const char *path, size_t path_len,
+                                   uint32_t *out_error_id) {
     if (!reg || !canonical_key || !canonical_key[0] || !out_error_id) {
         return TA_ERR_INVALID_ARG;
     }
@@ -142,7 +154,9 @@ ta_status_t ta_error_intern_with_meta(ta_error_registry_t *reg,
         char **nkeys   = realloc(reg->keys,   (size_t)ncap * sizeof(char *));
         char **npaths  = realloc(reg->paths,  (size_t)ncap * sizeof(char *));
         char **nowners = realloc(reg->owners, (size_t)ncap * sizeof(char *));
-        if (!nkeys || !npaths || !nowners) {
+        char **nmodules = realloc(reg->modules, (size_t)ncap * sizeof(char *));
+        if (!nkeys || !npaths || !nowners || !nmodules) {
+            if (nmodules) reg->modules = nmodules;
             if (nkeys)   reg->keys = nkeys;
             if (npaths)  reg->paths = npaths;
             if (nowners) reg->owners = nowners;
@@ -152,6 +166,7 @@ ta_status_t ta_error_intern_with_meta(ta_error_registry_t *reg,
         reg->keys = nkeys;
         reg->paths = npaths;
         reg->owners = nowners;
+        reg->modules = nmodules;
         reg->cap = ncap;
     }
 
@@ -159,7 +174,9 @@ ta_status_t ta_error_intern_with_meta(ta_error_registry_t *reg,
     char *kcopy = dup_slice(canonical_key, klen);
     char *pcopy = dup_slice(path, path_len);
     char *ocopy = dup_slice(owner, owner_len);
-    if (!kcopy || !pcopy || !ocopy) {
+    char *mcopy = dup_slice(module, module_len);
+    if (!kcopy || !pcopy || !ocopy || !mcopy) {
+        free(mcopy);
         free(kcopy);
         free(pcopy);
         free(ocopy);
@@ -171,6 +188,7 @@ ta_status_t ta_error_intern_with_meta(ta_error_registry_t *reg,
     reg->keys[idx]   = kcopy;
     reg->paths[idx]  = pcopy;
     reg->owners[idx] = ocopy;
+    reg->modules[idx] = mcopy;
 
     uint32_t mask = reg->bucket_cap - 1u;
     uint32_t slot = (uint32_t)(h & (uint64_t)mask);
@@ -221,6 +239,14 @@ const char *ta_error_lookup_owner(ta_error_registry_t *reg, uint32_t error_id) {
     if (!reg || error_id == 0) return NULL;
     pthread_mutex_lock(&reg->mu);
     const char *res = (error_id <= reg->count) ? reg->owners[error_id - 1u] : NULL;
+    pthread_mutex_unlock(&reg->mu);
+    return res;
+}
+
+const char *ta_error_lookup_module(ta_error_registry_t *reg, uint32_t error_id) {
+    if (!reg || error_id == 0) return NULL;
+    pthread_mutex_lock(&reg->mu);
+    const char *res = (error_id <= reg->count) ? reg->modules[error_id - 1u] : NULL;
     pthread_mutex_unlock(&reg->mu);
     return res;
 }

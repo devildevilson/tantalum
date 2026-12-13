@@ -463,6 +463,7 @@ private:
   uint32_t intern_view_type(uint32_t elem_tid, bool is_mut);
   uint32_t intern_ref_type(uint32_t elem_tid, bool is_mut);
   uint32_t strip_ref(uint32_t tid) const;
+  bool field_count(uint32_t tid, source_loc loc, int64_t &count);
   uint32_t intern_array_type(uint32_t elem_tid, uint64_t len);
   uint32_t intern_unique_type(uint32_t elem_tid);
   uint32_t intern_shared_type(uint32_t elem_tid, source_loc loc);
@@ -608,9 +609,10 @@ private:
   static bool block_always_exits(const std::vector<stmt_ptr> &stmts);
   var_binding *lookup_var(const std::string &name);
   bool check_class_field_defaults(uint32_t tid);
-  int match_custom_ctor(const sem_type &ct, const std::vector<expr_ptr> &elems,
-                        std::vector<expr_info> &out_arg_infos);
-  bool check_class_construct(const expr *e, uint32_t class_tid, bool allow_custom_ctor, expr_info &ei);
+  int match_custom_ctor(const sem_type &ct, const expr *e, bool named,
+                        std::vector<uint32_t> &order, std::vector<expr_info> &out_arg_infos);
+  bool check_implicit_default(uint32_t tid, source_loc loc);
+  bool check_class_construct(const expr *e, uint32_t class_tid, expr_info &ei);
   void collect_free_idents_expr(const expr *e,
                                 std::set<std::string> &bound,
                                 std::vector<std::string> &out,

@@ -46,7 +46,7 @@ static int program_status(ta_context_t *ctx, uint32_t tag, uint32_t value) {
     if (tag) {
         ta_error_registry_t *reg = ta_context_errors(ctx);
         const char *path = ta_error_lookup_path(reg, value);
-        const char *owner = ta_error_lookup_owner(reg, value);
+        const char *owner = ta_error_lookup_module(reg, value);
         fprintf(stderr, "error: %s (%s)\n", path ? path : "unknown", owner ? owner : "unknown");
         return TA_EXE_ERROR_STATUS;
     }

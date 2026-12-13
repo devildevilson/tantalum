@@ -253,35 +253,68 @@ bool analyzer::check_class_field_defaults(uint32_t tid) {
 }
 
 
-// Matches a custom `ctor` overload on `ct` for `elems`, returning index or -1 if none matches.
-int analyzer::match_custom_ctor(const sem_type &ct, const std::vector<expr_ptr> &elems,
-                      std::vector<expr_info> &out_arg_infos) {
-  for (size_t ci_idx = 0; ci_idx < ct.ctors.size(); ++ci_idx) {
-    const auto &ci = ct.ctors[ci_idx];
-    if (ci.param_types.size() != elems.size()) continue;
-    // Probe arg types using candidate parameter types as hints
-    std::string saved_err = res_.error;
-    std::vector<expr_info> infos;
-    bool matched = true;
-    for (size_t i = 0; i < elems.size(); ++i) {
-      expr_info ai = check_expr(elems[i].get(), ci.param_types[i]);
-      if (!ok() || !types_assignable(ai.type_id, ci.param_types[i])) {
-        matched = false;
-        break;
+// Match in source order. order[parameter] is the argument supplying that parameter.
+int analyzer::match_custom_ctor(const sem_type &ct, const expr *e, bool named,
+                                std::vector<uint32_t> &order, std::vector<expr_info> &out_arg_infos) {
+  for (size_t k = 0; k < ct.ctors.size(); ++k) {
+    const auto &ci = ct.ctors[k];
+    if (ci.param_types.size() != e->elems.size()) continue;
+    order.assign(e->elems.size(), UINT32_MAX);
+    auto saved_scopes = scopes_;
+    const auto saved_err = res_.error;
+    out_arg_infos.clear();
+    for (uint32_t i = 0; i < e->elems.size(); ++i) {
+      size_t param = i;
+      if (named) {
+        auto it = std::find(ci.param_names.begin(), ci.param_names.end(), e->elem_names[i]);
+        if (it == ci.param_names.end()) break;
+        param = it - ci.param_names.begin();
+        if (order[param] != UINT32_MAX) break;
       }
-      infos.push_back(ai);
+      order[param] = i;
+      expr_info ai = check_expr(e->elems[i].get(), ci.param_types[param]);
+      if (!ok() || !types_assignable(ai.type_id, ci.param_types[param])) break;
+      out_arg_infos.push_back(ai);
     }
-    if (matched) {
-      out_arg_infos = std::move(infos);
-      return static_cast<int>(ci_idx);
-    }
+    if (out_arg_infos.size() == e->elems.size()) return static_cast<int>(k);
+    scopes_ = std::move(saved_scopes);
     res_.error = saved_err;
   }
+  order.clear();
   return -1;
 }
 
 
-bool analyzer::check_class_construct(const expr *e, uint32_t class_tid, bool allow_custom_ctor, expr_info &ei) {
+// A defaulted subobject has no expression at which to handle a constructor error.
+bool analyzer::check_implicit_default(uint32_t tid, source_loc loc) {
+  const auto &t = res_.types[tid];
+  if (!t.can_default_construct) {
+    fail(loc, "type '" + t.name + "' has no default constructor");
+    return false;
+  }
+  if (t.kind == sem_type_kind::array_t) {
+    return !t.array_len || check_implicit_default(t.elem_type_id, loc);
+  }
+  if (t.kind != sem_type_kind::class_t && t.kind != sem_type_kind::tuple_t) return true;
+  if (t.has_custom_default_ctor) {
+    if (t.default_ctor_returns_error) {
+      fail(loc, "fallible default constructor of '" + t.name + "' requires explicit error handling");
+      return false;
+    }
+    if (cur_fn_is_pure_ && !is_fn_symbol_pure(t.default_ctor_symbol)) {
+      fail(loc, "pure function cannot invoke non-pure default ctor of '" + t.name + "'");
+      return false;
+    }
+    return true;
+  }
+  for (const auto &field : t.fields) {
+    if (!field.default_expr && !check_implicit_default(field.type_id, loc)) return false;
+  }
+  return true;
+}
+
+
+bool analyzer::check_class_construct(const expr *e, uint32_t class_tid, expr_info &ei) {
   const auto &ct = res_.types[class_tid];
   bool has_named = false;
   bool has_positional = false;
@@ -318,11 +351,46 @@ bool analyzer::check_class_construct(const expr *e, uint32_t class_tid, bool all
       fail(e->loc, "class '" + ct.name + "' cannot be default-constructed (missing default initializer or non-defaultable field)");
       return false;
     }
+    if (!check_implicit_default(class_tid, e->loc)) return false;
     ei.type_id = class_tid;
     ei.is_all_fields_ctor = true;
     ei.ctor_class_tid = class_tid;
     ei.field_arg_indices.assign(ct.fields.size(), UINT32_MAX);
     return true;
+  }
+
+  // User overloads take precedence for both positional and named arguments.
+  if (!ct.ctors.empty()) {
+    std::vector<expr_info> arg_infos;
+    int ci_idx = match_custom_ctor(ct, e, has_named, ei.runtime_arg_indices, arg_infos);
+    if (ci_idx >= 0) {
+      const auto &ci = ct.ctors[static_cast<size_t>(ci_idx)];
+      if (ci.is_deleted) {
+        fail(e->loc, "matching constructor of class '" + ct.name + "' is deleted");
+        return false;
+      }
+      if (cur_fn_is_pure_ && !is_fn_symbol_pure(ci.elf_symbol)) {
+        fail(e->loc, "pure function cannot invoke non-pure ctor of '" + ct.name + "'");
+        return false;
+      }
+      for (size_t i = 0; i < e->elems.size(); ++i) {
+        uint32_t pt = ci.param_types[i];
+        const uint32_t ai = ei.runtime_arg_indices[i];
+        if (!prepare_assignment_coercion(e->elems[ai].get(), arg_infos[ai].type_id, pt)) return false;
+        ei.runtime_arg_is_mut.push_back(ci.param_is_mut[i]);
+      }
+      ei.is_ctor_call = true;
+      ei.ctor_class_tid = class_tid;
+      ei.ctor_returns_error = ci.returns_error;
+      ei.resolved_symbol = ci.elf_symbol;
+      ei.type_id = ci.returns_error ? intern_variant_type({class_tid, tid_err_}, e->loc) : class_tid;
+      return ok();
+    }
+  }
+
+  if (ct.fields_ctor_replaced) {
+    fail(e->loc, "no matching constructor for '" + ct.name + "': the field constructor was replaced");
+    return false;
   }
 
   // 2. Named tuple initialization `{b := 10, a := 3}`
@@ -360,6 +428,7 @@ bool analyzer::check_class_construct(const expr *e, uint32_t class_tid, bool all
                        "' of class '" + ct.name + "'");
           return false;
         }
+        if (!ct.fields[fi].default_expr && !check_implicit_default(ct.fields[fi].type_id, e->loc)) return false;
       }
     }
     ei.type_id = class_tid;
@@ -367,35 +436,6 @@ bool analyzer::check_class_construct(const expr *e, uint32_t class_tid, bool all
     ei.ctor_class_tid = class_tid;
     ei.field_arg_indices = std::move(f_args);
     return true;
-  }
-
-  // 3. Positional: first try matching a custom `ctor(...)` if direct initialization is allowed
-  if (allow_custom_ctor && !ct.ctors.empty()) {
-    std::vector<expr_info> arg_infos;
-    int ci_idx = match_custom_ctor(ct, e->elems, arg_infos);
-    if (ci_idx >= 0) {
-      const auto &ci = ct.ctors[static_cast<size_t>(ci_idx)];
-      if (ci.is_deleted) {
-        fail(e->loc, "matching constructor of class '" + ct.name + "' is deleted");
-        return false;
-      }
-      if (cur_fn_is_pure_ && !is_fn_symbol_pure(ci.elf_symbol)) {
-        fail(e->loc, "pure function cannot invoke non-pure ctor of '" + ct.name + "'");
-        return false;
-      }
-      for (size_t i = 0; i < e->elems.size(); ++i) {
-        uint32_t pt = ci.param_types[i];
-        if (!prepare_assignment_coercion(e->elems[i].get(), arg_infos[i].type_id, pt)) return false;
-        ei.runtime_arg_indices.push_back(static_cast<uint32_t>(i));
-        ei.runtime_arg_is_mut.push_back(false);
-      }
-      ei.is_ctor_call = true;
-      ei.ctor_class_tid = class_tid;
-      ei.ctor_returns_error = ci.returns_error;
-      ei.resolved_symbol = ci.elf_symbol;
-      ei.type_id = ci.returns_error ? intern_variant_type({class_tid, tid_err_}, e->loc) : class_tid;
-      return ok();
-    }
   }
 
   // 4. All-fields positional construction (trailing fields with defaults may be omitted)

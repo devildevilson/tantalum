@@ -39,6 +39,14 @@ ta_status_t ta_error_intern_with_meta(ta_error_registry_t *reg,
                                       const char *path, size_t path_len,
                                       uint32_t *out_error_id);
 
+ta_status_t ta_error_intern_origin(ta_error_registry_t *reg, const char *canonical_key,
+                                   const char *owner, size_t owner_len,
+                                   const char *module, size_t module_len,
+                                   const char *path, size_t path_len,
+                                   uint32_t *out_error_id);
+
+const char *ta_error_lookup_module(ta_error_registry_t *reg, uint32_t error_id);
+
 /*
  * Looks up the technical canonical key for an interned 32-bit error ID.
  * Returns NULL for 0 (no error) or unknown IDs.

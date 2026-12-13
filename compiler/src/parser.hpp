@@ -20,10 +20,8 @@ struct parse_result {
 
 parse_result parse_tokens(const std::vector<token> &tokens);
 
-// A function declared in an `export` block and defined outside of it is that export: its
-// definition takes the block and its `abi`, and a default value written only in the
-// declaration. Run on a whole module, after its files are merged.
-void bind_export_declarations(module_ast &m);
+// Resolve out-of-line implementations after merging the files of the module.
+std::string bind_implementations(module_ast &m);
 
 } // namespace ta_comp
 

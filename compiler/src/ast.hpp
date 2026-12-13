@@ -270,6 +270,9 @@ struct class_decl {
 };
 
 struct impl_decl {
+  std::string ns_prefix;
+  std::string export_block;
+  bool current_scope = false;
   source_loc loc;
   std::string class_name;
   std::vector<param_decl> template_params; // `impl my_box(T : type)`
@@ -352,6 +355,7 @@ struct module_ast {
   std::vector<enum_decl> enums;
   std::vector<interface_decl> interfaces;
   std::vector<class_decl> classes;
+  std::vector<std::string> export_blocks; // qualified names, including empty blocks
   std::vector<impl_decl> impls;
   std::vector<fn_decl> functions;
   std::vector<test_decl> tests;

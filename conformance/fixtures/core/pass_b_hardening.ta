@@ -246,6 +246,7 @@ namespace geo {
   class vec2 {
     x : i32 = 0
     y : i32 = 0
+    fn dot(o : vec2) : i32
   }
 
   impl vec2 {

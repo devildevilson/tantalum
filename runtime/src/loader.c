@@ -77,6 +77,16 @@ static ta_rt_view_u8_t ta_rt_error_owner_cb(void *reg_ptr, uint32_t err_id) {
     return v;
 }
 
+static ta_rt_view_u8_t ta_rt_error_module_cb(void *reg_ptr, uint32_t err_id) {
+    ta_rt_view_u8_t v = { NULL, 0 };
+    if (!reg_ptr || err_id == 0) return v;
+    const char *s = ta_error_lookup_module((ta_error_registry_t *)reg_ptr, err_id);
+    if (!s) return v;
+    v.ptr = (const uint8_t *)s;
+    v.len = (uint64_t)strlen(s);
+    return v;
+}
+
 static size_t page_align_down(size_t v, size_t pg) {
     return v & ~(pg - 1u);
 }
@@ -291,15 +301,21 @@ static ta_status_t bind_errors(const ta_lib_handle_t *h, const ta_errors_view_t 
             if (st != TA_OK) return st;
         }
 
-        /* The owner is the declaring module, or else this library. */
+        // An imported key normally already belongs to the prepared provider.
         ta_str_slice_t owner_s = { "", 0 };
-        if (mod_s.len != 0) owner_s = mod_s;
-        else if (h) ta_strpool_get(&h->manifest.strings, h->manifest.header.library_id_str, &owner_s);
+        if (e->kind == TA_ERR_IMPORTED_API) {
+            const ta_import_lib_t *lb = &imports->libs[e->owner_idx];
+            if (lb->required_lib_id && !ta_strpool_get(&imports->strings, lb->required_lib_id, &owner_s))
+                return TA_ERR_INVALID_INDEX;
+        } else if (h) {
+            ta_strpool_get(&h->manifest.strings, h->manifest.header.library_id_str, &owner_s);
+        }
+        if (!mod_s.len) mod_s = owner_s;
 
         uint32_t err_id = 0;
-        st = ta_error_intern_with_meta(opts->error_registry, key_buf,
-                                       owner_s.ptr, owner_s.len,
-                                       path_s.ptr, path_s.len, &err_id);
+        st = ta_error_intern_origin(opts->error_registry, key_buf,
+                                    owner_s.ptr, owner_s.len, mod_s.ptr, mod_s.len,
+                                    path_s.ptr, path_s.len, &err_id);
         if (st != TA_OK) return st;
         eslots[e->slot_idx] = err_id;
     }
@@ -307,8 +323,12 @@ static ta_status_t bind_errors(const ta_lib_handle_t *h, const ta_errors_view_t 
 }
 
 static void bind_hooks(uint8_t *base_p, size_t size, const ta_lib_read_opts_t *opts) {
-    for (size_t off = 0; off + 24u <= size; off += 24u) {
+    for (size_t off = 0; size - off >= 24u;) {
         uint64_t *hooks = (uint64_t *)(base_p + off);
+        const bool extended = hooks[0] == 4;
+        if (extended && size - off < 32u) return;
+        if (extended) hooks[3] = (uint64_t)(uintptr_t)&ta_rt_error_module_cb;
+        off += extended ? 32u : 24u;
         hooks[0] = (opts && opts->error_registry) ? (uint64_t)(uintptr_t)opts->error_registry : 0u;
         hooks[1] = (uint64_t)(uintptr_t)&ta_rt_error_str_cb;
         hooks[2] = (uint64_t)(uintptr_t)&ta_rt_error_owner_cb;
@@ -685,7 +705,7 @@ ta_status_t ta_lib_prepare(const uint8_t *bytes, size_t len,
         }
     }
 
-    /* Step 7b: Patch optional .ta.rt_hooks ({ error_registry, error_str_cb, error_owner_cb } per TU) */
+    /* Step 7b: Patch optional .ta.rt_hooks ({ error_registry, error_str_cb, error_owner_cb [, error_module_cb] } per TU) */
     {
         Elf64_Shdr rth_shdr;
         if (find_section(bytes, &ehdr, shstrtab, TA_SEC_RT_HOOKS, &rth_shdr) &&

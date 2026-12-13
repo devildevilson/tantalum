@@ -21,6 +21,8 @@ class tag_only {
 }
 
 class my_box(T : type) : getter(T) {
+  fn get() : T
+  mut fn set(v : T)
   val : T
 }
 
@@ -43,6 +45,8 @@ class int_holder : has_val {
 }
 
 class fixed_buf(T : type, N : const usize) {
+  fn count() : usize
+  fn at(i : usize) : T
   data : array(T, N)
 }
 

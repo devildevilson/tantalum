@@ -182,9 +182,10 @@ private:
     std::string free_sym;
   };
   LLVMValueRef emit_make_smart(bool is_unique, uint32_t elem_tid, uint32_t res_tid, LLVMValueRef init_val,
-                               const smart_alloc_desc *with_alloc, LLVMValueRef drop_err_slot);
+                               const smart_alloc_desc *with_alloc, LLVMValueRef drop_err_slot,
+                               const sem_fn *ctor, std::vector<LLVMValueRef> ctor_args);
   // `ta::error_str(e)` / `ta::error_owner(e)` (`owner`): the runtime hook's view of the error.
-  LLVMValueRef emit_error_hook_view(LLVMValueRef ev, bool owner, uint32_t res_tid);
+  LLVMValueRef emit_error_hook_view(LLVMValueRef ev, unsigned slot, uint32_t res_tid);
   // `s.clone()` / `s.strong_count()` on a `shared T` or `shared runtime I` value.
   LLVMValueRef emit_shared_clone(LLVMValueRef sval, uint32_t stid);
   LLVMValueRef emit_shared_strong_count(LLVMValueRef sval, uint32_t stid);

@@ -1,0 +1,159 @@
+// SPDX-FileCopyrightText: 2026 Tantalum Project Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+module tuple_construction
+
+using pair = {a:i32, len:i32}
+using mixed = {n:i32, ok:bool}
+
+class item {
+  len : i32
+  fn read() : i32 { return len }
+}
+
+namespace item {
+  fn read() : i32 { return 77 }
+}
+
+static trace : mut i32 = 0
+fn mark(n : i32) : i32 {
+  trace = trace * 10 + n
+  return n
+}
+
+fn counted() : pair {
+  trace += 1
+  return pair{10, 20}
+}
+
+fn count(T : type) : usize { return ta::lenof(T) }
+const fn fields(T : type) : usize { return ta::lenof(T) }
+
+test "lenof counts fields without evaluating the argument" {
+  trace = 0
+  p := pair{10, 20}
+  assert(p.len == 20 && p.1 == 20)
+  assert(ta::lenof(p) == usize(2))
+  assert(ta::lenof(counted()) == usize(2))
+  assert(trace == 0)
+  assert(count(pair) == usize(2))
+  assert(count({a:i32, len:i32}) == usize(2))
+  ta::static_assert(ta::lenof(pair) == usize(2))
+  ta::static_assert(fields(item) == usize(1))
+  v := item{42}
+  assert(ta::lenof(v) == usize(1))
+  assert(item::read() == 77 && v.read() == 42)
+}
+
+test "named tuple initialization evaluates in source order and stores by name" {
+  trace = 0
+  p : pair = {len := mark(9), a := mark(2)}
+  assert(trace == 92)
+  assert(p.a == 2 && p.len == 9)
+  q := mixed{ok := true, n := 42}
+  assert(q.n == 42 && q.ok)
+  r := pair{}
+  assert(r.a == 0 && r.len == 0)
+  s := pair{...p}
+  assert(s.a == 2 && s.len == 9)
+}
+
+static serial : mut i32 = 0
+class guard {
+  id : i32
+  ctor {
+    serial += 1
+    id = serial
+  }
+  dtor { trace = trace * 10 + id }
+}
+using guards = {first:guard, second:guard}
+
+test "default tuple construction calls each constructor and drops in reverse order" {
+  trace = 0
+  serial = 0
+  do {
+    g : guards = {}
+    assert(g.first.id == 1 && g.second.id == 2)
+  }
+  assert(serial == 2 && trace == 21)
+}
+
+class fixed {
+  move = delete
+}
+using fixed_pair = {i32, fixed}
+class with_drop {
+  dtor : error { return error(0) }
+}
+using fallible_pair = {n:i32, resource:with_drop}
+using owned_pair = {n:i32, resource:unique item}
+
+test "tuple metadata is derived from the elements" {
+  ta::static_assert((meta guards).is_tuple && (meta guards).needs_drop)
+  ta::static_assert((meta guards).can_default_construct)
+  ta::static_assert(!(meta fixed_pair).is_movable)
+  ta::static_assert(!(meta pair).needs_drop && !(meta pair).drop_has_error)
+  ta::static_assert((meta fallible_pair).drop_has_error)
+  ta::static_assert((meta owned_pair).is_movable && !(meta owned_pair).is_copyable)
+  ta::static_assert(!(meta owned_pair).can_default_construct)
+  x : mut i32 = 1
+  y : mut i32 = 2
+  {x, y} = {y, x}
+  assert(x == 2 && y == 1)
+}
+
+class local_impl {
+  fn get() : i32
+  impl { fn get() : i32 { return 42 } }
+}
+class bounded {
+  value : i32
+  ctor(v : i32)
+}
+impl bounded {
+  ctor(v : i32) { value = v + 1 }
+}
+class two {
+  a : i32
+  b : i32
+  ctor(x : i32, y : i32) { a = x + 1; b = y + 2 }
+}
+fn take(x : bounded) : i32 { return x.value }
+
+test "matching constructors replace field initialization" {
+  a := bounded{v := 1}
+  b : bounded = {2}
+  assert(a.value == 2 && b.value == 3)
+  assert(take({4}) == 5)
+  trace = 0
+  c := two{y := mark(8), x := mark(3)}
+  assert(c.a == 4 && c.b == 10 && trace == 83)
+}
+
+namespace calc {
+  fn first() : i32
+  fn second() : i32
+  impl { fn first() : i32 { return 20 } }
+}
+impl calc { fn second() : i32 { return 22 } }
+export v1 {
+  fn total() : i32
+}
+impl v1 {
+  fn total() : i32 { return calc::first() + calc::second() }
+}
+test "explicit implementations in current, namespace and export scopes" {
+  assert(total() == 42)
+  assert(local_impl{}.get() == 42)
+}
+
+error invalid
+class reject {
+  ctor : error { return invalid }
+}
+
+test "empty braces select a fallible zero-argument constructor" {
+  result : variant(reject, error) = {}
+  if result is error { assert(result == invalid) } else { assert(false) }
+}

@@ -158,7 +158,8 @@ enum class aggregate_kind : uint8_t { tuple, class_, array, variant, lambda };
 enum class intrinsic_id : uint32_t {
   // call: args = the initial value (none for `unit`), then, under `with allocator = a`, the
   // place of `a` (its address is passed); type_args = {T, 1 under `with` else 0}.
-  // Result: variant(unique T / shared T, error).
+  // With an in-place constructor, type_args[2] is its function index and args holds its
+  // non-receiver arguments instead of a precomputed value. Result: variant(owner, error).
   make_unique,
   make_shared,
   // rvalue: ops = a `shared T` / `shared runtime I` value. `shared_clone` adds a strong
@@ -192,6 +193,7 @@ enum class intrinsic_id : uint32_t {
   // `error_owner`), empty without a hook.
   error_str,
   error_owner,
+  error_module,
   // call: args = two places of type_args[0], passed by address; exchanges their values bitwise
   // (the built-in `swap` of a type without a user `swap`). The destination is a unit temporary.
   swap,

@@ -115,95 +115,97 @@ impl writer {
   }
 }
 
-fn to(out : view(mut u8), F : const view(u8), xs : vaargs any) : variant(usize, error) {
-  w : mut writer = {_out := out}
-  write(w, F, ...xs) or return
-  return w.len()
-}
-
-fn write(w : ref mut writer, F : const view(u8), xs : vaargs any) : error {
-  const if problem(F, xs.len) != "" { ta::compile_error(problem(F, xs.len)) }
-  const for s := 0..segment_count(F) {
-    const if segment_is_arg(F, s) {
-      a := segment_arg(F, s)
-      tc := type_code((meta ta::typeof(xs[a])).name, (meta ta::typeof(xs[a])).is_enum,
-                      (meta ta::typeof(xs[a])).is_flags, (meta ta::typeof(xs[a])).has_method("format"))
-      const if type_problem(tc, segment_kind(F, s), segment_has_precision(F, s)) != "" {
-        ta::compile_error(type_problem(tc, segment_kind(F, s), segment_has_precision(F, s)))
-      }
-      sp : mut spec = {}
-      sp.fill = segment_fill(F, s)
-      sp.align = segment_align(F, s)
-      sp.plus = segment_plus(F, s)
-      sp.alt = segment_alt(F, s)
-      sp.zero = segment_zero(F, s)
-      sp.width = segment_width(F, s)
-      sp.precision = segment_precision(F, s)
-      sp.has_precision = segment_has_precision(F, s)
-      sp.kind = segment_kind(F, s)
-      value(w, xs[a], sp) or return
-    } else {
-      w.put(segment_text(F, s)) or return
-    }
+impl v1 {
+  fn to(out : view(mut u8), F : const view(u8), xs : vaargs any) : variant(usize, error) {
+    w : mut writer = {_out := out}
+    write(w, F, ...xs) or return
+    return w.len()
   }
-}
 
-fn to_rt(out : view(mut u8), f : view(u8), xs : vaargs any) : variant(usize, error) {
-  if problem_rt(f, xs.len) != 0 { return bad_format }
-  if !uses_all(f, xs.len) { return arg_count }
-  w : mut writer = {_out := out}
-  pos : mut usize = 0
-  next : mut usize = 0
-  while pos < f.len {
-    sg := segment_at(f, pos, next)
-    if sg.is_arg {
-      const for i := 0..xs.len {
-        if sg.arg == i {
-          tc := type_code((meta ta::typeof(xs[i])).name, (meta ta::typeof(xs[i])).is_enum,
-                          (meta ta::typeof(xs[i])).is_flags, (meta ta::typeof(xs[i])).has_method("format"))
-          if !kind_fits(tc, sg.sp.kind, sg.sp.has_precision) { return bad_format }
-          value(w, xs[i], sg.sp) or return
+  fn write(w : ref mut writer, F : const view(u8), xs : vaargs any) : error {
+    const if problem(F, xs.len) != "" { ta::compile_error(problem(F, xs.len)) }
+    const for s := 0..segment_count(F) {
+      const if segment_is_arg(F, s) {
+        a := segment_arg(F, s)
+        tc := type_code((meta ta::typeof(xs[a])).name, (meta ta::typeof(xs[a])).is_enum,
+                        (meta ta::typeof(xs[a])).is_flags, (meta ta::typeof(xs[a])).has_method("format"))
+        const if type_problem(tc, segment_kind(F, s), segment_has_precision(F, s)) != "" {
+          ta::compile_error(type_problem(tc, segment_kind(F, s), segment_has_precision(F, s)))
         }
+        sp : mut spec = {}
+        sp.fill = segment_fill(F, s)
+        sp.align = segment_align(F, s)
+        sp.plus = segment_plus(F, s)
+        sp.alt = segment_alt(F, s)
+        sp.zero = segment_zero(F, s)
+        sp.width = segment_width(F, s)
+        sp.precision = segment_precision(F, s)
+        sp.has_precision = segment_has_precision(F, s)
+        sp.kind = segment_kind(F, s)
+        value(w, xs[a], sp) or return
+      } else {
+        w.put(segment_text(F, s)) or return
       }
-      next = sg.arg + 1
-    } else {
-      w.put(f.slice(sg.start, sg.end)) or return
     }
-    pos = sg.next
   }
-  return w.len()
-}
 
-fn value(w : ref mut writer, x : any, sp : spec) : error {
-  tc := type_code((meta ta::typeof(x)).name, (meta ta::typeof(x)).is_enum, (meta ta::typeof(x)).is_flags,
-                  (meta ta::typeof(x)).has_method("format"))
-  const if tc == 7 {
-    x.format(w, sp) or return
-  } else const if tc == 1 {
-    put_int(w, x < 0, magnitude(x), sp) or return
-  } else const if tc == 2 {
-    put_text(w, x ? "true" : "false", sp) or return
-  } else const if tc == 3 {
-    put_text(w, x, sp) or return
-  } else const if tc == 4 {
-    put_error(w, x, sp) or return
-  } else const if tc == 5 {
-    name := ta::enum_name(x)
-    if name.len == 0 {
-      put_int(w, i64(x) < 0, magnitude(i64(x)), sp) or return
-    } else {
-      put_text(w, name, sp) or return
+  fn to_rt(out : view(mut u8), f : view(u8), xs : vaargs any) : variant(usize, error) {
+    if problem_rt(f, xs.len) != 0 { return bad_format }
+    if !uses_all(f, xs.len) { return arg_count }
+    w : mut writer = {_out := out}
+    pos : mut usize = 0
+    next : mut usize = 0
+    while pos < f.len {
+      sg := segment_at(f, pos, next)
+      if sg.is_arg {
+        const for i := 0..xs.len {
+          if sg.arg == i {
+            tc := type_code((meta ta::typeof(xs[i])).name, (meta ta::typeof(xs[i])).is_enum,
+                            (meta ta::typeof(xs[i])).is_flags, (meta ta::typeof(xs[i])).has_method("format"))
+            if !kind_fits(tc, sg.sp.kind, sg.sp.has_precision) { return bad_format }
+            value(w, xs[i], sg.sp) or return
+          }
+        }
+        next = sg.arg + 1
+      } else {
+        w.put(f.slice(sg.start, sg.end)) or return
+      }
+      pos = sg.next
     }
-  } else const if tc == 6 {
-    put_flags(w, x, sp) or return
-  } else const if tc == 8 {
-    const if (meta ta::typeof(x)).name == "f64" {
-      put_float(w, float_bits(x), true, sp) or return
+    return w.len()
+  }
+
+  fn value(w : ref mut writer, x : any, sp : spec) : error {
+    tc := type_code((meta ta::typeof(x)).name, (meta ta::typeof(x)).is_enum, (meta ta::typeof(x)).is_flags,
+                    (meta ta::typeof(x)).has_method("format"))
+    const if tc == 7 {
+      x.format(w, sp) or return
+    } else const if tc == 1 {
+      put_int(w, x < 0, magnitude(x), sp) or return
+    } else const if tc == 2 {
+      put_text(w, x ? "true" : "false", sp) or return
+    } else const if tc == 3 {
+      put_text(w, x, sp) or return
+    } else const if tc == 4 {
+      put_error(w, x, sp) or return
+    } else const if tc == 5 {
+      name := ta::enum_name(x)
+      if name.len == 0 {
+        put_int(w, i64(x) < 0, magnitude(i64(x)), sp) or return
+      } else {
+        put_text(w, name, sp) or return
+      }
+    } else const if tc == 6 {
+      put_flags(w, x, sp) or return
+    } else const if tc == 8 {
+      const if (meta ta::typeof(x)).name == "f64" {
+        put_float(w, float_bits(x), true, sp) or return
+      } else {
+        put_float(w, float_bits(x), false, sp) or return
+      }
     } else {
-      put_float(w, float_bits(x), false, sp) or return
+      ta::compile_error(type_problem(tc, 0, false))
     }
-  } else {
-    ta::compile_error(type_problem(tc, 0, false))
   }
 }
 
@@ -536,7 +538,7 @@ fn put_digits(w : ref mut writer, v : u64, base : u64, n : usize, upper : bool) 
 // An error as its path in the module that declares it and that module: `closed (std/io)`.
 fn put_error(w : ref mut writer, e : error, sp : spec) : error {
   path : view(u8) = e == error(0) ? "no error" : ta::error_str(e)
-  owner : view(u8) = e == error(0) ? "" : ta::error_owner(e)
+  owner : view(u8) = e == error(0) ? "" : ta::error_module(e)
   len := owner.len == 0 ? path.len : path.len + owner.len + 3
   before := pad_before(len, sp, false)
   w.repeat(sp.fill, before) or return
@@ -1044,6 +1046,9 @@ enum test_color { red, green, blue }
 enum test_sparse : i32 { low = -2, high = 9 }
 enum flags test_perm : u16 { read, write, exec, rw = read | write }
 enum test_state { on, off }
+impl test_state {
+  fn format(w : ref mut writer, sp : spec) : error
+}
 impl test_state {
   // replaces the default name
   fn format(w : ref mut writer, sp : spec) : error {

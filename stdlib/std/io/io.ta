@@ -74,16 +74,18 @@ impl fd {
   }
 }
 
-fn stdin() : fd { return fd{_n := 0} }
-fn stdout() : fd { return fd{_n := 1} }
-fn stderr() : fd { return fd{_n := 2} }
+impl v1 {
+  fn stdin() : fd { return fd{_n := 0} }
+  fn stdout() : fd { return fd{_n := 1} }
+  fn stderr() : fd { return fd{_n := 2} }
 
-fn write_all(o : runtime mut output, bytes : view(u8)) : error {
-  done : mut usize = 0
-  while done < bytes.len {
-    n := o.write(bytes.slice(done, bytes.len)) or return
-    if n == 0 { return failed }
-    done += n
+  fn write_all(o : runtime mut output, bytes : view(u8)) : error {
+    done : mut usize = 0
+    while done < bytes.len {
+      n := o.write(bytes.slice(done, bytes.len)) or return
+      if n == 0 { return failed }
+      done += n
+    }
   }
 }
 

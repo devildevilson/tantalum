@@ -7,11 +7,11 @@ error internal_fail
 
 // 1. Type tuples `{f32, i32, bool}` passed directly to `T : type`
 fn count_tuple_types(T : type) : usize {
-  return T.len
+  return ta::lenof(T)
 }
 
 fn pair_type_counts(A : type, B : type) : usize {
-  return A.len + B.len
+  return ta::lenof(A) + ta::lenof(B)
 }
 
 // 2. Variadic types `Ts : vatypes` + `const for T := Ts`

@@ -186,3 +186,63 @@ test "explicit borrows and with bindings to the end of the block" {
   assert(a.allocs == 1 && a.frees == 1)
   assert(b.allocs == 2 && b.frees == 2)
 }
+
+error bad_init
+static attempts : mut i32 = 0
+static fields_dropped : mut i32 = 0
+static objects_dropped : mut i32 = 0
+
+class counter_field {
+  value : i32
+  dtor { fields_dropped += 1 }
+}
+
+class checked {
+  field : counter_field
+  bytes : array(u8, 8) = {}
+  addr : usize = 0
+  ctor(v : i32) : error {
+    attempts += 1
+    field = {v + 1}
+    addr = usize(bytes.view().ptr)
+    if v < 0 { return bad_init }
+  }
+  dtor { objects_dropped += 1 }
+}
+
+fn exercise_ctors(a : ref mut arena) : error {
+  with allocator = a {
+    do {
+      u := unique(checked, {v := 7}) or return
+      s := shared(checked, {8}) or return
+      assert(u.field.value == 8 && s.field.value == 9)
+      assert(u.addr == usize(u.bytes.view().ptr))
+      assert(s.addr == usize(s.bytes.view().ptr))
+    }
+    assert(attempts == 2 && fields_dropped == 2 && objects_dropped == 2)
+    r := unique(checked, {-1})
+    if r is error { assert(r == bad_init) } else { assert(false) }
+    t := shared(checked, {v := -2})
+    if t is error { assert(t == bad_init) } else { assert(false) }
+    assert(attempts == 4 && fields_dropped == 4 && objects_dropped == 2)
+  }
+}
+
+fn allocate_empty(a : ref mut arena) : error {
+  with allocator = a {
+    r := shared(checked, {1}) or return
+  }
+}
+
+test "heap constructors only run after allocation and roll back fields before free" {
+  attempts = 0
+  fields_dropped = 0
+  objects_dropped = 0
+  a : mut arena = {}
+  assert(exercise_ctors(a) == error(0))
+  assert(a.allocs == 4 && a.frees == 4)
+  a.limit = 0
+  assert(exercise_ctors(a) == smart_err::arena_full)
+  assert(allocate_empty(a) == smart_err::arena_full)
+  assert(attempts == 4 && a.frees == 4)
+}

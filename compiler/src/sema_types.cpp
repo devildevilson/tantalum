@@ -95,6 +95,17 @@ void analyzer::compute_struct_layout(sem_type &st) {
 }
 
 
+bool analyzer::field_count(uint32_t tid, source_loc loc, int64_t &count) {
+  const auto &t = res_.types[strip_ref(tid)];
+  if (t.kind != sem_type_kind::tuple_t && t.kind != sem_type_kind::class_t) {
+    fail(loc, "ta::lenof expects a class or tuple, got " + t.name);
+    return false;
+  }
+  count = static_cast<int64_t>(t.fields.size());
+  return true;
+}
+
+
 uint32_t analyzer::intern_tuple_type(const std::vector<uint32_t> &elem_tids) {
   for (uint32_t i = 0; i < res_.types.size(); ++i) {
     if (res_.types[i].kind != sem_type_kind::tuple_t || res_.types[i].is_named_tuple) continue;
@@ -120,9 +131,11 @@ uint32_t analyzer::intern_tuple_type(const std::vector<uint32_t> &elem_tids) {
   t.name += "}";
   compute_struct_layout(t);
   for (uint32_t et : elem_tids) {
+    if (!res_.types[et].can_default_construct) t.can_default_construct = false;
     if (res_.types[et].needs_drop) t.needs_drop = true;
     if (res_.types[et].drop_has_error) t.drop_has_error = true;
     if (res_.types[et].is_move_only) t.is_move_only = true;
+    if (res_.types[et].move_deleted) t.move_deleted = true;
     if (res_.types[et].contains_ref) t.contains_ref = true;
   }
   uint32_t id = static_cast<uint32_t>(res_.types.size());
@@ -158,9 +171,11 @@ uint32_t analyzer::intern_named_tuple_type(const std::vector<uint32_t> &elem_tid
   t.name += "}";
   compute_struct_layout(t);
   for (uint32_t et : elem_tids) {
+    if (!res_.types[et].can_default_construct) t.can_default_construct = false;
     if (res_.types[et].needs_drop) t.needs_drop = true;
     if (res_.types[et].drop_has_error) t.drop_has_error = true;
     if (res_.types[et].is_move_only) t.is_move_only = true;
+    if (res_.types[et].move_deleted) t.move_deleted = true;
     if (res_.types[et].contains_ref) t.contains_ref = true;
   }
   uint32_t id = static_cast<uint32_t>(res_.types.size());
@@ -258,6 +273,7 @@ uint32_t analyzer::intern_array_type(uint32_t elem_tid, uint64_t len) {
   t.align = eal;
   t.size = static_cast<uint32_t>(stride * len);
   if (len > 0) {
+    t.can_default_construct = res_.types[elem_tid].can_default_construct;
     t.needs_drop = res_.types[elem_tid].needs_drop;
     t.drop_has_error = res_.types[elem_tid].drop_has_error;
   }
@@ -278,6 +294,7 @@ uint32_t analyzer::intern_unique_type(uint32_t elem_tid) {
   }
   sem_type t;
   t.kind = sem_type_kind::unique_t;
+  t.can_default_construct = false;
   t.elem_type_id = elem_tid;
   t.name = "unique " + res_.types[elem_tid].name;
   t.size = 16;
@@ -312,6 +329,7 @@ uint32_t analyzer::intern_shared_type(uint32_t elem_tid, source_loc loc) {
 
   sem_type t;
   t.kind = sem_type_kind::shared_t;
+  t.can_default_construct = false;
   t.elem_type_id = elem_tid;
   t.name = "shared " + elem.name;
   t.size = 8;
@@ -377,6 +395,7 @@ uint32_t analyzer::intern_runtime_iface_type(uint32_t iface_idx, uint8_t own) {
   }
   sem_type t;
   t.kind = sem_type_kind::runtime_iface_t;
+  t.can_default_construct = false;
   t.runtime_iface_idx = iface_idx;
   t.runtime_own = own;
   const std::string &iname = res_.ifaces[iface_idx].name;
@@ -639,6 +658,7 @@ void analyzer::recompute_all_drop_props() {
       bool nd = t.needs_drop;
       bool de = t.drop_has_error;
       bool mo = t.is_move_only;
+      bool md = t.move_deleted;
       bool cdc = t.can_default_construct;
       bool cr = t.contains_ref;
       switch (t.kind) {
@@ -686,9 +706,10 @@ void analyzer::recompute_all_drop_props() {
           }
           break;
         case sem_type_kind::tuple_t:
-          nd = de = mo = cr = false;
+          nd = de = mo = cr = md = false;
           cdc = true;
           for (const auto &f : t.fields) {
+            md = md || res_.types[f.type_id].move_deleted;
             nd = nd || res_.types[f.type_id].needs_drop;
             de = de || res_.types[f.type_id].drop_has_error;
             mo = mo || res_.types[f.type_id].is_move_only;
@@ -750,7 +771,8 @@ void analyzer::recompute_all_drop_props() {
           break;
       }
       if (nd != t.needs_drop || de != t.drop_has_error || mo != t.is_move_only ||
-          cdc != t.can_default_construct || cr != t.contains_ref) {
+          md != t.move_deleted || cdc != t.can_default_construct || cr != t.contains_ref) {
+        t.move_deleted = md;
         t.needs_drop = nd;
         t.drop_has_error = de;
         t.is_move_only = mo;

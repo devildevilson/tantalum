@@ -418,6 +418,7 @@ private:
         }
         return true;
       case intrinsic_id::error_str:
+      case intrinsic_id::error_module:
       case intrinsic_id::error_owner:
         if (!arity(1)) return false;
         if (!view_res) return fail(err, n + " result type");
@@ -541,14 +542,27 @@ private:
           if (id != intrinsic_id::make_unique && id != intrinsic_id::make_shared) {
             return fail(err, "intrinsic " + std::to_string(t.fn) + " is not a call");
           }
-          if (t.type_args.size() != 2 || t.type_args[0] >= sema_.types.size()) {
+          if ((t.type_args.size() != 2 && t.type_args.size() != 3) || t.type_args[0] >= sema_.types.size()) {
             return fail(err, std::string(intrinsic_name(id)) + ": type arguments");
           }
           const uint32_t et = t.type_args[0];
           const bool unit = sema_.types[et].kind == sem_type_kind::unit;
           const bool with = t.type_args[1] != 0;
-          if (t.args.size() != (unit ? 0u : 1u) + (with ? 1u : 0u)) return fail(err, std::string(intrinsic_name(id)) + ": arguments");
-          if (!unit && operand_type(b_, sema_, t.args[0]) != et) return fail(err, std::string(intrinsic_name(id)) + ": initial value type");
+          if (t.type_args.size() == 3) {
+            if (t.type_args[2] >= sema_.functions.size()) return fail(err, "unknown heap constructor");
+            const auto &ctor = sema_.functions[t.type_args[2]];
+            if (!ctor.is_ctor || ctor.ctor_class_tid != et || ctor.params.empty() ||
+                t.args.size() != ctor.params.size() - 1 + (with ? 1u : 0u)) return fail(err, "heap constructor signature");
+            for (size_t i = 1; i < ctor.params.size(); ++i) {
+              const auto &arg = t.args[i - 1];
+              if (operand_type(b_, sema_, arg) != ctor.params[i].type_id ||
+                  (param_passed_by_ptr(ctor.params[i], ctor) && arg.kind == operand_kind::constant))
+                return fail(err, "heap constructor argument");
+            }
+          } else {
+            if (t.args.size() != (unit ? 0u : 1u) + (with ? 1u : 0u)) return fail(err, std::string(intrinsic_name(id)) + ": arguments");
+            if (!unit && operand_type(b_, sema_, t.args[0]) != et) return fail(err, std::string(intrinsic_name(id)) + ": initial value type");
+          }
           if (with) {
             uint32_t af = 0, ff = 0;
             if (t.args.back().kind == operand_kind::constant ||
@@ -619,6 +633,7 @@ const char *intrinsic_name(intrinsic_id id) {
     case intrinsic_id::view_as_ok: return "view_as_ok";
     case intrinsic_id::place_ok: return "place_ok";
     case intrinsic_id::error_str: return "error_str";
+    case intrinsic_id::error_module: return "error_module";
     case intrinsic_id::error_owner: return "error_owner";
     case intrinsic_id::swap: return "swap";
     case intrinsic_id::syscall: return "syscall";
@@ -949,7 +964,7 @@ private:
             place_str(t.args[i].p);
             continue;
           }
-          if (t.ck == callee_kind::intrinsic && t.type_args.size() == 2 && t.type_args[1] != 0 && i + 1 == t.args.size()) {
+          if (t.ck == callee_kind::intrinsic && t.type_args.size() >= 2 && t.type_args[1] != 0 && i + 1 == t.args.size()) {
             os_ << "ref mut "; // the allocator, by address
             place_str(t.args[i].p);
             continue;

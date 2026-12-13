@@ -64,9 +64,15 @@ test "compile-time strings" {
 enum flags perm : u8 { read, write, exec, rw = read | write }
 
 impl color {
+  fn code() : i32
+}
+impl color {
   fn code() : i32 { return i32(this) + 10 }
 }
 
+impl flags(perm) {
+  fn count() : i32
+}
 impl flags(perm) {
   fn count() : i32 {
     n : mut i32 = 0

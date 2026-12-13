@@ -54,16 +54,23 @@ if(COMPILER)
     file(WRITE "${WORK}/main.ta" [=[
 import left::v1 as left
 import right::v1 as right
+import kit::v1 as k
 fn main(args : view(view(u8))) : variant(i32, error) {
     if args.len != 3 || args[1].len != 3 || args[1][2] != 99 { return 3 }
+    if ta::error_module(k::unavailable) != "kit_source" { return 4 }
+    if ta::error_owner(k::unavailable) != "kit" { return 5 }
+    if ta::error_str(k::unavailable) != "unavailable" { return 6 }
     left::forward()
     right::forward()
     return 42
 }
 ]=])
-    run("${TA}" compile --exe main.ta -o main.taobj
+    file(WRITE "${WORK}/kit.ta" "module kit_source\nexport v1 { error unavailable }\n")
+    run("${TA}" compile kit.ta -o kit.taobj --emit-exp v1=kit.taexp)
+    run("${TA}" lib-pack --in kit.taobj --out kit.talib --id kit --sec publisher.tasec)
+    run("${TA}" compile --exe main.ta -o main.taobj --import-exp kit::v1=kit.taexp
         --import-exp left::v1=left.taexp --import-exp right::v1=left.taexp)
-    run("${TA}" link --exe --in main.taobj --out real --root publisher.takey --boot-archive "${BOOT}"
+    run("${TA}" link --exe --in main.taobj --in-lib kit.talib --provider-exp kit=kit.taexp:kit:v1 --bind main:k=kit --out real --root publisher.takey --boot-archive "${BOOT}"
         --provider-dyn left=left.tadyn --provider-dyn right=right.tadyn
         --provider-dyn dep=counter.tadyn --provider-dyn other=counter.tadyn)
     check(real 0 42 CLR12rlc "^$")

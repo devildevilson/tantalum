@@ -267,6 +267,6 @@ test "ta::error_str and ta::error_owner from runtime error registry" {
   assert(ta::error_str(e2) == "abc::def::err2")
   assert(ta::error_str(io_fail) == "io_fail")
   assert(ta::error_str(error(0)) == "")
-  assert(ta::error_owner(e1) == "stage7a_demo")
-  assert(ta::error_owner(error(0)) == "")
+  assert(ta::error_owner(e1) == "ta.test.stage7a_demo" && ta::error_module(e1) == "stage7a_demo")
+  assert(ta::error_owner(error(0)) == "" && ta::error_module(error(0)) == "")
 }

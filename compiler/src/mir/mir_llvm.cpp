@@ -538,7 +538,11 @@ bool llvm_emitter::emit_mir_body(const sem_fn &sf, const mir::body &b) {
         }
         case intrinsic_id::error_str:
         case intrinsic_id::error_owner:
-          return em.emit_error_hook_view(v[0], static_cast<intrinsic_id>(rv.aux) == intrinsic_id::error_owner, rv.type_id);
+        case intrinsic_id::error_module: {
+          const auto hook = static_cast<intrinsic_id>(rv.aux);
+          return em.emit_error_hook_view(v[0], hook == intrinsic_id::error_str ? 1 :
+                                              hook == intrinsic_id::error_owner ? 2 : 3, rv.type_id);
+        }
         default: break;
       }
       ok = false;
@@ -848,7 +852,17 @@ bool llvm_emitter::emit_mir_body(const sem_fn &sf, const mir::body &b) {
       const bool with = t.type_args[1] != 0;
       bool ok = true;
       LLVMValueRef init = nullptr;
-      if (type(et).kind != sem_type_kind::unit) {
+      const sem_fn *ctor = nullptr;
+      std::vector<LLVMValueRef> args;
+      if (t.type_args.size() == 3) {
+        ctor = &em.sema_.functions[t.type_args[2]];
+        args.push_back(nullptr); // receiver provided after allocation
+        for (size_t i = 1; i < ctor->params.size(); ++i) {
+          const auto &a = t.args[i - 1];
+          args.push_back(param_passed_by_ptr(ctor->params[i], *ctor) ? place_ptr(a.p) : value(a, ok));
+          if (!ok || !args.back()) return false;
+        }
+      } else if (type(et).kind != sem_type_kind::unit) {
         init = value(t.args[0], ok);
         if (!ok) return false;
       }
@@ -866,7 +880,7 @@ bool llvm_emitter::emit_mir_body(const sem_fn &sf, const mir::body &b) {
       }
       const uint32_t rt = place_type(b, em.sema_, t.dest);
       LLVMValueRef v = em.emit_make_smart(id == intrinsic_id::make_unique, et, rt, init, with ? &wa : nullptr,
-                                          drop_error_slot());
+                                          drop_error_slot(), ctor, std::move(args));
       LLVMValueRef dp = place_ptr(t.dest);
       if (!v || !dp) return false;
       LLVMBuildStore(bld(), v, dp);

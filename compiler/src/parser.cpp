@@ -3,6 +3,8 @@
 
 #include "parser.hpp"
 
+#include <algorithm>
+
 namespace ta_comp {
 
 namespace {
@@ -142,10 +144,10 @@ private:
     } else if (check(token_kind::kw_static)) {
       parse_static_decl(mod, ns_pfx, exp_blk);
     } else if (check(token_kind::kw_impl)) {
-      parse_impl(mod, ns_pfx);
+      parse_impl(mod, ns_pfx, exp_blk);
     } else if (check(token_kind::kw_const) && peek(1).kind == token_kind::kw_fn) {
       advance(); // 'const'
-      fn_decl f = parse_fn("", ns_pfx, exp_blk, exp_abi, true);
+      fn_decl f = parse_fn("", ns_pfx, exp_blk, exp_abi, false);
       f.is_const_fn = true;
       if (ok()) mod.functions.push_back(std::move(f));
     } else if (check(token_kind::kw_pure) && peek(1).kind == token_kind::kw_fn) {
@@ -359,6 +361,7 @@ private:
   void parse_export(module_ast &mod, const std::string &ns_pfx) {
     advance(); // 'export'
     std::string blk = expect_ident("expected export block name");
+    mod.export_blocks.push_back(ns_pfx.empty() ? blk : ns_pfx + "::" + blk);
     std::string abi = "std";
     if (match(token_kind::kw_abi)) {
       if (!expect(token_kind::lparen, "expected '(' after 'abi'")) return;
@@ -512,7 +515,9 @@ private:
     if (!expect(token_kind::lbrace, "expected '{' opening class")) return;
     skip_semis();
     while (ok() && !check(token_kind::rbrace) && !check(token_kind::eof)) {
-      if (check(token_kind::kw_pure) && peek(1).kind == token_kind::kw_fn) {
+      if (check(token_kind::kw_impl) && peek(1).kind == token_kind::lbrace) {
+        parse_impl(mod, ns_pfx, exp_blk, d.name);
+      } else if (check(token_kind::kw_pure) && peek(1).kind == token_kind::kw_fn) {
         advance();
         fn_decl m = parse_fn(d.name, "", "", "", false);
         m.is_pure = true;
@@ -605,12 +610,17 @@ private:
     if (ok()) mod.statics.push_back(std::move(d));
   }
 
-  void parse_impl(module_ast &mod, const std::string &ns_pfx = "") {
+  void parse_impl(module_ast &mod, const std::string &ns_pfx, const std::string &exp_blk,
+                  const std::string &enclosing_class = {}) {
     impl_decl d;
     d.loc = cur().loc;
     advance(); // 'impl'
-    d.class_name = parse_qualified_name();
-    if (!ns_pfx.empty() && d.class_name.find("::") == std::string::npos) {
+    d.ns_prefix = ns_pfx;
+    d.export_block = exp_blk;
+    d.current_scope = check(token_kind::lbrace);
+    if (!enclosing_class.empty()) d.class_name = enclosing_class;
+    else if (!d.current_scope) d.class_name = parse_qualified_name();
+    if (!d.class_name.empty() && !ns_pfx.empty() && d.class_name.find("::") == std::string::npos) {
       d.class_name = ns_pfx + "::" + d.class_name;
     }
     if (d.class_name == "flags" && check(token_kind::lparen)) {
@@ -626,20 +636,25 @@ private:
     if (!expect(token_kind::lbrace, "expected '{' opening impl block")) return;
     skip_semis();
     while (ok() && !check(token_kind::rbrace) && !check(token_kind::eof)) {
-      if (check(token_kind::kw_pure) && peek(1).kind == token_kind::kw_fn) {
+      if (check(token_kind::kw_const) && peek(1).kind == token_kind::kw_fn) {
         advance();
-        fn_decl m = parse_fn(d.class_name, "", "", "", true);
+        fn_decl m = parse_fn(d.class_name, "", "", "", false);
+        m.is_const_fn = true;
+        if (ok()) d.methods.push_back(std::move(m));
+      } else if (check(token_kind::kw_pure) && peek(1).kind == token_kind::kw_fn) {
+        advance();
+        fn_decl m = parse_fn(d.class_name, "", "", "", false);
         m.is_pure = true;
         if (ok()) d.methods.push_back(std::move(m));
       } else if (check(token_kind::kw_unsafe) &&
                  (peek(1).kind == token_kind::kw_fn ||
                   (peek(1).kind == token_kind::kw_mut && peek(2).kind == token_kind::kw_fn))) {
         advance();
-        fn_decl m = parse_fn(d.class_name, "", "", "", true);
+        fn_decl m = parse_fn(d.class_name, "", "", "", false);
         m.is_unsafe = true;
         if (ok()) d.methods.push_back(std::move(m));
       } else if (check(token_kind::kw_fn) || (check(token_kind::kw_mut) && peek(1).kind == token_kind::kw_fn)) {
-        fn_decl m = parse_fn(d.class_name, "", "", "", true);
+        fn_decl m = parse_fn(d.class_name, "", "", "", false);
         if (ok()) d.methods.push_back(std::move(m));
       } else if (check(token_kind::kw_ctor)) {
         fn_decl m = parse_ctor(d.class_name);
@@ -855,8 +870,8 @@ private:
       set_error(cur().loc, "expected 'default' after '=' in dtor");
       return f;
     }
-    f.has_body = true;
-    f.body = parse_block();
+    f.has_body = check(token_kind::lbrace);
+    if (f.has_body) f.body = parse_block();
     return f;
   }
 
@@ -888,8 +903,8 @@ private:
       set_error(cur().loc, "expected 'delete' or 'default' after '=' in ctor");
       return f;
     }
-    f.has_body = true;
-    f.body = parse_block();
+    f.has_body = check(token_kind::lbrace);
+    if (f.has_body) f.body = parse_block();
     return f;
   }
 
@@ -949,8 +964,8 @@ private:
       set_error(cur().loc, "expected 'delete' or 'default' after '=' in copy/move");
       return f;
     }
-    f.has_body = true;
-    f.body = parse_block();
+    f.has_body = check(token_kind::lbrace);
+    if (f.has_body) f.body = parse_block();
     return f;
   }
 
@@ -1008,8 +1023,8 @@ private:
       set_error(cur().loc, "expected 'delete' or 'default' after '=' in swap");
       return f;
     }
-    f.has_body = true;
-    f.body = parse_block();
+    f.has_body = check(token_kind::lbrace);
+    if (f.has_body) f.body = parse_block();
     return f;
   }
 
@@ -2218,6 +2233,12 @@ private:
     }
     if (check(token_kind::lbrace)) {
       auto e = std::make_unique<expr>();
+      if (peek(1).kind == token_kind::ident && peek(2).kind == token_kind::colon) {
+        e->loc = loc;
+        e->kind = expr_kind::type_value;
+        e->target_type = parse_type();
+        return e;
+      }
       e->kind = expr_kind::tuple_lit;
       e->loc = loc;
       parse_brace_elems(e->elems, e->elem_names);
@@ -2282,13 +2303,15 @@ bool same_expr(const expr *a, const expr *b) {
 }
 
 bool same_signature(const fn_decl &a, const fn_decl &b) {
-  if (a.name != b.name || a.ns_prefix != b.ns_prefix || a.params.size() != b.params.size() ||
+  if (a.name != b.name || a.is_const_fn != b.is_const_fn || a.is_pure != b.is_pure ||
+      a.is_unsafe != b.is_unsafe || a.params.size() != b.params.size() ||
       !same_type(a.ret_type.get(), b.ret_type.get())) {
     return false;
   }
   for (size_t i = 0; i < a.params.size(); ++i) {
     const auto &p = a.params[i], &q = b.params[i];
-    if (p.is_this != q.is_this || p.is_mut != q.is_mut || p.is_copy != q.is_copy || p.is_move != q.is_move ||
+    if ((a.is_ctor && p.name != q.name) || p.is_this != q.is_this || p.is_mut != q.is_mut ||
+        p.is_copy != q.is_copy || p.is_move != q.is_move ||
         !same_type(p.type.get(), q.type.get())) {
       return false;
     }
@@ -2298,20 +2321,113 @@ bool same_signature(const fn_decl &a, const fn_decl &b) {
 
 } // namespace
 
-void bind_export_declarations(module_ast &m) {
-  for (auto &decl : m.functions) {
-    if (decl.has_body || decl.is_deleted || decl.is_defaulted || decl.export_block.empty()) continue;
-    for (auto &def : m.functions) {
-      if (!def.has_body || !def.export_block.empty() || !same_signature(decl, def)) continue;
-      def.export_block = decl.export_block;
-      def.export_abi = decl.export_abi;
-      for (size_t i = 0; i < def.params.size(); ++i) {
-        if (!def.params[i].default_expr && decl.params[i].default_expr) {
-          def.params[i].default_expr = std::move(decl.params[i].default_expr);
-        }
-      }
+std::string bind_implementations(module_ast &m) {
+  auto qualified = [](const std::string &ns, const std::string &name) {
+    return ns.empty() ? name : ns + "::" + name;
+  };
+  auto is_export = [&](const std::string &name) {
+    return std::find(m.export_blocks.begin(), m.export_blocks.end(), name) != m.export_blocks.end();
+  };
+  auto error = [](source_loc loc, const std::string &text) {
+    return std::to_string(loc.line) + ":" + std::to_string(loc.col) + ": " + text;
+  };
+  auto pending = [](const fn_decl &fn) { return !fn.has_body && !fn.is_deleted && !fn.is_defaulted; };
+  for (const auto &c : m.classes) {
+    if (is_export(qualified(c.ns_prefix, c.name))) {
+      return error(c.loc, "class '" + c.name + "' conflicts with an export block");
     }
   }
+  // For extension methods (enums, flags, imported types and 'class from'), a signature
+  // in an impl block supplies the declaration when no class body is available.
+  std::vector<impl_decl> extensions;
+  for (auto &im : m.impls) {
+    auto cls = std::find_if(m.classes.begin(), m.classes.end(), [&](const class_decl &c) {
+      return qualified(c.ns_prefix, c.name) == im.class_name;
+    });
+    if (im.current_scope || is_export(im.class_name) || (cls != m.classes.end() && !cls->from_iface)) continue;
+    impl_decl ext;
+    ext.loc = im.loc;
+    ext.class_name = im.class_name;
+    for (auto &fn : im.methods) if (pending(fn)) ext.methods.push_back(std::move(fn));
+    std::erase_if(im.methods, pending);
+    if (!ext.methods.empty()) extensions.push_back(std::move(ext));
+  }
+  for (auto &im : m.impls) {
+    const bool exported = !im.current_scope && is_export(im.class_name);
+    for (auto &def : im.methods) {
+      if (!def.has_body) return error(def.loc, "expected a definition in impl");
+      fn_decl *decl = nullptr;
+      auto find_decl = [&](auto &functions) {
+        for (auto &fn : functions) {
+          if (pending(fn) && same_signature(fn, def)) { decl = &fn; return; }
+        }
+      };
+      if (!im.class_name.empty() && !exported) {
+        for (auto &c : m.classes) {
+          if (qualified(c.ns_prefix, c.name) != im.class_name) continue;
+          if (!im.current_scope && im.template_params.size() != c.template_params.size())
+            return error(im.loc, "impl template parameters do not match class '" + c.name + "'");
+          find_decl(c.methods);
+        }
+        for (auto &ext : extensions) {
+          if (ext.class_name == im.class_name && !decl) find_decl(ext.methods);
+        }
+      }
+      const bool special = def.is_ctor || def.is_dtor || def.is_move || def.is_copy || def.is_swap;
+      if (!decl && !special && im.template_params.empty() && !(im.current_scope && !im.class_name.empty())) {
+        // Named impls are parsed as methods until all possible class targets are known.
+        if (!def.params.empty() && def.params.front().is_this) {
+          if (def.params.front().is_mut) return error(def.loc, "mut method has no declaration in impl target");
+          def.params.erase(def.params.begin());
+        }
+        for (auto &fn : m.functions) {
+          if (!pending(fn) || !same_signature(fn, def)) continue;
+          if (exported ? (!fn.export_block.empty() && qualified(fn.ns_prefix, fn.export_block) == im.class_name)
+                       : (fn.ns_prefix == (im.current_scope ? im.ns_prefix : im.class_name) &&
+                          fn.export_block == im.export_block)) {
+            decl = &fn;
+            break;
+          }
+        }
+      }
+      if (!decl) return error(def.loc, "implementation of '" + def.name + "' has no matching declaration in impl '" +
+                                       im.class_name + "'");
+      for (size_t i = 0; i < decl->params.size(); ++i) {
+        if (!def.params[i].default_expr) def.params[i].default_expr = std::move(decl->params[i].default_expr);
+      }
+      def.owner_class = decl->owner_class;
+      def.ns_prefix = decl->ns_prefix;
+      def.export_block = decl->export_block;
+      def.export_abi = decl->export_abi;
+      *decl = std::move(def);
+    }
+  }
+  m.impls = std::move(extensions);
+  for (const auto &im : m.impls) {
+    for (const auto &fn : im.methods) {
+      if (pending(fn)) return error(fn.loc, "method '" + fn.name + "' has no implementation");
+    }
+  }
+  for (const auto &c : m.classes) {
+    for (const auto &fn : c.methods) {
+      if (pending(fn)) return error(fn.loc, "method '" + c.name + "::" + fn.name + "' has no implementation");
+    }
+  }
+  for (const auto &fn : m.functions) {
+    if (!pending(fn)) continue;
+    for (const auto &other : m.functions) {
+      if (!other.has_body || fn.name != other.name || fn.ns_prefix != other.ns_prefix) continue;
+      if (!other.export_block.empty() && !fn.export_block.empty() && fn.export_block != other.export_block) {
+        return error(fn.loc, "'" + fn.name + "' is declared in export block '" + fn.export_block +
+                             "' and again in '" + other.export_block + "'");
+      }
+      if (same_signature(fn, other))
+        return error(other.loc, "definition of '" + fn.name + "' outside impl: use an impl block for a forward declaration");
+      return error(other.loc, "definition of '" + fn.name + "' does not match forward declaration");
+    }
+    return error(fn.loc, "forward-declared function '" + fn.name + "' has no implementation");
+  }
+  return {};
 }
 
 } // namespace ta_comp

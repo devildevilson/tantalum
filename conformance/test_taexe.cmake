@@ -140,11 +140,12 @@ fn main(args : view(view(u8))) : variant(i32, error) {
 elseif(CASE STREQUAL "contract")
   # Enums, `flags(E)` and constant field defaults reach a consumer through a binary contract.
   file(WRITE "${WORK}/kit.ta" [=[
-module kit
+module kit_source
 
 class scratch { a : i32 = 0 }
 
 export v1 {
+  error unavailable
   enum stream : u8 { input, output, diag = 7 }
   enum flags perm : u16 { read, write, exec, rw = read | write }
   class point {
@@ -180,6 +181,8 @@ export v1 {
 import kit::v1 as k
 
 fn main(args : view(view(u8))) : variant(i32, error) {
+  if ta::error_owner(k::unavailable) != "kit" || ta::error_module(k::unavailable) != "kit_source" ||
+     ta::error_str(k::unavailable) != "unavailable" { return 12 }
   c := k::config{}
   if c.s != k::stream::diag || i32(k::stream::output) != 1 { return 2 }
   if !(k::perm::write in c.p) || k::perm::exec in c.p { return 3 }

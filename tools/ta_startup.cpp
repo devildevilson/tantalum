@@ -115,7 +115,7 @@ void emit_bytes(std::ostream &out, std::span<const uint8_t> bytes) {
 // Native v0 handoff for the non-PIE Linux x86-64 bootstrap. Addresses are
 // resolved by ld. Keep the layout checked against the C consumer.
 static_assert(sizeof(ta_context_edge_t) == 24 && sizeof(ta_context_image_t) == 40);
-static_assert(sizeof(ta_static_error_t) == 24 && sizeof(ta_program_image_t) == 112);
+static_assert(sizeof(ta_static_error_t) == 32 && sizeof(ta_program_image_t) == 112);
 static_assert(offsetof(ta_boot_plan_t, program) == 16 && offsetof(ta_boot_plan_t, roots) == 128 &&
               sizeof(ta_boot_plan_t) == 168);
 } // namespace
@@ -215,8 +215,8 @@ bool Startup::assemble(const fs::path &scratch, const fs::path &destination,
         emit_edges(graph.images[i].edges);
     }
     out << ".Lstatic_errors:\n";
-    for (const auto &[owner, path] : errors)
-        out << ".quad " << str(owner + " " + path) << ',' << str(owner) << ',' << str(path) << '\n';
+    for (const auto &[owner, module, path] : errors)
+        out << ".quad " << str(module + " " + path) << ',' << str(owner) << ',' << str(path) << ',' << str(module) << '\n';
     for (const auto &[value, id] : strings) {
         out << ".Lstr" << id << ":";
         emit_bytes(out, {reinterpret_cast<const uint8_t *>(value.c_str()), value.size() + 1});

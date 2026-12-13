@@ -45,8 +45,9 @@ static ta_status_t seed_errors(ta_error_registry_t *reg, const ta_program_image_
         const ta_static_error_t *e = &p->static_errors[i];
         if (!e->owner || !e->path) return TA_ERR_INVALID_ARG;
         uint32_t id;
-        ta_status_t st = ta_error_intern_with_meta(reg, e->key, e->owner, strlen(e->owner),
-                                                   e->path, strlen(e->path), &id);
+        const char *module = e->module ? e->module : e->owner;
+        ta_status_t st = ta_error_intern_origin(reg, e->key, e->owner, strlen(e->owner),
+                                               module, strlen(module), e->path, strlen(e->path), &id);
         if (st != TA_OK) return st;
         if (id != i + 1) return TA_ERR_INVALID_INDEX;
     }

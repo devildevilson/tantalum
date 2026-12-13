@@ -573,17 +573,21 @@ expr_info analyzer::check_expr(const expr *e, uint32_t expected_tid) {
         ei.target_elem_tid = ftid;
         return record_expr(e, ei);
       }
-      if (res_.types[target_tid].kind != sem_type_kind::class_t) {
-        fail(e->loc, "explicit T{...} construction requires a class type, got " +
+      if (res_.types[target_tid].kind == sem_type_kind::class_t) {
+        bool saved_dc = direct_ctor_ctx_;
+        direct_ctor_ctx_ = false;
+        bool ok_c = check_class_construct(e, target_tid, ei);
+        direct_ctor_ctx_ = saved_dc;
+        if (!ok_c) return ei;
+        return record_expr(e, ei);
+      }
+      if (res_.types[target_tid].kind != sem_type_kind::tuple_t) {
+        fail(e->loc, "explicit T{...} construction requires a class or tuple type, got " +
                      res_.types[target_tid].name);
         return ei;
       }
-      bool saved_dc = direct_ctor_ctx_;
-      direct_ctor_ctx_ = false;
-      bool ok_c = check_class_construct(e, target_tid, true, ei);
-      direct_ctor_ctx_ = saved_dc;
-      if (!ok_c) return ei;
-      return record_expr(e, ei);
+      expected_tid = target_tid;
+      [[fallthrough]];
     }
 
     case expr_kind::tuple_lit: {
@@ -594,6 +598,7 @@ expr_info analyzer::check_expr(const expr *e, uint32_t expected_tid) {
       if (expected_tid != UINT32_MAX && res_.types[expected_tid].kind == sem_type_kind::array_t) {
         const auto &at = res_.types[expected_tid];
         if (e->elems.empty()) {
+          if (!check_implicit_default(expected_tid, e->loc)) return ei;
           ei.type_id = expected_tid;
           ei.is_array_lit = true;
           return record_expr(e, ei);
@@ -675,6 +680,12 @@ expr_info analyzer::check_expr(const expr *e, uint32_t expected_tid) {
       if (e->elems.empty() && expected_tid != UINT32_MAX &&
           res_.types[expected_tid].kind == sem_type_kind::variant_t) {
         if (find_variant_alt(expected_tid, tid_unit_) < 0) {
+          const auto &alts = res_.types[expected_tid].variant_alts;
+          if (allow_custom && alts.size() == 2 && alts[1] == tid_err_ &&
+              res_.types[alts[0]].default_ctor_returns_error) {
+            if (!check_class_construct(e, alts[0], ei)) return ei;
+            return record_expr(e, ei);
+          }
           fail(e->loc, "cannot default-construct a variant without a void alternative; specify an alternative explicitly");
           return ei;
         }
@@ -697,7 +708,7 @@ expr_info analyzer::check_expr(const expr *e, uint32_t expected_tid) {
         }
       }
       if (target_cls != UINT32_MAX) {
-        if (!check_class_construct(e, target_cls, allow_custom, ei)) return ei;
+        if (!check_class_construct(e, target_cls, ei)) return ei;
         return record_expr(e, ei);
       }
 
@@ -707,10 +718,7 @@ expr_info analyzer::check_expr(const expr *e, uint32_t expected_tid) {
           fail(e->loc, "cannot default-construct non-null reference type '" + res_.types[expected_tid].name + "'");
           return ei;
         }
-        if (!res_.types[expected_tid].can_default_construct) {
-          fail(e->loc, "type '" + res_.types[expected_tid].name + "' has no default constructor");
-          return ei;
-        }
+        if (!check_implicit_default(expected_tid, e->loc)) return ei;
         ei.type_id = expected_tid;
         ei.is_tuple_ctor = true;
         return record_expr(e, ei);
@@ -725,6 +733,11 @@ expr_info analyzer::check_expr(const expr *e, uint32_t expected_tid) {
       if (has_named && has_positional) {
         fail(e->loc, "cannot mix named and positional elements in tuple literal");
         return ei;
+      }
+      const sem_type *target = expected_tid != UINT32_MAX && res_.types[expected_tid].kind == sem_type_kind::tuple_t
+                                  ? &res_.types[expected_tid] : nullptr;
+      if (target && has_named && target->is_named_tuple) {
+        ei.field_arg_indices.assign(target->fields.size(), UINT32_MAX);
       }
       std::vector<uint32_t> elem_tids;
       std::set<std::string> seen_names;
@@ -754,19 +767,48 @@ expr_info analyzer::check_expr(const expr *e, uint32_t expected_tid) {
           return ei;
         }
         uint32_t sub_exp = UINT32_MAX;
-        if (expected_tid != UINT32_MAX && res_.types[expected_tid].kind == sem_type_kind::tuple_t &&
-            out_idx < res_.types[expected_tid].fields.size()) {
-          sub_exp = res_.types[expected_tid].fields[out_idx].type_id;
+        if (target && has_named && target->is_named_tuple) {
+          const auto &name = e->elem_names[i];
+          const auto &fields = target->fields;
+          auto it = std::find_if(fields.begin(), fields.end(), [&](const auto &f) { return f.name == name; });
+          if (it == fields.end()) {
+            fail(e->elems[i]->loc, "unknown tuple field '" + name + "'");
+            return ei;
+          }
+          ei.field_arg_indices[it - fields.begin()] = static_cast<uint32_t>(i);
+          sub_exp = it->type_id;
+        } else if (target && out_idx < target->fields.size()) {
+          sub_exp = target->fields[out_idx].type_id;
         }
         expr_info ai = check_expr(e->elems[i].get(), sub_exp);
         if (!ok()) return ei;
         uint32_t dst_tid = (sub_exp != UINT32_MAX) ? sub_exp : ai.type_id;
+        if (!types_assignable(ai.type_id, dst_tid)) {
+          fail(e->elems[i]->loc, "tuple initializer type mismatch: expected " + res_.types[dst_tid].name +
+                               ", got " + res_.types[ai.type_id].name);
+          return ei;
+        }
         if (!prepare_assignment_coercion(e->elems[i].get(), ai.type_id, dst_tid)) return ei;
         elem_tids.push_back(dst_tid);
         out_idx++;
       }
-      ei.type_id = has_named ? intern_named_tuple_type(elem_tids, e->elem_names)
-                             : intern_tuple_type(elem_tids);
+      if (target) {
+        if (elem_tids.size() != target->fields.size()) {
+          fail(e->loc, "tuple initializer arity mismatch for " + target->name);
+          return ei;
+        }
+        for (size_t i = 0; i < elem_tids.size(); ++i) {
+          size_t arg = ei.field_arg_indices.empty() ? i : ei.field_arg_indices[i];
+          if (arg >= elem_tids.size() || !types_assignable(elem_tids[arg], target->fields[i].type_id)) {
+            fail(e->loc, "tuple initializer type mismatch for field '" + target->fields[i].name + "'");
+            return ei;
+          }
+        }
+        ei.type_id = expected_tid;
+      } else {
+        ei.type_id = has_named ? intern_named_tuple_type(elem_tids, e->elem_names)
+                               : intern_tuple_type(elem_tids);
+      }
       return record_expr(e, ei);
     }
 
@@ -1594,17 +1636,9 @@ expr_info analyzer::check_expr(const expr *e, uint32_t expected_tid) {
         }
         res_.error = std::move(saved_err);
       }
-      // Compile-time `.len` on a type-tuple expression (`Ts.len`, `ta::tuple(T).len`)!
       if (e->text == "len" && is_type_expr_arg(e->lhs.get())) {
-        uint32_t ctid = resolve_expr_as_type(e->lhs.get());
-        if (!ok()) return ei;
-        if (res_.types[ctid].kind == sem_type_kind::tuple_t) {
-          ei.type_id = tid_usize_;
-          ei.is_const_int = true;
-          ei.const_int = static_cast<int64_t>(res_.types[ctid].fields.size());
-          ei.is_const_field = true;
-          return record_expr(e, ei);
-        }
+        fail(e->loc, "a type has no '.len' property, use ta::lenof(T)");
+        return ei;
       }
       // Special case inside `ctor`: allow reading initialized `this.field` without triggering full-`this` check
       if (cur_in_ctor_ && e->lhs->kind == expr_kind::this_expr) {
@@ -1645,7 +1679,8 @@ expr_info analyzer::check_expr(const expr *e, uint32_t expected_tid) {
           ei.is_const_field = true;
           return record_expr(e, ei);
         }
-        if (lt.kind == sem_type_kind::tuple_t) {
+        if (lt.kind == sem_type_kind::tuple_t &&
+            std::none_of(lt.fields.begin(), lt.fields.end(), [](const auto &f) { return f.name == "len"; })) {
           ei.type_id = tid_usize_;
           ei.is_const_int = true;
           ei.const_int = static_cast<int64_t>(lt.fields.size());
@@ -2380,8 +2415,8 @@ expr_info analyzer::check_expr(const expr *e, uint32_t expected_tid) {
         return record_expr(e, ei);
       }
 
-      // 2b. Built-in `ta::sizeof(T_or_expr)` and `ta::alignof(T_or_expr)`
-      if (cname == "ta::sizeof" || cname == "ta::alignof") {
+      // Type queries do not evaluate or move the operand.
+      if (cname == "ta::sizeof" || cname == "ta::alignof" || cname == "ta::lenof") {
         if (e->elems.size() != 1) {
           fail(e->loc, cname + "(T_or_expr) expects 1 argument");
           return ei;
@@ -2396,6 +2431,11 @@ expr_info analyzer::check_expr(const expr *e, uint32_t expected_tid) {
         if (!ok()) return ei;
         ei.type_id = tid_usize_;
         ei.is_const_int = true;
+        if (cname == "ta::lenof") {
+          if (!field_count(ttid, e->loc, ei.const_int)) return ei;
+          ei.builtin = expr_builtin_op::lenof_op;
+          return record_expr(e, ei);
+        }
         ei.const_int = (cname == "ta::sizeof") ? static_cast<int64_t>(res_.types[ttid].size)
                                                : static_cast<int64_t>(res_.types[ttid].align);
         ei.builtin = (cname == "ta::sizeof") ? expr_builtin_op::sizeof_op : expr_builtin_op::alignof_op;
@@ -2530,8 +2570,8 @@ expr_info analyzer::check_expr(const expr *e, uint32_t expected_tid) {
         return record_expr(e, ei);
       }
 
-      // 2c3b. Runtime error registry inspection: `ta::error_str(e)` & `ta::error_owner(e)`
-      if (cname == "ta::error_str" || cname == "ta::error_owner") {
+      // 2c3b. Runtime error registry inspection: path, owner and declaring module
+      if (cname == "ta::error_str" || cname == "ta::error_owner" || cname == "ta::error_module") {
         if (e->elems.size() != 1) {
           fail(e->loc, cname + "(e) expects 1 'error' argument");
           return ei;
@@ -2545,7 +2585,8 @@ expr_info analyzer::check_expr(const expr *e, uint32_t expected_tid) {
         res_.uses_rt_hooks = true;
         ei.type_id = intern_view_type(tid_u8_, false);
         ei.builtin = (cname == "ta::error_str") ? expr_builtin_op::error_str_op
-                                                : expr_builtin_op::error_owner_op;
+                   : (cname == "ta::error_module") ? expr_builtin_op::error_module_op
+                                                   : expr_builtin_op::error_owner_op;
         return record_expr(e, ei);
       }
 
@@ -2739,13 +2780,15 @@ expr_info analyzer::check_expr(const expr *e, uint32_t expected_tid) {
         }
         expr_info init_i = check_expr(e->elems[1].get(), elem_tid);
         if (!ok()) return ei;
-        if (!types_assignable(init_i.type_id, elem_tid)) {
+        // A direct constructor writes into the allocation. Its error joins the allocation error.
+        const bool direct = init_i.is_ctor_call && init_i.ctor_class_tid == elem_tid;
+        if (!direct && !types_assignable(init_i.type_id, elem_tid)) {
           fail(e->elems[1]->loc, cname + " initializer type mismatch: expected " +
                                  res_.types[elem_tid].name + ", got " +
                                  res_.types[init_i.type_id].name);
           return ei;
         }
-        if (!prepare_assignment_coercion(e->elems[1].get(), init_i.type_id, elem_tid)) return ei;
+        if (!direct && !prepare_assignment_coercion(e->elems[1].get(), init_i.type_id, elem_tid)) return ei;
         uint32_t owner_tid = (cname == "unique") ? intern_unique_type(elem_tid)
                                                  : intern_shared_type(elem_tid, e->loc);
         if (!ok()) return ei;

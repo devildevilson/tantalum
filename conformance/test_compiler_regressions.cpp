@@ -341,6 +341,29 @@ void test_assert_outside_test(const std::string &ta, const fs::path &fixtures) {
   }
 }
 
+void test_tuple_construction(const std::string &ta, const fs::path &fixtures) {
+  expect_fixture_tests_pass(ta, fixtures / "tuple_construction.ta", __LINE__);
+  const std::string head = "module m\nusing pair = {a:i32, b:bool}\nfn f() { p := pair";
+  expect_compile_fail(head + "{a:=1, c:=true} }", "unknown tuple field", __LINE__);
+  expect_compile_fail(head + "{a:=1, a:=2} }", "duplicate field name", __LINE__);
+  expect_compile_fail(head + "{a:=1} }", "arity mismatch", __LINE__);
+  expect_compile_fail(head + "{b:=1, a:=true} }", "type mismatch", __LINE__);
+  expect_compile_fail("module m\nusing P = {i32,i32}\nfn f() : usize { return P.len }",
+                      "use ta::lenof", __LINE__);
+  expect_compile_fail("module m\nclass C { value:i32; ctor(v:i32) {value=v} }\nfn f() { x:=C{value:=7} }",
+                      "field constructor was replaced", __LINE__);
+  expect_compile_fail("module m\nclass C { value:i32; ctor(v:i32) {value=v} }\nfn f() { t:={value:=7}; x:C=t }",
+                      "bypass the constructor", __LINE__);
+  expect_compile_fail("module m\nfn f() { n := ta::lenof(i32) }", "expects a class or tuple", __LINE__);
+  const std::string cls = "module m\nclass C { ctor {} }\n";
+  for (const char *t : {"unique C", "shared C", "{unique C,i32}", "{x:shared C}", "array(unique C,1)"}) {
+    expect_compile_fail(cls + "fn f() { x : " + t + " = {} }", "has no default constructor", __LINE__);
+  }
+  expect_compile_fail(cls + "pure fn f() { x : {C,i32} = {} }", "non-pure default ctor", __LINE__);
+  expect_compile_fail("module m\nclass C { ctor : error {} }\nfn f() { x : {C,i32} = {} }",
+                      "requires explicit error handling", __LINE__);
+}
+
 void test_compile_time_strings(const std::string &ta, const fs::path &fixtures) {
   expect_fixture_tests_pass(ta, fixtures / "ct_strings_methods.ta", __LINE__);
   const std::string tmpl = "module m\nfn f(xs : vaargs any) : i64 {\n  r : mut i64 = 0\n";
@@ -392,13 +415,21 @@ void test_temporary_mut_args(const std::string &ta, const fs::path &fixtures) {
 // A function declared in an export block and defined below it is the same export as one defined
 // in the block: same contract, same object, in either order.
 void test_export_declarations() {
+  expect_compile_fail("module m\nclass v1 {}\nexport v1 {}", "conflicts with an export block", __LINE__);
+  expect_compile_fail("module m\nimpl { fn f() {} }", "no matching declaration", __LINE__);
+  expect_compile_fail("module m\nclass C {}\nimpl C { fn f() {} }", "no matching declaration", __LINE__);
+  expect_compile_fail("module m\nclass C { fn f() }", "has no implementation", __LINE__);
+  expect_compile_fail("module m\nexport v1 { fn f() }\nfn f() {}", "outside impl", __LINE__);
+  expect_compile_fail("module m\nexport v1 { fn f() }\nimpl v2 { fn f() {} }", "no matching declaration", __LINE__);
+  expect_compile_fail("module m\nfn f()\nimpl { fn f() {} fn f() {} }", "no matching declaration", __LINE__);
+  expect_compile_fail("module m\nnamespace n { fn f() }\nimpl n { pure fn f() {} }", "no matching declaration", __LINE__);
   const std::string inline_src = "module m\nexport c abi(C) {\n"
                                  "  fn add(a : i32, b : i32) : i32 { return a + b }\n"
                                  "  fn scale(a : i32, k : i32 = 3) : i32 { return a * k }\n}\n";
   const std::string decl = "export c abi(C) {\n  fn add(a : i32, b : i32) : i32\n"
                            "  fn scale(a : i32, k : i32 = 3) : i32\n}\n";
-  const std::string defs = "fn add(a : i32, b : i32) : i32 { return a + b }\n"
-                           "fn scale(a : i32, k : i32) : i32 { return a * k }\n";
+  const std::string defs = "impl c {\nfn add(a : i32, b : i32) : i32 { return a + b }\n"
+                           "fn scale(a : i32, k : i32) : i32 { return a * k }\n}\n";
   ta_comp::compile_options opts;
   const auto expected = ta_comp::compile_source(inline_src, opts);
   for (const std::string &src : {"module m\n" + decl + defs, "module m\n" + defs + decl}) {
@@ -432,6 +463,7 @@ int main(int argc, char **argv) {
   test_assert_outside_test(ta, fixtures);
   test_variant_equality(ta, fixtures);
   test_value_and_borrow_rules();
+  test_tuple_construction(ta, fixtures);
   test_compile_time_strings(ta, fixtures);
   test_temporary_mut_args(ta, fixtures);
   test_export_declarations();

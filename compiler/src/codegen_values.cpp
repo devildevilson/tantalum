@@ -73,16 +73,16 @@ LLVMValueRef llvm_emitter::emit_view_elem_eq(LLVMValueRef l, LLVMValueRef r, LLV
 }
 
 
-// `ta::error_str(e)` / `ta::error_owner(e)`: the runtime hook's view for the error code `ev`,
+// The runtime hook returns the path, owner or declaring module for error code `ev`,
 // or an empty view when no hook is registered.
-LLVMValueRef llvm_emitter::emit_error_hook_view(LLVMValueRef ev, bool owner, uint32_t res_tid) {
+LLVMValueRef llvm_emitter::emit_error_hook_view(LLVMValueRef ev, unsigned slot, uint32_t res_tid) {
   LLVMTypeRef i64_ty = LLVMInt64TypeInContext(ctx_);
   LLVMTypeRef i32_ty = LLVMInt32TypeInContext(ctx_);
-  LLVMTypeRef arr_ty = LLVMArrayType2(i64_ty, 3);
+  LLVMTypeRef arr_ty = LLVMArrayType2(i64_ty, 4);
   LLVMValueRef idx0[2] = {LLVMConstInt(i64_ty, 0, 0), LLVMConstInt(i64_ty, 0, 0)};
   LLVMValueRef idx_fn[2] = {
       LLVMConstInt(i64_ty, 0, 0),
-      LLVMConstInt(i64_ty, owner ? 2 : 1, 0)
+      LLVMConstInt(i64_ty, slot, 0)
   };
   LLVMValueRef reg_i = LLVMBuildLoad2(builder_, i64_ty,
                                       LLVMBuildGEP2(builder_, arr_ty, rt_hooks_global_, idx0, 2, "rh.regp"),
@@ -137,7 +137,8 @@ LLVMValueRef llvm_emitter::emit_shared_strong_count(LLVMValueRef sval, uint32_t 
 }
 
 LLVMValueRef llvm_emitter::emit_make_smart(bool is_u, uint32_t elem_tid, uint32_t res_tid, LLVMValueRef init_val,
-                                           const smart_alloc_desc *wa, LLVMValueRef drop_err_slot) {
+                                           const smart_alloc_desc *wa, LLVMValueRef drop_err_slot,
+                                           const sem_fn *ctor, std::vector<LLVMValueRef> ctor_args) {
   const auto &et = sema_.types[elem_tid];
   const auto &ret_vt = sema_.types[res_tid];
   uint32_t owner_tid = ret_vt.variant_alts[0];
@@ -204,6 +205,35 @@ LLVMValueRef llvm_emitter::emit_make_smart(bool is_u, uint32_t elem_tid, uint32_
   LLVMPositionBuilderAtEnd(builder_, ok_bb);
   LLVMValueRef raw_ptr = emit_variant_extract_payload(a_slot, alloc_ret_tid,
                                                       avt.variant_alts[ptr_alt]);
+  if (ctor) {
+    const uint32_t offset = is_u ? uw_hdr_off : sema_.types[owner_tid].shared_payload_off;
+    LLVMValueRef off = LLVMConstInt(i64_ty, offset, 0);
+    ctor_args[0] = LLVMBuildGEP2(builder_, LLVMInt8TypeInContext(ctx_), raw_ptr, &off, 1, "ctor.this");
+    const auto &sym = ctor->elf_symbol;
+    LLVMValueRef err = emit_abi_call(fn_vals_.at(sym), fn_types_.at(sym), fn_abis_.at(sym),
+                                     ctor_args, ctor->ret_type_id);
+    if (ctor->ret_type_id == err_tid) {
+      auto ready = LLVMAppendBasicBlockInContext(ctx_, cur_llvm_fn_, "ctor.ready");
+      auto failed = LLVMAppendBasicBlockInContext(ctx_, cur_llvm_fn_, "ctor.failed");
+      LLVMBuildCondBr(builder_, LLVMBuildIsNull(builder_, err, "ctor.ok"), ready, failed);
+      LLVMPositionBuilderAtEnd(builder_, failed);
+      // The constructor rolled back its own live fields. There is no complete object to drop.
+      const auto &sym_free = wa ? wa->free_sym : sema_.free_fn_sym;
+      LLVMValueRef release[] = {wa ? wa->ctx : nullptr, raw_ptr, LLVMConstInt(i64_ty, alloc_sz, 0),
+                                LLVMConstInt(i64_ty, alloc_al, 0)};
+      auto ferr = LLVMBuildCall2(builder_, fn_types_.at(sym_free), fn_vals_.at(sym_free),
+                                 wa ? release : release + 1, wa ? 4 : 3, "ctor.free");
+      auto trap = LLVMAppendBasicBlockInContext(ctx_, cur_llvm_fn_, "ctor.free.trap");
+      auto rollback = LLVMAppendBasicBlockInContext(ctx_, cur_llvm_fn_, "ctor.rollback");
+      LLVMBuildCondBr(builder_, LLVMBuildIsNull(builder_, ferr, "free.ok"), rollback, trap);
+      LLVMPositionBuilderAtEnd(builder_, trap);
+      emit_runtime_trap("ctor.free");
+      LLVMPositionBuilderAtEnd(builder_, rollback);
+      LLVMBuildStore(builder_, maybe_wrap_variant(err, err_tid, res_tid), res_slot);
+      LLVMBuildBr(builder_, done_bb);
+      LLVMPositionBuilderAtEnd(builder_, ready);
+    }
+  }
   if (is_u) {
     LLVMValueRef off_v = LLVMConstInt(i64_ty, uw_hdr_off, 0);
     LLVMValueRef data_ptr = LLVMBuildGEP2(builder_, LLVMInt8TypeInContext(ctx_), raw_ptr, &off_v, 1, "u.data");
@@ -218,7 +248,7 @@ LLVMValueRef llvm_emitter::emit_make_smart(bool is_u, uint32_t elem_tid, uint32_
     LLVMValueRef neg8 = LLVMConstInt(i64_ty, static_cast<unsigned long long>(-8LL), 1);
     LLVMValueRef del_hdr = LLVMBuildGEP2(builder_, LLVMInt8TypeInContext(ctx_), data_ptr, &neg8, 1, "u.dhdr");
     LLVMBuildStore(builder_, del_fn, del_hdr);
-    if (et.kind != sem_type_kind::unit) {
+    if (init_val && et.kind != sem_type_kind::unit) {
       LLVMBuildStore(builder_, init_val, data_ptr);
     }
     LLVMValueRef uval = LLVMGetUndef(unique_struct_type());
@@ -235,7 +265,7 @@ LLVMValueRef llvm_emitter::emit_make_smart(bool is_u, uint32_t elem_tid, uint32_
                               ? get_or_emit_shared_with_deleter(wa->alloc_tid, wa->free_sym, elem_tid)
                               : get_or_emit_shared_deleter(elem_tid);
     LLVMBuildStore(builder_, del_fn, del_slot);
-    if (et.kind != sem_type_kind::unit) {
+    if (init_val && et.kind != sem_type_kind::unit) {
       LLVMValueRef offp = LLVMConstInt(i64_ty, sema_.types[owner_tid].shared_payload_off, 0);
       LLVMValueRef pay_ptr = LLVMBuildGEP2(builder_, LLVMInt8TypeInContext(ctx_), raw_ptr, &offp, 1, "s.pay");
       LLVMBuildStore(builder_, init_val, pay_ptr);
@@ -251,6 +281,16 @@ LLVMValueRef llvm_emitter::emit_make_smart(bool is_u, uint32_t elem_tid, uint32_
   LLVMBuildBr(builder_, done_bb);
 
   LLVMPositionBuilderAtEnd(builder_, oom_bb);
+  // No call consumed the by-value arguments when allocation failed.
+  if (ctor) {
+    for (size_t i = ctor->params.size(); i-- > 1;) {
+      const auto &p = ctor->params[i];
+      if (param_passed_by_ptr(p, *ctor) || !sema_.types[p.type_id].needs_drop) continue;
+      auto tmp = create_entry_alloca(p.type_id, "oom.arg");
+      LLVMBuildStore(builder_, ctor_args[i], tmp);
+      emit_drop_in_place(tmp, p.type_id, drop_err_slot);
+    }
+  }
   if (et.needs_drop && init_val) {
     LLVMValueRef dtmp = create_entry_alloca(elem_tid, "oom.drop");
     LLVMBuildStore(builder_, init_val, dtmp);

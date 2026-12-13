@@ -14,7 +14,7 @@ static const ta_context_image_t images[] = {
     {"left.tadyn", "org.ta.left", NULL, left, 1},
     {"right.tadyn", "org.ta.right", NULL, right, 1},
 };
-static const ta_static_error_t seed[] = {{"app local", "app", "local"}};
+static const ta_static_error_t seed[] = {{"app local", "app", "local", "app"}};
 _Alignas(4096) uint64_t slots[512];
 _Alignas(4096) static uint32_t ids[1024];
 _Alignas(4096) static uint64_t hooks[512];

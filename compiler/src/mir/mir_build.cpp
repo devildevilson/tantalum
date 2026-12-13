@@ -1689,7 +1689,8 @@ private:
           assign(dst, use_of(zero_of(ei.type_id)), e->loc);
           return;
         }
-        if (e->kind == expr_kind::type_ctor && sema_.types[ei.type_id].kind != sem_type_kind::union_t) {
+        if (e->kind == expr_kind::type_ctor && sema_.types[ei.type_id].kind != sem_type_kind::union_t &&
+            sema_.types[ei.type_id].kind != sem_type_kind::tuple_t) {
           throw unsupported{expr_kind_name(e->kind), e->loc};
         }
         if (sema_.types[ei.type_id].kind == sem_type_kind::union_t && !e->elems.empty()) {
@@ -1850,18 +1851,19 @@ private:
     cur_ = done;
   }
 
-  bool has_tagged_default(uint32_t tid) const {
+  bool requires_element_default(uint32_t tid) const {
     const auto &t = sema_.types[tid];
     if (t.kind == sem_type_kind::variant_t) {
       auto tag = alt_index(t, tid_unit_);
       return tag && *tag != 0;
     }
     if (t.kind == sem_type_kind::array_t) {
-      return t.array_len != 0 && has_tagged_default(t.elem_type_id);
+      return t.array_len != 0 && requires_element_default(t.elem_type_id);
     }
     if (t.kind == sem_type_kind::tuple_t || t.kind == sem_type_kind::class_t) {
+      if (t.has_custom_default_ctor) return true;
       for (const auto &f : t.fields) {
-        if (has_tagged_default(f.type_id)) return true;
+        if (f.default_expr || requires_element_default(f.type_id)) return true;
       }
     }
     return false;
@@ -1879,7 +1881,15 @@ private:
       return operand::constant_of(std::move(c));
     }
     if (t.kind == sem_type_kind::class_t) {
-      if (t.has_custom_default_ctor) throw unsupported{"default constructor of " + t.name, loc};
+      if (t.has_custom_default_ctor) {
+        auto fit = mod_.fns.find(t.default_ctor_symbol);
+        if (fit == mod_.fns.end() || t.default_ctor_returns_error) {
+          throw unsupported{"implicit default constructor of " + t.name, loc};
+        }
+        place obj = place::local(new_temp(tid, loc));
+        emit_call(fit->second, {operand::copy_of(obj)}, place::local(new_temp(tid_unit_, loc)), loc);
+        return operand::move_of(obj);
+      }
       if (t.fields.empty()) return zero_of(tid);
       std::vector<operand> ops;
       for (size_t fi = 0; fi < t.fields.size(); ++fi) ops.push_back(field_default(tid, fi, loc));
@@ -1898,7 +1908,7 @@ private:
       assign(place::local(tmp), variant_rv(tid, *unit, std::nullopt), loc);
       return operand::copy_of(place::local(tmp));
     }
-    if (t.kind == sem_type_kind::array_t && has_tagged_default(tid)) {
+    if (t.kind == sem_type_kind::array_t && requires_element_default(tid)) {
       place arr = place::local(new_temp(tid, loc));
       assign(arr, use_of(zero_of(tid)), loc);
       for_each_array_index(t.array_len, loc, [&](projection_elem index) {
@@ -1977,31 +1987,38 @@ private:
     assign(dst, std::move(rv), e->loc);
   }
 
-  // A user constructor builds the object in place: `call C::ctor(ref mut dst, args...)`.
-  // `ctor : error` gives `variant(C, error)`: the object built in a temporary, or the error.
-  void lower_ctor_call(const expr *e, const expr_info &ei, const place &dst) {
-    const uint32_t ctid = ei.ctor_class_tid;
-    if (!ei.ctor_returns_error && ctid != ei.type_id) throw unsupported{"construction result conversion", e->loc};
-    require_value(ei.type_id, e->loc);
+  // Evaluate constructor arguments once in source order, then arrange them in parameter order.
+  uint32_t ctor_args(const expr *e, const expr_info &ei, std::vector<operand> &args, std::vector<place> &temps) {
     auto fit = mod_.fns.find(ei.resolved_symbol);
     if (fit == mod_.fns.end()) throw unsupported{"constructor of unknown symbol", e->loc};
     const sem_fn &callee = sema_.functions[fit->second];
-    if (callee.params.empty() || callee.params[0].type_id != ctid || callee.params.size() != ei.runtime_arg_indices.size() + 1) {
-      throw unsupported{"constructor signature", e->loc};
-    }
+    if (callee.params.empty() || callee.params[0].type_id != ei.ctor_class_tid ||
+        callee.params.size() != ei.runtime_arg_indices.size() + 1) throw unsupported{"constructor signature", e->loc};
     std::vector<const expr *> es;
-    for (uint32_t ai : ei.runtime_arg_indices) {
-      if (ai >= e->elems.size()) throw unsupported{"constructor arguments", e->loc};
-      es.push_back(e->elems[ai].get());
-    }
-    const place obj = ei.ctor_returns_error ? place::local(new_temp(ctid, e->loc)) : dst;
+    for (const auto &arg : e->elems) es.push_back(arg.get());
+    lower_call_args(callee, es, 1, args, temps, e->loc, &ei.runtime_arg_indices);
+    return fit->second;
+  }
+
+  // For placement, use the checked buffer directly and return only the constructor's status.
+  void lower_ctor_call(const expr *e, const expr_info &ei, const place &dst, const place *placement = nullptr) {
+    const uint32_t ctid = ei.ctor_class_tid;
+    if (!ei.ctor_returns_error && ctid != ei.type_id) throw unsupported{"construction result conversion", e->loc};
+    require_value(ei.type_id, e->loc);
+    const place obj = placement ? *placement : ei.ctor_returns_error ? place::local(new_temp(ctid, e->loc)) : dst;
     std::vector<operand> args;
     std::vector<place> temps;
-    args.push_back(operand::copy_of(obj));
-    lower_call_args(callee, es, 1, args, temps, e->loc);
+    uint32_t ctor = ctor_args(e, ei, args, temps);
+    const sem_fn &callee = sema_.functions[ctor];
+    args.insert(args.begin(), operand::copy_of(obj));
+    if (placement && ei.ctor_returns_error) {
+      emit_call(ctor, std::move(args), dst, e->loc);
+      drop_temps(temps, e->loc);
+      return;
+    }
     if (!ei.ctor_returns_error) {
       local_id unit = new_temp(tid_unit_, e->loc);
-      emit_call(fit->second, std::move(args), place::local(unit), e->loc);
+      emit_call(ctor, std::move(args), place::local(unit), e->loc);
       drop_temps(temps, e->loc);
       return;
     }
@@ -2010,7 +2027,7 @@ private:
     auto err_alt = alt_index(vt, callee.ret_type_id);
     if (vt.kind != sem_type_kind::variant_t || !obj_alt || !err_alt) throw unsupported{"constructor result", e->loc};
     local_id err = new_temp(callee.ret_type_id, e->loc);
-    emit_call(fit->second, std::move(args), place::local(err), e->loc);
+    emit_call(ctor, std::move(args), place::local(err), e->loc);
     drop_temps(temps, e->loc);
     operand ok = bool_temp(binary_rv(binop::eq, operand::copy_of(place::local(err)), int_const(callee.ret_type_id, 0), tid_bool_),
                            e->loc);
@@ -2231,18 +2248,25 @@ private:
       throw unsupported{"literal of " + tt.name, e->loc};
     }
     std::vector<const expr *> es;
-    std::vector<uint32_t> wants;
-    for (size_t i = 0; i < e->elems.size(); ++i) {
+    std::vector<uint32_t> wants(n);
+    for (size_t i = 0; i < n; ++i) {
       const expr *x = e->elems[i].get();
       if (x->kind == expr_kind::spread) throw unsupported{"spread", x->loc};
       es.push_back(x);
-      wants.push_back(is_array ? tt.elem_type_id : tt.fields[i].type_id);
+      size_t arg = ei.field_arg_indices.empty() ? i : ei.field_arg_indices[i];
+      wants[arg] = is_array ? tt.elem_type_id : tt.fields[i].type_id;
     }
     rvalue rv;
     rv.kind = rvalue_kind::aggregate;
     rv.ak = is_array ? aggregate_kind::array : is_class ? aggregate_kind::class_ : aggregate_kind::tuple;
     rv.type_id = ei.type_id;
-    rv.ops = coerce_all(es, wants);
+    // Preserve source evaluation order, then place the values in declaration order.
+    auto args = coerce_all(es, wants);
+    if (ei.field_arg_indices.empty()) {
+      rv.ops = std::move(args);
+    } else {
+      for (uint32_t arg : ei.field_arg_indices) rv.ops.push_back(std::move(args[arg]));
+    }
     assign(dst, std::move(rv), e->loc);
   }
 
@@ -2561,6 +2585,11 @@ private:
     pe.type_id = tt;
     at.proj.push_back(pe);
     const bool stores = t.kind != sem_type_kind::unit && t.size > 0;
+    if (construct && info(e->elems[2].get()).is_ctor_call &&
+        info(e->elems[2].get()).ctor_class_tid == tt) {
+      lower_ctor_call(e->elems[2].get(), info(e->elems[2].get()), dst, &at);
+      return;
+    }
     if (construct && ei.ctor_returns_error) {
       const uint32_t vt = info(e->elems[2].get()).type_id;
       const auto &vtt = sema_.types[vt];
@@ -2669,11 +2698,14 @@ private:
         return true;
       }
       case expr_builtin_op::error_str_op:
+      case expr_builtin_op::error_module_op:
       case expr_builtin_op::error_owner_op: {
         if (e->elems.empty()) throw unsupported{"error_str form", e->loc};
-        const bool owner = ei.builtin == expr_builtin_op::error_owner_op;
+        const auto hook = ei.builtin == expr_builtin_op::error_owner_op ? intrinsic_id::error_owner
+                        : ei.builtin == expr_builtin_op::error_module_op ? intrinsic_id::error_module
+                                                                         : intrinsic_id::error_str;
         operand ev = fixed_value(e->elems[0].get(), info(e->elems[0].get()).type_id);
-        assign(dst, intrinsic_rv(owner ? intrinsic_id::error_owner : intrinsic_id::error_str, ei.type_id, {std::move(ev)}),
+        assign(dst, intrinsic_rv(hook, ei.type_id, {std::move(ev)}),
                e->loc);
         return true;
       }
@@ -3082,7 +3114,12 @@ private:
     t.fn = static_cast<uint32_t>(ei.builtin == expr_builtin_op::make_unique ? intrinsic_id::make_unique
                                                                             : intrinsic_id::make_shared);
     t.type_args = {et, ei.uses_with_alloc ? 1u : 0u};
-    if (sema_.types[et].kind != sem_type_kind::unit) {
+    std::vector<place> temps;
+    const expr *init = e->elems[1].get();
+    const auto &ii = info(init);
+    if (ii.is_ctor_call && ii.ctor_class_tid == et) {
+      t.type_args.push_back(ctor_args(init, ii, t.args, temps));
+    } else if (sema_.types[et].kind != sem_type_kind::unit) {
       local_id v = new_temp(et, e->loc);
       coerce_into(e->elems[1].get(), et, place::local(v));
       t.args.push_back(operand::move_of(place::local(v)));
@@ -3104,6 +3141,7 @@ private:
     t.target = next;
     terminate(std::move(t));
     cur_ = next;
+    drop_temps(temps, e->loc);
   }
 
   // Field `j` of the spread tuple at `tup` as `want`, in a temporary: read (with user `copy`);
@@ -3277,9 +3315,15 @@ private:
   // made for an argument passed by address belongs to the caller: it goes to `temps`, to be
   // dropped right after the call.
   void lower_call_args(const sem_fn &callee, const std::vector<const expr *> &es, size_t first_param,
-                       std::vector<operand> &out, std::vector<place> &temps, source_loc loc) {
+                       std::vector<operand> &out, std::vector<place> &temps, source_loc loc,
+                       const std::vector<uint32_t> *order = nullptr) {
+    std::vector<uint32_t> param;
+    if (order) {
+      param.resize(es.size());
+      for (uint32_t i = 0; i < order->size(); ++i) param[order->at(i)] = i;
+    }
     for (size_t i = 0; i < es.size(); ++i) {
-      const auto &p = callee.params[first_param + i];
+      const auto &p = callee.params[first_param + (order ? param[i] : i)];
       const auto &pt = sema_.types[p.type_id];
       if (!is_value(p.type_id)) throw unsupported{"call of '" + callee.source_name + "' with parameter type " + pt.name, loc};
       if (p.is_this && first_param + i == 0) {
@@ -3327,6 +3371,11 @@ private:
       } else {
         out.push_back(coerce(es[i], p.type_id, any_call(es, i + 1)));
       }
+    }
+    if (order) {
+      auto evaluated = std::move(out);
+      out.clear();
+      for (uint32_t arg : *order) out.push_back(std::move(evaluated.at(arg)));
     }
   }
 

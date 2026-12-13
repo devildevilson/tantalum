@@ -34,7 +34,8 @@ bool inspect_startup(const std::vector<uint8_t> &bytes);
 struct Startup {
     std::vector<uint8_t> roots;
     std::vector<std::vector<uint8_t>> documents;
-    std::vector<std::pair<std::string, std::string>> errors; // module, path, in ID order
+    struct Error { std::string owner, module, path; };
+    std::vector<Error> errors; // in ID order
     std::filesystem::path archive;
 
     bool assemble(const std::filesystem::path &scratch, const std::filesystem::path &destination,

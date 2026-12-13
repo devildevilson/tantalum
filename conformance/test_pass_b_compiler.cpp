@@ -674,7 +674,7 @@ void test_import_mod_parity(const std::string &ta_bin, const fs::path &tmp) {
       "magic : const i32 = 100\n"
       "union bits { f : f32; u : u32 }\n"
       "pure fn add_one(x : i32) : i32\n"
-      "pure fn add_one(x : i32) : i32 { return x + 1 }\n"
+      "impl { pure fn add_one(x : i32) : i32 { return x + 1 } }\n"
       "unsafe fn raw_u(b : bits) : u32 { return b.u }\n");
 
   write_text(mod_root / "acme" / "mid.ta",

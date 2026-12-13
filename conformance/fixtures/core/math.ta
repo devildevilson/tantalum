@@ -18,6 +18,10 @@ interface has_area : has_xy {
 class point abi(std) from has_xy
 
 impl point {
+  fn sum_xy() : i32
+  mut fn translate(dx : i32, dy : i32)
+}
+impl point {
   fn sum_xy() : i32 {
     return this.x + this.y
   }

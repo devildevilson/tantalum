@@ -810,14 +810,16 @@ void llvm_emitter::declare_module_consts() {
 void llvm_emitter::declare_rt_hooks() {
   if (!sema_.uses_rt_hooks) return;
   LLVMTypeRef i64_ty = LLVMInt64TypeInContext(ctx_);
-  LLVMTypeRef arr_ty = LLVMArrayType2(i64_ty, 3);
-  LLVMValueRef zeros[3] = {
+  LLVMTypeRef arr_ty = LLVMArrayType2(i64_ty, 4);
+  // The loader replaces the record length with the registry pointer. Legacy triples start at zero.
+  LLVMValueRef hooks[4] = {
+      LLVMConstInt(i64_ty, 4, 0),
       LLVMConstInt(i64_ty, 0, 0),
       LLVMConstInt(i64_ty, 0, 0),
       LLVMConstInt(i64_ty, 0, 0)
   };
   LLVMValueRef g = LLVMAddGlobal(mod_, arr_ty, "__ta_rt_hooks");
-  LLVMSetInitializer(g, LLVMConstArray2(i64_ty, zeros, 3));
+  LLVMSetInitializer(g, LLVMConstArray2(i64_ty, hooks, 4));
   LLVMSetGlobalConstant(g, 0);
   LLVMSetLinkage(g, LLVMPrivateLinkage);
   LLVMSetSection(g, TA_SEC_RT_HOOKS);
@@ -1066,6 +1068,14 @@ bool llvm_emitter::build_exported_taexps(std::vector<emitted_export_block> &out_
       }
     }
   };
+
+  // A block may consist solely of public errors. An imported v1 is another contract.
+  auto public_error = [](const sem_error_def &e) {
+    return !e.export_block.empty() && e.decl_module.empty() && e.decl_alias.empty();
+  };
+  for (const auto &e : sema_.errors) {
+    if (public_error(e)) blocks.try_emplace(e.export_block);
+  }
 
   for (uint32_t iidx = 0; iidx < sema_.ifaces.size(); ++iidx) {
     const auto &ifc = sema_.ifaces[iidx];
@@ -1426,7 +1436,7 @@ bool llvm_emitter::build_exported_taexps(std::vector<emitted_export_block> &out_
 
     std::vector<const char *> pub_errs;
     for (const auto &ed : sema_.errors) {
-      if (ed.export_block == blk_name) pub_errs.push_back(ed.path.c_str());
+      if (public_error(ed) && ed.export_block == blk_name) pub_errs.push_back(ed.path.c_str());
     }
 
     // Exported module constants: their values join the ConstDef table, named by ValueDef.

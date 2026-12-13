@@ -46,6 +46,7 @@ void merge_module_ast(module_ast &dst, module_ast &&src) {
   append_vec(dst.enums, std::move(src.enums));
   append_vec(dst.interfaces, std::move(src.interfaces));
   append_vec(dst.classes, std::move(src.classes));
+  append_vec(dst.export_blocks, std::move(src.export_blocks));
   append_vec(dst.impls, std::move(src.impls));
   append_vec(dst.functions, std::move(src.functions));
   append_vec(dst.tests, std::move(src.tests));
@@ -370,8 +371,14 @@ compile_output compile_source(const std::string &source, const compile_options &
     }
   }
 
-  bind_export_declarations(parsed.mod);
-  for (auto &rm : resolved_mods) bind_export_declarations(rm.ast);
+  auto bind = [&](module_ast &module) {
+    auto error = bind_implementations(module);
+    if (error.empty()) return true;
+    out.error = "sema error: " + error;
+    return false;
+  };
+  if (!bind(parsed.mod)) return out;
+  for (auto &rm : resolved_mods) if (!bind(rm.ast)) return out;
 
   sema_context sctx;
   sctx.target_triplet = opts.target_triplet;
