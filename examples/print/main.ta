@@ -1,0 +1,11 @@
+// SPDX-FileCopyrightText: 2026 Tantalum Project Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+import std/fmt::v1 as fmt
+
+fn main(args : view(view(u8))) : variant(i32, error) {
+  fmt::print("Hello, {}!", "world") or return
+  fmt::println() or return
+  fmt::println("mask = {:#06x}, value = {:.2f}", 255, 3.14159) or return
+  return 0
+}

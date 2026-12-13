@@ -30,16 +30,19 @@ function(compile_fails name pattern)
   endif()
 endfunction()
 
+execute_process(
+  COMMAND "${TA}" compile "${STDLIB}/std/io/io.ta" -o "${WORK}/io.taobj"
+  OUTPUT_QUIET COMMAND_ERROR_IS_FATAL ANY
+)
+
 if(CASE STREQUAL "fmt")
-  run_tests("${STDLIB}/std/fmt/fmt.ta")
+  run_tests("${STDLIB}/std/fmt/fmt.ta" -I "${STDLIB}" --link "${WORK}/io.taobj")
 
 elseif(CASE STREQUAL "fmt_import")
-  foreach(mod fmt io)
-    execute_process(
-      COMMAND "${TA}" compile "${STDLIB}/std/${mod}/${mod}.ta" -o "${WORK}/${mod}.taobj"
-      OUTPUT_QUIET COMMAND_ERROR_IS_FATAL ANY
-    )
-  endforeach()
+  execute_process(
+    COMMAND "${TA}" compile "${STDLIB}/std/fmt/fmt.ta" -I "${STDLIB}" -o "${WORK}/fmt.taobj"
+    OUTPUT_QUIET COMMAND_ERROR_IS_FATAL ANY
+  )
 
   # The program's own names equal to the library's inner ones change nothing in it.
   set(app_decls [=[
@@ -109,7 +112,8 @@ test "errors of the modules of one library" {
   # `aux` has an inner error named like one of the program's.
   file(WRITE "${WORK}/t/aux.ta" "module t/aux\nerror oops\nexport v1 {\n  fn get() : error { return oops }\n}\n")
   execute_process(COMMAND "${TA}" compile "${WORK}/t/aux.ta" -o "${WORK}/aux.taobj" OUTPUT_QUIET COMMAND_ERROR_IS_FATAL ANY)
-  run_tests("${WORK}/app.ta" -I "${STDLIB}" -I "${WORK}" --link "${WORK}/fmt.taobj" --link "${WORK}/aux.taobj")
+  run_tests("${WORK}/app.ta" -I "${STDLIB}" -I "${WORK}" --link "${WORK}/fmt.taobj"
+            --link "${WORK}/io.taobj" --link "${WORK}/aux.taobj")
 
   # A program writing what it formats; an error prints its path in the module declaring it and
   # that module. The program's own `closed` is another error than the one of std/io.
@@ -145,7 +149,70 @@ fn main(args : view(view(u8))) : variant(i32, error) {
     message(FATAL_ERROR "main: expected [${want}], got exit ${status}, stdout [${out}], stderr [${err}]")
   endif()
 
+  # Only fmt is imported by the caller. Exercise all three writer operations
+  # across buffer boundaries, including a newline after an exactly full buffer.
+  file(WRITE "${WORK}/print.ta" [=[
+import std/fmt::v1 as fmt
+
+static calls : mut i32 = 0
+error rejected
+class reject {
+  fn format(w : ref mut fmt::writer, sp : fmt::spec) : error { return rejected }
+}
+class wide {
+  fn format(w : ref mut fmt::writer, sp : fmt::spec) : error {
+    calls += 1
+    w.repeat('x', 8191) or return
+    w.put("yz") or return
+    n := w.len()
+    fmt::write(w, "({})", n) or return
+  }
+}
+
+fn main(args : view(view(u8))) : variant(i32, error) {
+  if args.len > 1 {
+    fmt::println("{}", wide{}) or return
+    return 0
+  }
+  if fmt::println("{}", reject{}) != rejected { return 3 }
+  fmt::print("") or return
+  fmt::print("Hello, {}!", "world") or return
+  fmt::println() or return
+  fmt::println("{{{1:#06x}}} {0:.2f} {2}", 2.675, 255, true) or return
+  fmt::println("{}", wide{}) or return
+  fmt::println("{:>4096}", "z") or return
+  fmt::println("done") or return
+  if calls != 1 { return 4 }
+  return 0
+}
+]=])
+  string(REPEAT "x" 8191 xs)
+  string(REPEAT " " 4095 pad)
+  set(want "Hello, world!\n{0x00ff} 2.67 true\n${xs}yz(8193)\n${pad}z\ndone\n")
+  foreach(opt -O0 -O2)
+    execute_process(COMMAND "${TA}" compile --exe "${WORK}/print.ta" -I "${STDLIB}" ${opt} -o "${WORK}/print.taobj"
+                    OUTPUT_QUIET COMMAND_ERROR_IS_FATAL ANY)
+    execute_process(COMMAND "${TA}" link --exe --in "${WORK}/print.taobj" --in "${WORK}/fmt.taobj"
+                    --in "${WORK}/io.taobj" --out "${WORK}/print" OUTPUT_QUIET COMMAND_ERROR_IS_FATAL ANY)
+    execute_process(COMMAND "${WORK}/print" RESULT_VARIABLE status OUTPUT_VARIABLE out ERROR_VARIABLE err)
+    if(NOT status STREQUAL "0" OR NOT out STREQUAL want OR NOT err STREQUAL "")
+      message(FATAL_ERROR "print ${opt}: exit ${status}, unexpected output, stderr [${err}]")
+    endif()
+    foreach(arg "" "long")
+      execute_process(COMMAND sh -c "exec \"$0\" \"$@\" >/dev/full" "${WORK}/print" ${arg}
+                      RESULT_VARIABLE status ERROR_VARIABLE err)
+      if(NOT status STREQUAL "16" OR NOT err STREQUAL "error: no_space (std/io)\n")
+        message(FATAL_ERROR "print ${opt} ${arg}: exit ${status}, stderr [${err}]")
+      endif()
+    endforeach()
+  endforeach()
+
   # A format string the arguments do not fit is a compile error at the call.
+  set(print_head "module bad\nimport std/fmt::v1 as fmt\nfn f() : error {\n")
+  file(WRITE "${WORK}/bad_print.ta" "${print_head}  fmt::print(\"{} {}\", 1) or return\n}\n")
+  compile_fails(bad_print "a field has no argument")
+  file(WRITE "${WORK}/bad_println.ta" "${print_head}  fmt::println(\"{:x}\", \"text\") or return\n}\n")
+  compile_fails(bad_println "the field type does not suit its argument")
   set(bad_head "module bad\nimport std/fmt::v1 as fmt\nfn f(b : view(mut u8)) : usize {\n")
   file(WRITE "${WORK}/bad_count.ta" "${bad_head}  return fmt::to(b, \"{} {}\", 1) or { 0 }\n}\n")
   compile_fails(bad_count "fmt.ta:sema error: [0-9]+:[0-9]+: compile_error: format string: a field has no argument\n  note: in 'write' called at [^\n]*fmt.ta:[0-9]+:[0-9]+\n  note: in 'fmt::to' called at [^\n]*bad_count.ta:4:10")

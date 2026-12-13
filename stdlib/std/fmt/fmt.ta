@@ -1,13 +1,14 @@
 // SPDX-FileCopyrightText: 2026 Tantalum Project Contributors
 // SPDX-License-Identifier: MPL-2.0
 //
-// Formatting into a caller's buffer.
+// Formatting to standard output or a caller's buffer.
 //
+//   fmt::println("{} of {:>4}: {:#x}", name, count, mask) or return
 //   n := fmt::to(buf, "{} of {:>4}: {:#x}", name, count, mask) or return
 //
-// The format string of `to` is parsed while compiling: a broken string, a wrong number of
-// arguments or a specification an argument's type does not take is a compile error, and the
-// program only copies the literal pieces and writes the values. `to_rt` takes a format
+// The format string of `print`, `println`, `to` and `write` is parsed while compiling.
+// A broken string, missing or extra arguments and incompatible field types are compile
+// errors. The program only copies the literal pieces and writes the values. `to_rt` takes a format
 // string known only at run time, parses it with the same code and reports the same problems
 // as errors.
 //
@@ -44,6 +45,8 @@
 
 module std/fmt
 
+import std/io::v1 as io
+
 export v1 {
   error no_room    // the buffer is too small; its start holds what fit
   error bad_format // a run-time format string is broken
@@ -62,19 +65,29 @@ export v1 {
     kind : u8 = 0    // 0 for the default, or 'd', 'x', 'X', 'b', 'o', 'e', 'E', 'f', 'F', 'g', 'G', 's'
   }
 
-  // The bytes written so far into a caller's buffer.
+  // A fixed buffer for to/to_rt, or a staging buffer for standard output.
   class writer {
     _out : view(mut u8)
     _len : usize = 0
+    _stdout : bool = false
+    _sent : usize = 0
 
+    // Total byte count, including any chunks already sent.
     fn len() : usize
-    // Writes `bytes`; when they do not fit, writes the part that does and fails.
+    mut fn _flush() : error
+    // With a fixed buffer, writes the part that fits and fails on overflow.
     mut fn put(bytes : view(u8)) : error
     // Writes the byte `c`.
     mut fn byte(c : u8) : error
     // Writes `n` copies of `c`.
     mut fn repeat(c : u8, n : usize) : error
   }
+
+  // Format to standard output. A failure can leave a prefix already written.
+  fn print(F : const view(u8), xs : vaargs any) : error
+  // As print, with a trailing LF. With no arguments, write just the LF.
+  fn println(F : const view(u8), xs : vaargs any) : error
+  fn println() : error
 
   // Formats `xs` into `out` by the compile-time format string `F`; returns the length written.
   fn to(out : view(mut u8), F : const view(u8), xs : vaargs any) : variant(usize, error)
@@ -90,32 +103,45 @@ export v1 {
 // The exported functions
 
 impl writer {
-  fn len() : usize { return _len }
+  fn len() : usize { return _sent + _len }
 
-  mut fn put(bytes : view(u8)) : error {
-    for c := bytes {
-      if _len == _out.len { return no_room }
-      _out[_len] = c
-      _len += 1
+  mut fn _flush() : error {
+    if !_stdout || _out.len == 0 { return no_room }
+    if _len != 0 {
+      io::write_all(io::stdout(), _out.slice(0, _len)) or return
+      _sent += _len
+      _len = 0
     }
   }
 
+  mut fn put(bytes : view(u8)) : error {
+    for c := bytes { this.byte(c) or return }
+  }
+
   mut fn byte(c : u8) : error {
-    if _len == _out.len { return no_room }
+    if _len == _out.len { this._flush() or return }
     _out[_len] = c
     _len += 1
   }
 
   mut fn repeat(c : u8, n : usize) : error {
-    for i := 0..n {
-      if _len == _out.len { return no_room }
-      _out[_len] = c
-      _len += 1
-    }
+    for i := 0..n { this.byte(c) or return }
   }
 }
 
 impl v1 {
+  fn print(F : const view(u8), xs : vaargs any) : error {
+    print_impl(false, F, ...xs) or return
+  }
+
+  fn println(F : const view(u8), xs : vaargs any) : error {
+    print_impl(true, F, ...xs) or return
+  }
+
+  fn println() : error {
+    io::write_all(io::stdout(), "\n") or return
+  }
+
   fn to(out : view(mut u8), F : const view(u8), xs : vaargs any) : variant(usize, error) {
     w : mut writer = {_out := out}
     write(w, F, ...xs) or return
@@ -207,6 +233,16 @@ impl v1 {
       ta::compile_error(type_problem(tc, 0, false))
     }
   }
+}
+
+// Flush while formatting so a long field and a user-defined format method
+// both run once, regardless of the size of the output.
+fn print_impl(line : bool, F : const view(u8), xs : vaargs any) : error {
+  buf : mut array(u8, 4096) = {}
+  w : mut writer = {_out := buf.view_mut(), _stdout := true}
+  write(w, F, ...xs) or return
+  if line { w.byte('\n') or return }
+  w._flush() or return
 }
 
 // ---------------------------------------------------------------------------

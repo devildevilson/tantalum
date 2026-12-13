@@ -38,6 +38,27 @@ cmake --build build
 ctest --test-dir build --output-on-failure
 ```
 
+### Форматированный вывод
+
+В [примере print](examples/print/main.ta) вызов `fmt::print("Hello, {}!", "world")` печатает приветствие, а `fmt::println()` переводит строку. Для вывода с переводом строки за один вызов подходит `fmt::println("mask = {:#06x}, value = {:.2f}", 255, 3.14159) or return`. Компилятор проверяет формат и аргументы. Ошибки записи возвращаются в программу.
+
+`std/fmt` содержит шаблоны, поэтому пример подключает его исходники через `-I stdlib`. При линковке нужны объекты `std/fmt` и `std/io`.
+
+```bash
+ta=./build/tools/ta
+mkdir -p build/print
+$ta compile stdlib/std/io/io.ta -o build/print/io.taobj
+$ta compile stdlib/std/fmt/fmt.ta -I stdlib -o build/print/fmt.taobj
+$ta compile --exe examples/print/main.ta -I stdlib -o build/print/main.taobj
+$ta link --exe --in build/print/main.taobj --in build/print/fmt.taobj --in build/print/io.taobj --out build/print/demo
+./build/print/demo
+```
+
+```text
+Hello, world!
+mask = 0x00ff, value = 3.14
+```
+
 ### Экспериментальный C-bootstrap для стартовых `.tadyn`
 
 Для этой цели нужны статическая glibc и архив libsodium под целевую платформу. Путь к архиву задаётся при конфигурации. Без него остаются доступны обычная сборка и API контекста.
