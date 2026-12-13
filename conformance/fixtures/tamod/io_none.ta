@@ -1,0 +1,8 @@
+// SPDX-FileCopyrightText: 2026 Tantalum Project Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+import demo/greet::t as g
+
+fn main(args : view(view(u8))) : variant(i32, error) {
+  return g::fd_of(i32)
+}

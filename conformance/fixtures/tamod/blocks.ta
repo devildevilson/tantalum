@@ -1,0 +1,20 @@
+// SPDX-FileCopyrightText: 2026 Tantalum Project Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+// Two blocks of one module over one counter.
+module demo/blocks
+
+static n : mut i32 = 0
+
+fn bump() : i32 {
+  n += 1
+  return n
+}
+
+export v1 {
+  fn first() : i32 { return bump() }
+}
+
+export v2 {
+  fn second() : i32 { return bump() }
+}

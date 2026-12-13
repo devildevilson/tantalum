@@ -163,6 +163,10 @@ public:
   analyzer(const module_ast &ast, bool include_tests, const sema_context &ctx)
       : ast_(ast), include_tests_(include_tests), ctx_(ctx) {}
 
+  ~analyzer();
+  analyzer(const analyzer &) = delete;
+  analyzer &operator=(const analyzer &) = delete;
+
   sema_result run();
 
 private:
@@ -522,13 +526,54 @@ private:
                         const std::unordered_map<std::string, const type_expr *> *local_usings = nullptr,
                         const std::unordered_map<std::string, uint32_t> *ct_types = nullptr,
                         const std::unordered_map<std::string, ct_const_val> *ct_consts = nullptr);
-  bool load_library_import(const import_decl &imp);
-  static std::string qual_in_source_mod(const std::string &alias,
+  // Modules of this analysis. Each is registered once, its names under the prefix of its name
+  // (`demo/counter::v1::def`); an import makes its alias a path into that scope, so every alias
+  // reaches the same declarations. A binary contract presented for a block of a module is the
+  // binding of that block: a function the contract holds is called through it, from the
+  // importer's code and from code of any module alike.
+  struct module_inst {
+    std::string prefix;                // "demo/counter::"
+    uint32_t scope = UINT32_MAX;       // read from source: its scope
+    bool loading = false;
+    bool direct = false;               // imported by the module being compiled
+    std::set<std::string> own_aliases; // its own imports: names in its scope, not visible through it
+    struct {
+      std::string error, file;
+      uint32_t line = 0, col = 0;
+    } failure;                         // its declarations could not be registered
+  };
+  std::map<std::string, module_inst> modules_;
+  std::set<std::string> direct_modules_; // the modules the module being compiled imports
+  struct block_binding {
+    std::string module, block;
+    std::string alias;                 // of the import requirements and the import map
+    bool direct = false;               // an import of the module being compiled names the block
+    bool loaded = false;               // contract-only: its names are registered
+    uint32_t order = 0;
+    const imported_export_input *input = nullptr;
+    ta_export_view_t view{};
+    std::array<uint8_t, 32> api_hash{};
+  };
+  std::map<std::pair<std::string, std::string>, block_binding> bindings_;
+  const resolved_source_module *find_source_module(const std::string &name) const;
+  static std::string source_module_name(const resolved_source_module &m);
+  bool plan_bindings();
+  block_binding *binding_of(const std::string &module, const std::string &block);
+  // Resolves `imp`, written in the module being compiled or in an imported one, and makes
+  // `alias_prefix` (`alias::`, or `<module>::alias::` for a module's own import) a path to the
+  // scope it names.
+  bool import_module(const import_decl &imp, const std::string &alias_prefix);
+  bool load_contract_names(block_binding &b, source_loc loc);
+  bool load_source_names(const resolved_source_module &m, const std::string &name, source_loc loc);
+  // Function `sf` of the contract `b` (its spelling there `taex_name`): called through it.
+  bool route_to_contract(sem_fn &sf, block_binding &b, const std::string &taex_name, source_loc loc);
+  void alias_scope(const std::string &alias_prefix, const std::string &target, const std::set<std::string> &hidden,
+                   bool overwrite = true);
+  void build_selection_report();
+  static std::string qual_in_source_mod(const std::string &base,
                                         const std::string &exp_blk,
                                         const std::string &ns_pfx,
-                                        const std::string &name,
-                                        const std::string &scope_filter = "");
-  bool load_source_module_import(const import_decl &imp);
+                                        const std::string &name);
   bool check_type_exportable(uint32_t tid, const std::string &ctx_name, bool is_c_abi, std::set<uint32_t> &seen);
   bool verify_export_abis();
   bool flatten_interface(const std::string &name, std::set<std::string> &visiting);

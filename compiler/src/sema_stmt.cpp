@@ -805,6 +805,7 @@ bool analyzer::check_stmt(const stmt *s) {
             return false;
           }
           ai.error_sym = res_.errors[erit->second].slot_symbol;
+          res_.errors[erit->second].used = true;
           minfo.match_arms.push_back(ai);
           if (!check_block(arm.body)) return false;
         }

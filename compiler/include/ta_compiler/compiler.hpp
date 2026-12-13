@@ -16,6 +16,7 @@ struct imported_export_input {
   std::string lib_name;        // e.g. "lib_a"
   std::string block_name;      // e.g. "v1"
   std::vector<uint8_t> bytes;  // raw .taexp bytes
+  bool found_by_search = false; // found in a search root rather than given explicitly
 };
 
 struct imported_module_input {
@@ -35,6 +36,8 @@ struct compile_options {
   // List every finding of the flow analyses (moves, initialization, return paths, borrows) in
   // `compile_output::flow_report`, not only the first one, which is still the error.
   bool flow_report = false;
+  // Fill `compile_output::selection_report`: for each call, where the code it runs comes from.
+  bool selection_report = false;
   std::vector<imported_export_input> library_exports;
   std::vector<imported_module_input> source_modules;
   std::vector<std::string> sys_roots;    // system search roots (searched first)
@@ -79,6 +82,14 @@ struct compile_output {
   // `compile_options::flow_report`: one line per finding, "<check> in <function>: <line>:<col>:
   // <message>"; a finding on a compiler temporary (a defect of the lowering) starts with "internal ".
   std::vector<std::string> flow_report;
+  // `compile_options::selection_report`: the bound blocks ("binding <module>::<block> ..."), then
+  // one line per call before optimization, "<file>:<line>:<col> <caller> -> <declaration> [export
+  // <block>] <decision>". The decision is "taex <module>::<block> fn=<name>#<index> alias=<alias>
+  // api=<hash prefix>" for a call through a binary contract, "object <module>" for code of an
+  // imported module's own object, "here <module>" for its body compiled into this object (a
+  // template instance), "local" for this module's code and "const" for a call evaluated at
+  // compile time.
+  std::vector<std::string> selection_report;
   std::vector<compiled_test_entry> tests;
   std::string error;
   std::string error_file;

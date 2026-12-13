@@ -1,0 +1,18 @@
+// SPDX-FileCopyrightText: 2026 Tantalum Project Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+module demo/shapes
+
+export v1 {
+  class point {
+    x : i32 = 0
+    y : i32 = 0
+    fn diff() : i32 { return y - x }
+  }
+  fn make(x : i32) : point { return point{x := x, y := 2 * x} }
+  fn sum(p : point) : i32 { return p.x + p.y }
+}
+
+namespace util {
+  fn twice(T : type, p : v1::point) : i32 { return 2 * v1::sum(p) }
+}

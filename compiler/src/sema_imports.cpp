@@ -5,565 +5,260 @@
 
 namespace ta_comp {
 
-bool analyzer::load_library_import(const import_decl &imp) {
-  const std::string want_blk = imp.block.empty() ? "v1" : imp.block;
-  const imported_export_input *found = nullptr;
-  if (ctx_.library_exports) {
-    for (const auto &e : *ctx_.library_exports) {
-      if (e.lib_name == imp.primary && e.block_name == want_blk) {
-        found = &e;
-        break;
-      }
+analyzer::~analyzer() {
+  for (auto &[key, b] : bindings_) {
+    if (b.input) ta_export_view_free(&b.view);
+  }
+}
+
+
+std::string analyzer::source_module_name(const resolved_source_module &m) {
+  return m.ast.module_name.empty() ? m.mod_name : m.ast.module_name;
+}
+
+
+const resolved_source_module *analyzer::find_source_module(const std::string &name) const {
+  if (!ctx_.source_modules) return nullptr;
+  for (const auto &m : *ctx_.source_modules) {
+    if (m.mod_name == name || m.ast.module_name == name) return &m;
+  }
+  return nullptr;
+}
+
+
+// Every contract presented to the compiler binds its block. Its import requirements carry the
+// alias of the first import of the module being compiled that names the block, or else the
+// canonical `module::block`. A contract is read when a declaration needs it.
+bool analyzer::plan_bindings() {
+  if (!ctx_.library_exports) return true;
+  uint32_t order = 0;
+  for (const auto &e : *ctx_.library_exports) {
+    auto [it, fresh] = bindings_.try_emplace({e.lib_name, e.block_name});
+    if (!fresh) continue; // the first one presented
+    block_binding &b = it->second;
+    b.module = e.lib_name;
+    b.block = e.block_name;
+    b.order = order++;
+    const bool has_source = find_source_module(e.lib_name) != nullptr;
+    for (const auto *imp : flat_imports_) {
+      if (imp->primary != e.lib_name || imp->is_source_mod) continue;
+      const std::string blk = imp->block.empty() && !has_source ? std::string("v1") : imp->block;
+      if (blk != e.block_name) continue;
+      b.alias = imp->alias.empty() ? imp->primary : imp->alias;
+      b.direct = true;
+      break;
     }
-  }
-  if (!found) {
-    fail(imp.loc, "missing .taexp export contract for library import '" +
-                  imp.primary + "::" + want_blk + "'");
-    return false;
-  }
-
-  ta_export_view_t view{};
-  ta_status_t st = ta_parse_export_block(found->bytes.data(), found->bytes.size(), &view);
-  if (st != TA_OK) {
-    fail(imp.loc, "invalid .taexp for '" + imp.primary + "::" + imp.block + "': " +
-                  ta_status_str(st));
-    return false;
-  }
-
-  if (!ctx_.target_triplet.empty() && ctx_.target_triplet != view.header.target_triplet) {
-    std::string got = view.header.target_triplet;
-    ta_export_view_free(&view);
-    fail(imp.loc, "target triplet mismatch in '" + imp.primary + "::" + imp.block +
-                  "': expected " + ctx_.target_triplet + ", got " + got);
-    return false;
-  }
-
-  const std::string alias = imp.alias.empty() ? imp.primary : imp.alias;
-  res_.library_imports.push_back({alias, imp.primary, want_blk});
-
-  // 1a. Pre-allocate imported interfaces from IfaceDef[]
-  std::vector<uint32_t> wire_iface_to_local(view.header.iface_count, 0);
-  for (uint32_t i = 0; i < view.header.iface_count; ++i) {
-    std::string ifname = pool_str(view.strings, view.ifaces[i].name_str);
-    std::string qifname = alias + "::" + ifname;
-    sem_iface si;
-    si.name = qifname;
-    uint32_t lidx = static_cast<uint32_t>(res_.ifaces.size());
-    res_.ifaces.push_back(std::move(si));
-    iface_idx_by_name_[qifname] = lidx;
-    wire_iface_to_local[i] = lidx;
-  }
-
-  // 1b. Pre-allocate nominal types (CLASS, TUPLE, RUNTIME_IFACE) from TypeDef[] (TypeId = TA_TYPE_USER_BASE + i)
-  std::unordered_map<uint32_t, uint32_t> wire_to_local;
-  for (uint32_t i = 0; i < view.header.type_count; ++i) {
-    const auto &wt = view.types[i];
-    uint32_t wtid = TA_TYPE_USER_BASE + i;
-    std::string tname = pool_str(view.strings, wt.name_str);
-    if (wt.kind == TA_TYPE_KIND_CLASS) {
-      sem_type stype;
-      stype.kind = sem_type_kind::class_t;
-      stype.name = alias + "::" + tname;
-      stype.abi_profile = wt.abi_profile_str ? pool_str(view.strings, wt.abi_profile_str)
-                                             : std::string(view.header.abi_profile);
-      stype.has_explicit_abi = true;
-      stype.size = wt.size;
-      stype.align = wt.align ? wt.align : 1u;
-      uint32_t ltid = static_cast<uint32_t>(res_.types.size());
-      res_.types.push_back(std::move(stype));
-      named_types_[alias + "::" + tname] = ltid;
-      wire_to_local[wtid] = ltid;
-    } else if (wt.kind == TA_TYPE_KIND_TUPLE) {
-      sem_type stype;
-      stype.kind = sem_type_kind::tuple_t;
-      stype.name = alias + "::" + tname;
-      stype.size = wt.size;
-      stype.align = wt.align ? wt.align : 1u;
-      uint32_t ltid = static_cast<uint32_t>(res_.types.size());
-      res_.types.push_back(std::move(stype));
-      wire_to_local[wtid] = ltid;
-    } else if (wt.kind == TA_TYPE_KIND_UNION) {
-      sem_type stype;
-      stype.kind = sem_type_kind::union_t;
-      stype.name = alias + "::" + tname;
-      stype.size = wt.size;
-      stype.align = wt.align ? wt.align : 1u;
-      uint32_t ltid = static_cast<uint32_t>(res_.types.size());
-      res_.types.push_back(std::move(stype));
-      named_types_[alias + "::" + tname] = ltid;
-      wire_to_local[wtid] = ltid;
-    } else if (wt.kind == TA_TYPE_KIND_RUNTIME_IFACE) {
-      uint32_t ltid = intern_runtime_iface_type(wire_iface_to_local[wt.iface_idx], wt.ownership);
-      wire_to_local[wtid] = ltid;
-    } else if (wt.kind == TA_TYPE_KIND_ENUM) {
-      sem_type stype;
-      stype.kind = sem_type_kind::enum_t;
-      stype.name = alias + "::" + tname;
-      stype.underlying_tid = wt.elem_type_id; // built-in ids match init_builtin_types()
-      stype.is_flags_enum = (wt.enum_flags & TA_ENUM_FLAG_FLAGS) != 0;
-      stype.size = res_.types[wt.elem_type_id].size;
-      stype.align = res_.types[wt.elem_type_id].align;
-      stype.can_default_construct = true;
-      uint64_t mask = 0;
-      for (uint32_t k = 0; k < wt.variant_count; ++k) {
-        const auto &wv = wt.variants[k];
-        stype.enum_variants.push_back({pool_str(view.strings, wv.name_str), static_cast<int64_t>(wv.value),
-                                       wv.is_composite != 0});
-        if (!wv.is_composite) mask |= wv.value;
-      }
-      stype.all_flags_mask = stype.is_flags_enum ? mask : 0;
-      uint32_t ltid = static_cast<uint32_t>(res_.types.size());
-      res_.types.push_back(std::move(stype));
-      named_types_[alias + "::" + tname] = ltid;
-      wire_to_local[wtid] = ltid;
-    }
-  }
-
-  auto map_wire_tid = [&](uint32_t wtid, uint32_t &out_tid) -> bool {
-    if (wtid <= TA_TYPE_BUILTIN_MAX_DEFINED) {
-      out_tid = wtid; // 1:1 with init_builtin_types() (0..15)
-      return true;
-    }
-    auto it = wire_to_local.find(wtid);
-    if (it == wire_to_local.end()) return false;
-    out_tid = it->second;
-    return true;
-  };
-
-  // 2a. Resolve structural types (VIEW, UNIQUE, SHARED, VARIANT) in dependency order without duplicates
-  bool progress = true;
-  while (progress) {
-    progress = false;
-    for (uint32_t i = 0; i < view.header.type_count; ++i) {
-      uint32_t wtid = TA_TYPE_USER_BASE + i;
-      if (wire_to_local.count(wtid)) continue;
-      const auto &wt = view.types[i];
-      if (wt.kind == TA_TYPE_KIND_VIEW) {
-        uint32_t etid = 0;
-        if (!map_wire_tid(wt.elem_type_id, etid)) continue;
-        wire_to_local[wtid] = intern_view_type(etid, wt.is_mut != 0);
-        progress = true;
-      } else if (wt.kind == TA_TYPE_KIND_FLAGS) {
-        uint32_t etid = 0;
-        if (!map_wire_tid(wt.elem_type_id, etid)) continue;
-        wire_to_local[wtid] = intern_flags_type(etid, imp.loc);
-        if (!ok()) return false;
-        progress = true;
-      } else if (wt.kind == TA_TYPE_KIND_REF) {
-        uint32_t etid = 0;
-        if (!map_wire_tid(wt.elem_type_id, etid)) continue;
-        wire_to_local[wtid] = intern_ref_type(etid, wt.is_mut != 0);
-        progress = true;
-      } else if (wt.kind == TA_TYPE_KIND_UNIQUE) {
-        uint32_t etid = 0;
-        if (!map_wire_tid(wt.elem_type_id, etid)) continue;
-        wire_to_local[wtid] = intern_unique_type(etid);
-        progress = true;
-      } else if (wt.kind == TA_TYPE_KIND_SHARED) {
-        uint32_t etid = 0;
-        if (!map_wire_tid(wt.elem_type_id, etid)) continue;
-        uint32_t canon_tid = intern_shared_type(etid, imp.loc);
-        if (!ok()) { ta_export_view_free(&view); return false; }
-        wire_to_local[wtid] = canon_tid;
-        progress = true;
-      } else if (wt.kind == TA_TYPE_KIND_VARIANT) {
-        std::vector<uint32_t> alts;
-        bool ready = true;
-        for (uint32_t k = 0; k < wt.alt_count; ++k) {
-          uint32_t atid = 0;
-          if (!map_wire_tid(wt.alt_type_ids[k], atid)) { ready = false; break; }
-          alts.push_back(atid);
-        }
-        if (!ready) continue;
-        uint32_t canon_tid = intern_variant_type(alts, imp.loc);
-        if (!ok()) { ta_export_view_free(&view); return false; }
-        wire_to_local[wtid] = canon_tid;
-        progress = true;
-      } else if (wt.kind == TA_TYPE_KIND_ARRAY) {
-        uint32_t etid = 0;
-        if (!map_wire_tid(wt.elem_type_id, etid)) continue;
-        wire_to_local[wtid] = intern_array_type(etid, wt.array_len);
-        progress = true;
-      } else if (wt.kind == TA_TYPE_KIND_FN_PTR) {
-        uint32_t rtid = 0;
-        if (!map_wire_tid(wt.fn_ret_tid, rtid)) continue;
-        std::vector<uint32_t> ptids;
-        std::vector<bool> pmuts;
-        bool ready = true;
-        for (uint32_t k = 0; k < wt.fn_param_cnt; ++k) {
-          uint32_t ptid = 0;
-          if (!map_wire_tid(wt.fn_params[k].type_id, ptid)) { ready = false; break; }
-          ptids.push_back(ptid);
-          pmuts.push_back(wt.fn_params[k].pass_mode == TA_PASS_MUT_VALUE);
-        }
-        if (!ready) continue;
-        wire_to_local[wtid] = intern_fn_ptr_type(ptids, pmuts, rtid);
-        progress = true;
-      }
-    }
-  }
-
-  // A field default from ConstDef[], rebuilt as the literal expression it was folded from, so
-  // that the consumer checks and lowers it like a default written in its own source.
-  auto literal = [&](auto &self, uint32_t idx) -> expr_ptr {
-    const auto &k = view.consts[idx];
-    auto e = std::make_unique<expr>();
-    e->loc = imp.loc;
-    auto negated = [&](expr_ptr inner) {
-      auto u = std::make_unique<expr>();
-      u->kind = expr_kind::unary;
-      u->loc = imp.loc;
-      u->op = token_kind::minus;
-      u->lhs = std::move(inner);
-      return u;
-    };
-    auto int_literal = [&](uint64_t bits, bool is_signed) {
-      auto l = std::make_unique<expr>();
-      l->kind = expr_kind::int_lit;
-      l->loc = imp.loc;
-      const bool neg = is_signed && static_cast<int64_t>(bits) < 0;
-      l->int_val = neg ? (~bits + 1u) : bits;
-      return neg ? negated(std::move(l)) : std::move(l);
-    };
-    auto cast_call = [&](const std::string &callee, expr_ptr arg) {
-      e->kind = expr_kind::call;
-      e->lhs = std::make_unique<expr>();
-      e->lhs->kind = expr_kind::ident;
-      e->lhs->loc = imp.loc;
-      e->lhs->text = callee;
-      e->elems.push_back(std::move(arg));
-    };
-    switch (k.kind) {
-      case TA_CONST_INT:
-        if (k.type_id >= TA_TYPE_USER_BASE) {
-          const auto &et = res_.types[wire_to_local.at(k.type_id)];
-          expr_ptr arg = int_literal(k.bits, is_signed_int(res_.types[et.underlying_tid].kind));
-          if (et.kind == sem_type_kind::flags_t) {
-            // `flags(alias::E)(bits)`
-            auto named = std::make_unique<type_expr>();
-            named->loc = imp.loc;
-            named->name = res_.types[et.elem_type_id].name;
-            auto fl = std::make_unique<type_expr>();
-            fl->kind = type_expr_kind::flags_t;
-            fl->loc = imp.loc;
-            fl->args.push_back(std::move(named));
-            e->kind = expr_kind::call;
-            e->lhs = std::make_unique<expr>();
-            e->lhs->kind = expr_kind::type_value;
-            e->lhs->loc = imp.loc;
-            e->lhs->target_type = std::move(fl);
-            e->elems.push_back(std::move(arg));
-          } else {
-            cast_call(et.name, std::move(arg));
-          }
-        } else if (k.type_id == TA_TYPE_BOOL) {
-          e->kind = expr_kind::bool_lit;
-          e->bool_val = k.bits != 0;
-        } else if (k.type_id == TA_TYPE_POINTER) {
-          e->kind = expr_kind::null_lit;
-        } else if (k.type_id == TA_TYPE_ERROR) {
-          cast_call("error", int_literal(0, false));
-        } else {
-          return int_literal(k.bits, is_signed_int(res_.types[k.type_id].kind));
-        }
-        return e;
-      case TA_CONST_FLOAT: {
-        double d = 0.0;
-        std::memcpy(&d, &k.bits, sizeof(d));
-        e->kind = expr_kind::float_lit;
-        e->float_val = std::signbit(d) ? -d : d;
-        return std::signbit(d) ? negated(std::move(e)) : std::move(e);
-      }
-      case TA_CONST_BYTES:
-        e->kind = expr_kind::string_lit;
-        e->text.assign(reinterpret_cast<const char *>(k.bytes), k.len);
-        return e;
-      default:
-        e->kind = expr_kind::tuple_lit;
-        for (uint32_t j = 0; j < k.elem_count; ++j) {
-          e->elems.push_back(self(self, k.elems[j].const_ref - 1u));
-          e->elem_names.push_back(k.elems[j].name_str ? pool_str(view.strings, k.elems[j].name_str) : std::string());
-        }
-        return e;
-    }
-  };
-
-  // 2b. Populate fields of imported classes, tuples & unions
-  for (uint32_t i = 0; i < view.header.type_count; ++i) {
-    const auto &wt = view.types[i];
-    if (wt.kind != TA_TYPE_KIND_CLASS && wt.kind != TA_TYPE_KIND_TUPLE &&
-        wt.kind != TA_TYPE_KIND_UNION) continue;
-    uint32_t ltid = wire_to_local.at(TA_TYPE_USER_BASE + i);
-    for (uint32_t k = 0; k < wt.field_count; ++k) {
-      uint32_t ftid = 0;
-      if (!map_wire_tid(wt.fields[k].type_id, ftid)) {
-        ta_export_view_free(&view);
-        fail(imp.loc, "unsupported field type in imported .taexp '" + imp.primary + "::" + imp.block + "'");
-        return false;
-      }
-      std::string fname = wt.fields[k].name_str ? pool_str(view.strings, wt.fields[k].name_str)
-                                                : std::to_string(k);
-      res_.types[ltid].fields.push_back({fname, ftid, wt.fields[k].offset, true});
-      if (wt.kind == TA_TYPE_KIND_CLASS && wt.fields[k].default_const) {
-        res_.synthetic_exprs.push_back(literal(literal, wt.fields[k].default_const - 1u));
-        res_.types[ltid].fields.back().default_expr = res_.synthetic_exprs.back().get();
-      }
-    }
-  }
-
-  // 2b. Populate imported interfaces (fields & methods) and register into flat_ifaces_
-  for (uint32_t i = 0; i < view.header.iface_count; ++i) {
-    const auto &wi = view.ifaces[i];
-    uint32_t lidx = wire_iface_to_local[i];
-    auto &si = res_.ifaces[lidx];
-    flat_iface fi;
-    fi.name = si.name;
-    for (uint32_t k = 0; k < wi.field_count; ++k) {
-      uint32_t ftid = 0;
-      if (!map_wire_tid(wi.fields[k].type_id, ftid)) {
-        ta_export_view_free(&view);
-        fail(imp.loc, "unsupported interface field type in imported .taexp");
-        return false;
-      }
-      std::string fname = pool_str(view.strings, wi.fields[k].name_str);
-      sem_field sf{fname, ftid, 0, wi.fields[k].is_mut != 0};
-      si.fields.push_back(sf);
-      fi.fields.push_back(sf);
-    }
-    for (uint32_t k = 0; k < wi.method_count; ++k) {
-      const auto &wm = wi.methods[k];
-      uint32_t rtid = 0;
-      if (!map_wire_tid(wm.ret_type_id, rtid)) {
-        ta_export_view_free(&view);
-        fail(imp.loc, "unsupported interface method return type in imported .taexp");
-        return false;
-      }
-      sem_iface_method sm;
-      sm.name = pool_str(view.strings, wm.name_str);
-      sm.receiver_mut = (wm.receiver_mode == TA_PASS_MUT_VALUE);
-      sm.ret_type = rtid;
-      flat_iface::method_sig ms;
-      ms.name = sm.name;
-      ms.receiver_mut = sm.receiver_mut;
-      ms.ret_type = rtid;
-      for (uint32_t p = 0; p < wm.param_count; ++p) {
-        uint32_t ptid = 0;
-        if (!map_wire_tid(wm.params[p].type_id, ptid)) {
-          ta_export_view_free(&view);
-          fail(imp.loc, "unsupported interface method param type in imported .taexp");
-          return false;
-        }
-        bool pmut = (wm.params[p].pass_mode == TA_PASS_MUT_VALUE);
-        bool pcop = (wm.params[p].pass_mode == TA_PASS_COPY);
-        bool pmov = (wm.params[p].pass_mode == TA_PASS_MOVE);
-        sm.param_types.push_back(ptid);
-        sm.param_is_mut.push_back(pmut);
-        sm.param_is_copy.push_back(pcop);
-        sm.param_is_move.push_back(pmov);
-        ms.param_types.push_back(ptid);
-        ms.param_is_mut.push_back(pmut);
-        ms.param_is_copy.push_back(pcop);
-        ms.param_is_move.push_back(pmov);
-      }
-      si.methods.push_back(std::move(sm));
-      fi.methods.push_back(std::move(ms));
-    }
-    flat_ifaces_[si.name] = std::move(fi);
-    iface_ancestors_[si.name].insert(si.name);
-  }
-
-  // 2c. The interfaces each imported class implements
-  for (uint32_t i = 0; i < view.header.type_count; ++i) {
-    const auto &wt = view.types[i];
-    if (wt.kind != TA_TYPE_KIND_CLASS) continue;
-    uint32_t ltid = wire_to_local.at(TA_TYPE_USER_BASE + i);
-    for (uint32_t k = 0; k < wt.impl_iface_count; ++k) {
-      res_.types[ltid].implemented_ifaces.insert(res_.ifaces[wire_iface_to_local[wt.impl_ifaces[k]]].name);
-    }
-  }
-
-  // 2d. Its public errors: `alias::path`. The linker gives each the identity of the error the
-  // library bound to this alias declares.
-  for (uint32_t i = 0; i < view.header.pub_error_count; ++i) {
-    const std::string path = pool_str(view.strings, view.pub_error_strs[i]);
-    const std::string qname = alias + "::" + path;
-    if (error_by_name_.count(qname)) continue;
-    sem_error_def sed;
-    sed.source_name = qname;
-    sed.path = path;
-    sed.export_block = want_blk;
-    sed.slot_symbol = "__ta_err_lib_" + sanitize_sym(ast_.module_name) + "_" + std::to_string(res_.errors.size());
-    sed.decl_alias = alias;
-    error_by_name_[qname] = res_.errors.size();
-    res_.errors.push_back(std::move(sed));
-  }
-
-  // 2e. Its constants: `alias::name`, compile-time values like constants of the consumer's own,
-  // each with its own copy in the consumer's object.
-  for (uint32_t i = 0; i < view.header.value_count; ++i) {
-    const auto &wv = view.values[i];
-    const std::string name = pool_str(view.strings, wv.name_str);
-    const std::string qname = alias + "::" + name;
-    if (module_const_by_name_.count(qname)) continue;
-    const auto &k = view.consts[wv.const_ref - 1u];
-    sem_module_const mc;
-    mc.source_name = qname;
-    mc.global_sym = "__ta_const_lib_" + sanitize_sym(ast_.module_name) + "_" + sanitize_sym(qname);
-    if (!map_wire_tid(k.type_id, mc.type_id)) {
-      ta_export_view_free(&view);
-      fail(imp.loc, "unsupported type of constant '" + name + "' in .taexp");
-      return false;
-    }
-    auto scalar = [&](const ta_export_const_info_t &c, uint32_t ltid, sem_const_elem &out) {
-      if (c.kind == TA_CONST_INT && res_.types[ltid].kind == sem_type_kind::bool_t) {
-        out.is_bool = true;
-        out.bval = c.bits != 0;
-      } else if (c.kind == TA_CONST_INT) {
-        out.is_int = true;
-        out.ival = static_cast<int64_t>(c.bits);
-      } else if (c.kind == TA_CONST_FLOAT) {
-        out.is_float = true;
-        std::memcpy(&out.fval, &c.bits, sizeof(out.fval));
-      } else if (c.kind == TA_CONST_BYTES) {
-        out.is_str = true;
-        out.sval.assign(reinterpret_cast<const char *>(c.bytes), c.len);
-      } else {
-        return false;
-      }
-      return true;
-    };
-    bool fits = true;
-    if (k.kind == TA_CONST_AGG) {
-      const auto &at = res_.types[mc.type_id];
-      fits = at.kind == sem_type_kind::array_t && at.array_len == k.elem_count;
-      mc.is_array = true;
-      for (uint32_t e = 0; fits && e < k.elem_count; ++e) {
-        sem_const_elem ce{};
-        fits = scalar(view.consts[k.elems[e].const_ref - 1u], at.elem_type_id, ce);
-        mc.array_elems.push_back(std::move(ce));
-      }
+    if (b.alias.empty()) b.alias = e.lib_name + "::" + e.block_name;
+    // Parsed now so that a contract the module's declarations need is ready; reported at its use.
+    b.input = &e;
+    if (ta_parse_export_block(e.bytes.data(), e.bytes.size(), &b.view) != TA_OK) {
+      b.input = nullptr;
+      b.view = {};
     } else {
-      fits = scalar(k, mc.type_id, mc.scalar);
-    }
-    if (!fits) {
-      ta_export_view_free(&view);
-      fail(imp.loc, "constant '" + name + "' in .taexp is neither a value nor an array of values");
-      return false;
-    }
-    module_const_by_name_[qname] = res_.module_consts.size();
-    res_.module_consts.push_back(std::move(mc));
-  }
-
-  // 3. Register imported library functions (`alias::fn_name` -> ObjImportReq on use)
-  for (uint32_t i = 0; i < view.header.fn_count; ++i) {
-    const auto &wf = view.fns[i];
-    std::string fname = pool_str(view.strings, wf.name_str);
-    uint32_t rtid = 0;
-    if (!map_wire_tid(wf.ret_type_id, rtid)) {
-      ta_export_view_free(&view);
-      fail(imp.loc, "unsupported return type for '" + fname + "' in .taexp");
-      return false;
-    }
-
-    // `Class.method`: a method of an imported class, its receiver first
-    const bool is_method = (wf.flags & TA_FN_FLAG_METHOD) != 0;
-    std::string owner;
-    if (is_method) {
-      auto dot = fname.find('.');
-      owner = alias + "::" + fname.substr(0, dot);
-      uint32_t otid = 0;
-      if (dot == std::string::npos || !map_wire_tid(wf.params[0].type_id, otid) || res_.types[otid].name != owner) {
-        ta_export_view_free(&view);
-        fail(imp.loc, "invalid method '" + fname + "' in .taexp");
-        return false;
-      }
-      fname = fname.substr(0, dot) + "::" + fname.substr(dot + 1);
-    }
-
-    sem_fn sf;
-    sf.source_name = alias + "::" + fname;
-    sf.owner_class = owner;
-    sf.elf_symbol = "__ta_imp_" + sanitize_sym(alias) + "_" + sanitize_sym(fname);
-    sf.ret_type_id = rtid;
-    sf.is_pure = (wf.flags & TA_FN_FLAG_PURE) != 0;
-    sf.is_unsafe = (wf.flags & TA_FN_FLAG_UNSAFE_BOUNDARY) != 0;
-    sf.is_extern = true;
-    sf.is_lib_import = true;
-    sf.export_abi = view.header.abi_profile;
-    sf.import_alias = alias;
-    sf.import_block = want_blk;
-    std::memcpy(sf.import_api_hash.data(), view.exec_api_hash, TA_HASH_SIZE);
-    sf.import_fn_idx = i;
-    sf.import_fn_name = pool_str(view.strings, wf.name_str);  // Keep the TAEX spelling Class.method.
-
-    for (uint32_t p = 0; p < wf.param_count; ++p) {
-      uint32_t ptid = 0;
-      if (!map_wire_tid(wf.params[p].type_id, ptid)) {
-        ta_export_view_free(&view);
-        fail(imp.loc, "unsupported parameter type for '" + fname + "' in .taexp");
-        return false;
-      }
-      sf.params.push_back({is_method && p == 0 ? std::string("this") : "p" + std::to_string(p), ptid,
-                           wf.params[p].pass_mode == TA_PASS_MUT_VALUE,
-                           wf.params[p].pass_mode == TA_PASS_COPY,
-                           wf.params[p].pass_mode == TA_PASS_MOVE, is_method && p == 0});
-    }
-
-    size_t idx = res_.functions.size();
-    res_.functions.push_back(std::move(sf));
-    if (is_method) {
-      methods_[res_.functions[idx].source_name] = idx;
-    } else {
-      fn_overloads_[res_.functions[idx].source_name].push_back(idx);
+      std::memcpy(b.api_hash.data(), b.view.exec_api_hash, TA_HASH_SIZE);
     }
   }
-
-  ta_export_view_free(&view);
   return true;
 }
 
 
-std::string analyzer::qual_in_source_mod(const std::string &alias,
-                                      const std::string &exp_blk,
-                                      const std::string &ns_pfx,
-                                      const std::string &name,
-                                      const std::string &scope_filter) {
-  // In code<->code source module imports, `export v1 { ... }` acts purely as a namespace!
-  // When `import core/math::v1 as m` or `import core/math::detail as d` selects a scope,
-  // strip the selected prefix so `m::add` / `d::helper` resolves directly.
-  std::string full;
-  if (!exp_blk.empty()) full += exp_blk + "::";
-  if (!ns_pfx.empty()) full += ns_pfx + "::";
-  full += name;
-  if (!scope_filter.empty()) {
-    std::string pfx = scope_filter + "::";
-    if (full.rfind(pfx, 0) == 0) {
-      return alias + "::" + full.substr(pfx.size());
-    }
-  }
-  return alias + "::" + full;
-}
-
-
-bool analyzer::load_source_module_import(const import_decl &imp) {
-  const resolved_source_module *found = nullptr;
-  if (ctx_.source_modules) {
-    for (const auto &m : *ctx_.source_modules) {
-      if (m.mod_name == imp.primary || m.ast.module_name == imp.primary) {
-        found = &m;
-        break;
+analyzer::block_binding *analyzer::binding_of(const std::string &module, const std::string &block) {
+  auto it = bindings_.find({module, block});
+  if (it == bindings_.end()) {
+    // A module read from source may be presented under another name than it declares.
+    if (const auto *m = find_source_module(module)) {
+      for (const std::string &n : {m->mod_name, m->ast.module_name}) {
+        if (n != module && (it = bindings_.find({n, block})) != bindings_.end()) break;
       }
     }
   }
-  if (!found) {
+  return it == bindings_.end() ? nullptr : &it->second;
+}
+
+
+bool analyzer::import_module(const import_decl &imp, const std::string &alias_prefix) {
+  const std::string want_blk = imp.block.empty() ? "v1" : imp.block;
+  std::string target;
+  std::set<std::string> hidden;
+  if (const resolved_source_module *src = find_source_module(imp.primary)) {
+    const std::string name = source_module_name(*src);
+    auto mit = modules_.find(name);
+    if (mit == modules_.end()) {
+      if (!load_source_names(*src, name, imp.loc)) {
+        // Kept for a later import of it, whose error this is too.
+        module_inst &bad = modules_[name];
+        bad.loading = false;
+        bad.failure = {res_.error, res_.error_file, res_.error_line, res_.error_col};
+        return false;
+      }
+      mit = modules_.find(name);
+    } else if (!mit->second.failure.error.empty()) {
+      const auto &f = mit->second.failure;
+      res_.error = f.error;
+      res_.error_file = f.file;
+      res_.error_line = f.line;
+      res_.error_col = f.col;
+      return false;
+    } else if (mit->second.loading) {
+      return true; // an import cycle: the scope is not complete yet
+    }
+    target = mit->second.prefix + (imp.block.empty() ? std::string() : imp.block + "::");
+    if (imp.block.empty()) hidden = mit->second.own_aliases;
+    auto declares_any = [&](const auto &m) {
+      for (const auto &[k, v] : m) {
+        if (k.size() > target.size() && k.compare(0, target.size(), target) == 0) return true;
+      }
+      return false;
+    };
+    if (!imp.block.empty() && !declares_any(named_types_) && !declares_any(fn_overloads_) &&
+        !declares_any(generic_overloads_) && !declares_any(error_by_name_) && !declares_any(module_const_by_name_) &&
+        !declares_any(const_fns_) && !declares_any(flat_ifaces_) && !declares_any(using_map_) &&
+        !declares_any(methods_)) {
+      fail(imp.loc, "module '" + name + "' has no export block or namespace '" + imp.block + "'");
+      return false;
+    }
+  } else if (imp.is_source_mod) {
     fail(imp.loc, "unknown source module in 'import mod " + imp.primary + "'");
     return false;
+  } else {
+    block_binding *b = binding_of(imp.primary, want_blk);
+    if (!b || !b->input) {
+      if (!b && imp.is_logical_path) {
+        fail(imp.loc, "cannot resolve logical import '" + imp.primary +
+                      (imp.block.empty() ? "" : ("::" + imp.block)) + "'");
+      } else if (!b) {
+        fail(imp.loc, "missing .taexp export contract for library import '" + imp.primary + "::" + want_blk + "'");
+      } else {
+        fail(imp.loc, "invalid .taexp for '" + imp.primary + "::" + want_blk + "'");
+      }
+      return false;
+    }
+    if (!ctx_.target_triplet.empty() && ctx_.target_triplet != b->view.header.target_triplet) {
+      fail(imp.loc, "target triplet mismatch in '" + imp.primary + "::" + want_blk + "': expected " +
+                    ctx_.target_triplet + ", got " + b->view.header.target_triplet);
+      return false;
+    }
+    if (!b->loaded && !load_contract_names(*b, imp.loc)) return false;
+    target = b->module + "::" + b->block + "::";
+  }
+  alias_scope(alias_prefix, target, hidden);
+  return true;
+}
+
+
+void analyzer::alias_scope(const std::string &alias_prefix, const std::string &target,
+                           const std::set<std::string> &hidden, bool overwrite) {
+  auto visible = [&](const std::string &rest) {
+    if (hidden.empty()) return true;
+    const auto sep = rest.find("::");
+    return sep == std::string::npos || !hidden.count(rest.substr(0, sep));
+  };
+  auto copy = [&](auto &m) {
+    std::vector<std::pair<std::string, typename std::remove_reference_t<decltype(m)>::mapped_type>> add;
+    for (const auto &[k, v] : m) {
+      if (k.size() > target.size() && k.compare(0, target.size(), target) == 0 &&
+          visible(k.substr(target.size()))) {
+        add.push_back({alias_prefix + k.substr(target.size()), v});
+      }
+    }
+    for (auto &[k, v] : add) {
+      if (overwrite) m[k] = std::move(v);
+      else m.try_emplace(k, std::move(v));
+    }
+  };
+  // Overload sets reached through one alias from two imports are merged.
+  auto merge = [&](auto &m) {
+    std::vector<std::pair<std::string, typename std::remove_reference_t<decltype(m)>::mapped_type>> add;
+    for (const auto &[k, v] : m) {
+      if (k.size() > target.size() && k.compare(0, target.size(), target) == 0 &&
+          visible(k.substr(target.size()))) {
+        add.push_back({alias_prefix + k.substr(target.size()), v});
+      }
+    }
+    for (auto &[k, v] : add) {
+      auto &dst = m[k];
+      for (const auto &x : v) {
+        if (std::find(dst.begin(), dst.end(), x) == dst.end()) dst.push_back(x);
+      }
+    }
+  };
+  copy(named_types_);
+  copy(using_map_);
+  copy(class_templates_);
+  copy(impl_templates_);
+  copy(flat_ifaces_);
+  copy(iface_idx_by_name_);
+  merge(fn_overloads_);
+  copy(error_by_name_);
+  merge(generic_overloads_);
+  copy(static_var_by_name_);
+  copy(module_const_by_name_);
+  copy(const_fns_);
+  copy(methods_);
+}
+
+
+bool analyzer::route_to_contract(sem_fn &sf, block_binding &b, const std::string &taex_name, source_loc loc) {
+  if (!b.input) {
+    fail(loc, "invalid .taexp for '" + b.module + "::" + b.block + "'");
+    return false;
+  }
+  const auto &view = b.view;
+  for (uint32_t i = 0; i < view.header.fn_count; ++i) {
+    const auto &wf = view.fns[i];
+    if (pool_str(view.strings, wf.name_str) != taex_name) continue;
+    // The full comparison is the contract hash; this keeps a mismatched call from being emitted.
+    bool same = wf.param_count == sf.params.size();
+    for (uint32_t p = 0; same && p < wf.param_count; ++p) {
+      const auto &sp = sf.params[p];
+      const uint8_t mode = sp.is_copy ? TA_PASS_COPY
+                         : sp.is_mut  ? TA_PASS_MUT_VALUE
+                         : sp.is_move ? TA_PASS_MOVE
+                                      : TA_PASS_VALUE;
+      same = wf.params[p].pass_mode == mode;
+    }
+    if (!same) continue;
+    std::string fname = taex_name;
+    if (auto dot = fname.find('.'); dot != std::string::npos) fname = fname.substr(0, dot) + "::" + fname.substr(dot + 1);
+    sf.is_extern = true;
+    sf.is_lib_import = true;
+    sf.elf_symbol = "__ta_imp_" + sanitize_sym(b.alias) + "_" + sanitize_sym(fname);
+    sf.export_abi = view.header.abi_profile;
+    sf.import_alias = b.alias;
+    sf.import_block = b.block;
+    sf.import_api_hash = b.api_hash;
+    sf.import_fn_idx = i;
+    sf.import_fn_name = taex_name;
+    return true;
+  }
+  return true; // not in the contract: the module's own code
+}
+
+
+std::string analyzer::qual_in_source_mod(const std::string &base,
+                                      const std::string &exp_blk,
+                                      const std::string &ns_pfx,
+                                      const std::string &name) {
+  // `export v1 { ... }` is a scope of the module like a namespace: `demo/counter::v1::def`.
+  std::string full = base + "::";
+  if (!exp_blk.empty()) full += exp_blk + "::";
+  if (!ns_pfx.empty()) full += ns_pfx + "::";
+  return full + name;
+}
+
+
+bool analyzer::load_source_names(const resolved_source_module &found, const std::string &name, source_loc loc) {
+  const module_ast &mast = found.ast;
+  {
+    module_inst &inst = modules_[name];
+    inst.prefix = name + "::";
+    inst.loading = true;
+    inst.direct = direct_modules_.count(name) != 0;
   }
 
-  const module_ast &mast = found->ast;
-  const std::string alias = imp.alias.empty() ? imp.primary : imp.alias;
-
   // Flatten top-level `const if` blocks inside the imported source module
+  std::vector<const import_decl *> m_imports;
+  std::vector<const module_ast::reexport *> m_reexports;
   std::vector<const using_decl *> m_usings;
   std::vector<const error_decl *> m_errors;
   std::vector<const enum_decl *> m_enums;
@@ -573,6 +268,8 @@ bool analyzer::load_source_module_import(const import_decl &imp) {
   std::vector<const impl_decl *> m_impls;
   std::vector<const fn_decl *> m_functions;
   auto flatten_imp = [&](auto &self, const module_ast &m) -> bool {
+    for (const auto &x : m.imports) m_imports.push_back(&x);
+    for (const auto &x : m.reexports) m_reexports.push_back(&x);
     for (const auto &x : m.usings) m_usings.push_back(&x);
     for (const auto &x : m.errors) m_errors.push_back(&x);
     for (const auto &x : m.enums) m_enums.push_back(&x);
@@ -601,15 +298,46 @@ bool analyzer::load_source_module_import(const import_decl &imp) {
   };
   if (!flatten_imp(flatten_imp, mast)) return false;
 
-  // The module's names carry the prefix `alias::` here; its bodies checked here see them without.
+  // The module's names carry the prefix `<module>::` here; its bodies checked here see them without.
   const uint32_t scope = static_cast<uint32_t>(src_scopes_.size());
-  src_scopes_.push_back(alias + "::");
+  src_scopes_.push_back(name + "::");
   src_scope_files_.push_back(&mast.source_files);
+  modules_[name].scope = scope;
+
+  // Its own imports are names in its scope: `io::write` in its body is always its `std/io`, however
+  // the module being compiled names that module, if at all. One it cannot resolve leaves the bodies
+  // that use it to the module's own compilation.
+  for (const auto *oi : m_imports) {
+    const std::string oalias = oi->alias.empty() ? oi->primary : oi->alias;
+    modules_[name].own_aliases.insert(oalias);
+    if (!import_module(*oi, name + "::" + oalias + "::")) {
+      res_.error.clear();
+      res_.error_file.clear();
+      res_.error_line = res_.error_col = 0;
+    }
+  }
+  module_inst &inst = modules_[name];
+
+  // Inside the module a name of its export block is also found without the block, as in its own
+  // compilation; a name declared outside the block wins. Repeated as declarations are registered.
+  std::set<std::string> blocks;
+  for (const auto *x : m_functions) blocks.insert(x->export_block);
+  for (const auto *x : m_classes) blocks.insert(x->export_block);
+  for (const auto *x : m_interfaces) blocks.insert(x->export_block);
+  for (const auto *x : m_errors) blocks.insert(x->export_block);
+  for (const auto *x : m_enums) blocks.insert(x->export_block);
+  for (const auto *x : m_consts) blocks.insert(x->export_block);
+  for (const auto *x : m_usings) blocks.insert(x->export_block);
+  blocks.erase("");
+  auto expose_blocks = [&]() {
+    for (const auto &blk : blocks) alias_scope(inst.prefix, inst.prefix + blk + "::", inst.own_aliases, false);
+  };
 
   // Local lookup tables so types inside the imported module resolve cleanly
   std::unordered_map<std::string, uint32_t> mod_types;
   std::unordered_map<std::string, const type_expr *> mod_usings;
   std::unordered_map<std::string, std::string> mod_class_to_qual;
+  std::unordered_map<std::string, std::string> mod_class_block; // a class: its export block
 
   // 1. Usings
   for (const auto *u_p : m_usings) {
@@ -619,7 +347,7 @@ bool analyzer::load_source_module_import(const import_decl &imp) {
     if (!u.export_block.empty()) {
       mod_usings[u.export_block + "::" + local] = u.target.get();
     }
-    std::string qname = qual_in_source_mod(alias, u.export_block, u.ns_prefix, u.alias, imp.block);
+    std::string qname = qual_in_source_mod(name, u.export_block, u.ns_prefix, u.alias);
     using_map_[qname] = u.target.get();
   }
 
@@ -627,7 +355,7 @@ bool analyzer::load_source_module_import(const import_decl &imp) {
   for (const auto *ed_p : m_errors) {
     const auto &ed = *ed_p;
     std::string local = ed.ns_prefix.empty() ? ed.path : (ed.ns_prefix + "::" + ed.path);
-    std::string qname = qual_in_source_mod(alias, ed.export_block, ed.ns_prefix, ed.path, imp.block);
+    std::string qname = qual_in_source_mod(name, ed.export_block, ed.ns_prefix, ed.path);
     if (error_by_name_.count(qname)) continue;
     sem_error_def sed;
     sed.source_name = qname;
@@ -635,6 +363,13 @@ bool analyzer::load_source_module_import(const import_decl &imp) {
     sed.export_block = ed.export_block;
     sed.slot_symbol = "__ta_err_imp_" + sanitize_sym(ast_.module_name) + "_" + std::to_string(res_.errors.size());
     sed.decl_module = mast.module_name;
+    sed.lazy = !inst.direct;
+    if (block_binding *bb = ed.export_block.empty() ? nullptr : binding_of(name, ed.export_block)) {
+      // Of a block bound to its contract: the error of the library the block is bound to.
+      sed.decl_alias = bb->alias;
+      sed.slot_symbol = "__ta_err_lib_" + sanitize_sym(ast_.module_name) + "_" + std::to_string(res_.errors.size());
+      sed.lazy = !bb->direct;
+    }
     size_t eidx = res_.errors.size();
     res_.errors.push_back(std::move(sed));
     error_by_name_[qname] = eidx;
@@ -644,7 +379,7 @@ bool analyzer::load_source_module_import(const import_decl &imp) {
   for (const auto *ep : m_enums) {
     const auto &ed = *ep;
     std::string local = ed.ns_prefix.empty() ? ed.name : (ed.ns_prefix + "::" + ed.name);
-    std::string qname = qual_in_source_mod(alias, ed.export_block, ed.ns_prefix, ed.name, imp.block);
+    std::string qname = qual_in_source_mod(name, ed.export_block, ed.ns_prefix, ed.name);
     uint32_t utid = ed.is_flags ? tid_u32_ : tid_i32_;
     if (ed.underlying_type) {
       utid = resolve_type(ed.underlying_type.get(), "", nullptr, 0, &mod_types, &mod_usings);
@@ -711,7 +446,7 @@ bool analyzer::load_source_module_import(const import_decl &imp) {
   // 1d. Module constants: values and arrays of values, checked in the module's own scope
   for (const auto *cd_p : m_consts) {
     const auto &cd = *cd_p;
-    std::string qname = qual_in_source_mod(alias, cd.export_block, cd.ns_prefix, cd.name, imp.block);
+    std::string qname = qual_in_source_mod(name, cd.export_block, cd.ns_prefix, cd.name);
     if (module_const_by_name_.count(qname)) continue;
     src_scope_guard g_src(*this, scope);
     uint32_t decl_tid = UINT32_MAX;
@@ -765,7 +500,7 @@ bool analyzer::load_source_module_import(const import_decl &imp) {
   for (const auto *c_p : m_classes) {
     const auto &c = *c_p;
     std::string local = c.ns_prefix.empty() ? c.name : (c.ns_prefix + "::" + c.name);
-    std::string qname = qual_in_source_mod(alias, c.export_block, c.ns_prefix, c.name, imp.block);
+    std::string qname = qual_in_source_mod(name, c.export_block, c.ns_prefix, c.name);
     sem_type st;
     st.kind = c.is_union ? sem_type_kind::union_t : sem_type_kind::class_t;
     st.name = qname;
@@ -776,6 +511,7 @@ bool analyzer::load_source_module_import(const import_decl &imp) {
     named_types_[qname] = tid;
     mod_types[local] = tid;
     mod_class_to_qual[local] = qname;
+    mod_class_block[local] = c.export_block;
     if (!c.export_block.empty()) {
       mod_types[c.export_block + "::" + local] = tid;
       mod_class_to_qual[c.export_block + "::" + local] = qname;
@@ -788,7 +524,7 @@ bool analyzer::load_source_module_import(const import_decl &imp) {
   for (const auto *iface_p : m_interfaces) {
     const auto &iface = *iface_p;
     std::string local = iface.ns_prefix.empty() ? iface.name : (iface.ns_prefix + "::" + iface.name);
-    std::string qname = qual_in_source_mod(alias, iface.export_block, iface.ns_prefix, iface.name, imp.block);
+    std::string qname = qual_in_source_mod(name, iface.export_block, iface.ns_prefix, iface.name);
     mod_ifaces[local] = &iface;
     mod_iface_to_qual[local] = qname;
     if (!iface.export_block.empty()) {
@@ -802,11 +538,11 @@ bool analyzer::load_source_module_import(const import_decl &imp) {
     if (mod_flat_ifaces.count(local_name)) return true;
     auto it = mod_ifaces.find(local_name);
     if (it == mod_ifaces.end()) {
-      fail(imp.loc, "unknown interface '" + local_name + "' in imported module " + mast.module_name);
+      fail(loc, "unknown interface '" + local_name + "' in imported module " + mast.module_name);
       return false;
     }
     if (vis.count(local_name)) {
-      fail(imp.loc, "cyclic interface inheritance in imported module " + mast.module_name);
+      fail(loc, "cyclic interface inheritance in imported module " + mast.module_name);
       return false;
     }
     vis.insert(local_name);
@@ -862,59 +598,64 @@ bool analyzer::load_source_module_import(const import_decl &imp) {
     std::string local = iface.ns_prefix.empty() ? iface.name : (iface.ns_prefix + "::" + iface.name);
     std::set<std::string> vis;
     if (!flatten_mod_iface(flatten_mod_iface, local, vis)) return false;
-    std::string qname = qual_in_source_mod(alias, iface.export_block, iface.ns_prefix, iface.name, imp.block);
+    std::string qname = qual_in_source_mod(name, iface.export_block, iface.ns_prefix, iface.name);
     flat_ifaces_[qname] = mod_flat_ifaces[local];
     flat_ifaces_[qname].name = qname;
     register_sem_iface(qname, flat_ifaces_[qname], "", "");
   }
 
+  expose_blocks();
+
   // 4. Populate class & union fields, inheritance, and layouts
-  for (const auto *c_p : m_classes) {
-    const auto &c = *c_p;
-    if (!c.template_params.empty()) continue;
-    std::string local = c.ns_prefix.empty() ? c.name : (c.ns_prefix + "::" + c.name);
-    uint32_t tid = mod_types.at(local);
-    for (const auto &itp : c.ifaces) {
-      if (itp && itp->kind == type_expr_kind::named) {
-        auto bit = mod_types.find(itp->name);
-        if (bit != mod_types.end() && res_.types[bit->second].kind == sem_type_kind::class_t) {
-          res_.types[tid].base_class_tid = bit->second;
-          res_.types[tid].base_class_name = res_.types[bit->second].name;
-          res_.types[tid].fields = res_.types[bit->second].fields;
-          res_.types[tid].base_field_count = static_cast<uint32_t>(res_.types[bit->second].fields.size());
-        } else {
-          auto qit = mod_iface_to_qual.find(itp->name);
-          if (qit != mod_iface_to_qual.end()) {
-            res_.types[tid].implemented_ifaces.insert(qit->second);
+  {
+    src_scope_guard g_fields(*this, scope); // field types may name the module's own imports
+    for (const auto *c_p : m_classes) {
+      const auto &c = *c_p;
+      if (!c.template_params.empty()) continue;
+      std::string local = c.ns_prefix.empty() ? c.name : (c.ns_prefix + "::" + c.name);
+      uint32_t tid = mod_types.at(local);
+      for (const auto &itp : c.ifaces) {
+        if (itp && itp->kind == type_expr_kind::named) {
+          auto bit = mod_types.find(itp->name);
+          if (bit != mod_types.end() && res_.types[bit->second].kind == sem_type_kind::class_t) {
+            res_.types[tid].base_class_tid = bit->second;
+            res_.types[tid].base_class_name = res_.types[bit->second].name;
+            res_.types[tid].fields = res_.types[bit->second].fields;
+            res_.types[tid].base_field_count = static_cast<uint32_t>(res_.types[bit->second].fields.size());
+          } else {
+            auto qit = mod_iface_to_qual.find(itp->name);
+            if (qit != mod_iface_to_qual.end()) {
+              res_.types[tid].implemented_ifaces.insert(qit->second);
+            }
           }
         }
       }
-    }
-    if (c.from_iface) {
-      std::string fname = c.from_iface->name;
-      auto it = mod_flat_ifaces.find(fname);
-      if (it == mod_flat_ifaces.end()) {
-        fail(imp.loc, "unknown interface '" + fname + "' in imported module " + mast.module_name);
-        return false;
+      if (c.from_iface) {
+        std::string fname = c.from_iface->name;
+        auto it = mod_flat_ifaces.find(fname);
+        if (it == mod_flat_ifaces.end()) {
+          fail(loc, "unknown interface '" + fname + "' in imported module " + mast.module_name);
+          return false;
+        }
+        for (const auto &ff : it->second.fields) {
+          res_.types[tid].fields.push_back(ff);
+        }
+        auto qit = mod_iface_to_qual.find(fname);
+        if (qit != mod_iface_to_qual.end()) {
+          res_.types[tid].implemented_ifaces.insert(qit->second);
+        }
       }
-      for (const auto &ff : it->second.fields) {
-        res_.types[tid].fields.push_back(ff);
+      for (const auto &f : c.fields) {
+        uint32_t ft = resolve_type(f.type.get(), local, nullptr, 0, &mod_types, &mod_usings);
+        if (!ok()) return false;
+        res_.types[tid].fields.push_back({f.name, ft, 0, f.is_mut, false, f.default_expr.get()});
       }
-      auto qit = mod_iface_to_qual.find(fname);
-      if (qit != mod_iface_to_qual.end()) {
-        res_.types[tid].implemented_ifaces.insert(qit->second);
+      type_scope_[tid] = scope;
+      if (c.is_union) {
+        compute_union_layout(res_.types[tid]);
+      } else {
+        compute_struct_layout(res_.types[tid]);
       }
-    }
-    for (const auto &f : c.fields) {
-      uint32_t ft = resolve_type(f.type.get(), local, nullptr, 0, &mod_types, &mod_usings);
-      if (!ok()) return false;
-      res_.types[tid].fields.push_back({f.name, ft, 0, f.is_mut, false, f.default_expr.get()});
-    }
-    type_scope_[tid] = scope;
-    if (c.is_union) {
-      compute_union_layout(res_.types[tid]);
-    } else {
-      compute_struct_layout(res_.types[tid]);
     }
   }
 
@@ -923,14 +664,14 @@ bool analyzer::load_source_module_import(const import_decl &imp) {
     if (!f.has_body && !f.is_defaulted) return true; // avoid duplicating forward decl + def as __ov1!
     src_scope_guard g_src(*this, scope); // its signature names the module's own types
     if (is_template_fn(f)) {
-      std::string qname = qual_in_source_mod(alias, f.export_block, f.ns_prefix, f.name, imp.block);
+      std::string qname = qual_in_source_mod(name, f.export_block, f.ns_prefix, f.name);
       generic_overloads_[qname].push_back(&f);
       decl_scope_[&f] = scope;
       return true;
     }
     if (f.is_const_fn && local_owner.empty()) {
       // Evaluated here, at compile time, from its source.
-      const_fns_[qual_in_source_mod(alias, f.export_block, f.ns_prefix, f.name, imp.block)] = &f;
+      const_fns_[qual_in_source_mod(name, f.export_block, f.ns_prefix, f.name)] = &f;
       decl_scope_[&f] = scope;
       return true;
     }
@@ -948,7 +689,7 @@ bool analyzer::load_source_module_import(const import_decl &imp) {
       sf.src_scope = scope;
     }
     if (local_owner.empty()) {
-      sf.source_name = qual_in_source_mod(alias, f.export_block, f.ns_prefix, f.name, imp.block);
+      sf.source_name = qual_in_source_mod(name, f.export_block, f.ns_prefix, f.name);
       sf.elf_symbol = make_fn_elf_sym(mast.module_name, f.export_block, f.ns_prefix, "", f.name);
     } else {
       auto qit = mod_class_to_qual.find(local_owner);
@@ -988,14 +729,25 @@ bool analyzer::load_source_module_import(const import_decl &imp) {
     }
 
     size_t idx = res_.functions.size();
+    sf.decl_module = name;
     if (local_owner.empty()) {
       auto &ovs = fn_overloads_[sf.source_name];
       if (!ovs.empty() && sf.export_block.empty()) {
         sf.elf_symbol += "__ov" + std::to_string(ovs.size());
       }
+      sf.decl_block = f.export_block;
+      if (block_binding *bb = f.export_block.empty() ? nullptr : binding_of(name, f.export_block)) {
+        if (!route_to_contract(sf, *bb, f.ns_prefix.empty() ? f.name : f.ns_prefix + "::" + f.name, f.loc)) return false;
+      }
       res_.functions.push_back(std::move(sf));
       ovs.push_back(idx);
     } else {
+      // A method of a class of a bound block: `Class.method` of its contract.
+      auto bit = mod_class_block.find(local_owner);
+      sf.decl_block = bit == mod_class_block.end() ? std::string() : bit->second;
+      if (block_binding *bb = sf.decl_block.empty() ? nullptr : binding_of(name, sf.decl_block)) {
+        if (!route_to_contract(sf, *bb, local_owner + "." + f.name, f.loc)) return false;
+      }
       res_.functions.push_back(std::move(sf));
       methods_[res_.functions[idx].source_name] = idx;
     }
@@ -1029,8 +781,505 @@ bool analyzer::load_source_module_import(const import_decl &imp) {
     }
   }
 
+  // A function a block re-exports is part of its contract too.
+  for (const auto *rx_p : m_reexports) {
+    block_binding *bb = binding_of(name, rx_p->block_name);
+    auto fit = fn_overloads_.find(inst.prefix + rx_p->target_name);
+    if (fit == fn_overloads_.end() || fit->second.size() != 1) continue;
+    sem_fn &rf = res_.functions[fit->second[0]];
+    if (rf.is_lib_import) continue;
+    rf.decl_block = rx_p->block_name;
+    if (bb && !route_to_contract(rf, *bb, rx_p->target_name, rx_p->loc)) return false;
+  }
+
+  expose_blocks();
+  modules_[name].loading = false;
   return true;
 }
+
+
+
+
+bool analyzer::load_contract_names(block_binding &b, source_loc loc) {
+  b.loaded = true;
+  const ta_export_view_t &view = b.view;
+  const std::string scope = b.module + "::" + b.block;
+
+  // 1a. Pre-allocate imported interfaces from IfaceDef[]
+  std::vector<uint32_t> wire_iface_to_local(view.header.iface_count, 0);
+  for (uint32_t i = 0; i < view.header.iface_count; ++i) {
+    std::string ifname = pool_str(view.strings, view.ifaces[i].name_str);
+    std::string qifname = scope + "::" + ifname;
+    sem_iface si;
+    si.name = qifname;
+    uint32_t lidx = static_cast<uint32_t>(res_.ifaces.size());
+    res_.ifaces.push_back(std::move(si));
+    iface_idx_by_name_[qifname] = lidx;
+    wire_iface_to_local[i] = lidx;
+  }
+
+  // 1b. Pre-allocate nominal types (CLASS, TUPLE, RUNTIME_IFACE) from TypeDef[] (TypeId = TA_TYPE_USER_BASE + i)
+  std::unordered_map<uint32_t, uint32_t> wire_to_local;
+  for (uint32_t i = 0; i < view.header.type_count; ++i) {
+    const auto &wt = view.types[i];
+    uint32_t wtid = TA_TYPE_USER_BASE + i;
+    std::string tname = pool_str(view.strings, wt.name_str);
+    if (wt.kind == TA_TYPE_KIND_CLASS) {
+      sem_type stype;
+      stype.kind = sem_type_kind::class_t;
+      stype.name = scope + "::" + tname;
+      stype.abi_profile = wt.abi_profile_str ? pool_str(view.strings, wt.abi_profile_str)
+                                             : std::string(view.header.abi_profile);
+      stype.has_explicit_abi = true;
+      stype.size = wt.size;
+      stype.align = wt.align ? wt.align : 1u;
+      uint32_t ltid = static_cast<uint32_t>(res_.types.size());
+      res_.types.push_back(std::move(stype));
+      named_types_[scope + "::" + tname] = ltid;
+      wire_to_local[wtid] = ltid;
+    } else if (wt.kind == TA_TYPE_KIND_TUPLE) {
+      sem_type stype;
+      stype.kind = sem_type_kind::tuple_t;
+      stype.name = scope + "::" + tname;
+      stype.size = wt.size;
+      stype.align = wt.align ? wt.align : 1u;
+      uint32_t ltid = static_cast<uint32_t>(res_.types.size());
+      res_.types.push_back(std::move(stype));
+      wire_to_local[wtid] = ltid;
+    } else if (wt.kind == TA_TYPE_KIND_UNION) {
+      sem_type stype;
+      stype.kind = sem_type_kind::union_t;
+      stype.name = scope + "::" + tname;
+      stype.size = wt.size;
+      stype.align = wt.align ? wt.align : 1u;
+      uint32_t ltid = static_cast<uint32_t>(res_.types.size());
+      res_.types.push_back(std::move(stype));
+      named_types_[scope + "::" + tname] = ltid;
+      wire_to_local[wtid] = ltid;
+    } else if (wt.kind == TA_TYPE_KIND_RUNTIME_IFACE) {
+      uint32_t ltid = intern_runtime_iface_type(wire_iface_to_local[wt.iface_idx], wt.ownership);
+      wire_to_local[wtid] = ltid;
+    } else if (wt.kind == TA_TYPE_KIND_ENUM) {
+      sem_type stype;
+      stype.kind = sem_type_kind::enum_t;
+      stype.name = scope + "::" + tname;
+      stype.underlying_tid = wt.elem_type_id; // built-in ids match init_builtin_types()
+      stype.is_flags_enum = (wt.enum_flags & TA_ENUM_FLAG_FLAGS) != 0;
+      stype.size = res_.types[wt.elem_type_id].size;
+      stype.align = res_.types[wt.elem_type_id].align;
+      stype.can_default_construct = true;
+      uint64_t mask = 0;
+      for (uint32_t k = 0; k < wt.variant_count; ++k) {
+        const auto &wv = wt.variants[k];
+        stype.enum_variants.push_back({pool_str(view.strings, wv.name_str), static_cast<int64_t>(wv.value),
+                                       wv.is_composite != 0});
+        if (!wv.is_composite) mask |= wv.value;
+      }
+      stype.all_flags_mask = stype.is_flags_enum ? mask : 0;
+      uint32_t ltid = static_cast<uint32_t>(res_.types.size());
+      res_.types.push_back(std::move(stype));
+      named_types_[scope + "::" + tname] = ltid;
+      wire_to_local[wtid] = ltid;
+    }
+  }
+
+  auto map_wire_tid = [&](uint32_t wtid, uint32_t &out_tid) -> bool {
+    if (wtid <= TA_TYPE_BUILTIN_MAX_DEFINED) {
+      out_tid = wtid; // 1:1 with init_builtin_types() (0..15)
+      return true;
+    }
+    auto it = wire_to_local.find(wtid);
+    if (it == wire_to_local.end()) return false;
+    out_tid = it->second;
+    return true;
+  };
+
+  // 2a. Resolve structural types (VIEW, UNIQUE, SHARED, VARIANT) in dependency order without duplicates
+  bool progress = true;
+  while (progress) {
+    progress = false;
+    for (uint32_t i = 0; i < view.header.type_count; ++i) {
+      uint32_t wtid = TA_TYPE_USER_BASE + i;
+      if (wire_to_local.count(wtid)) continue;
+      const auto &wt = view.types[i];
+      if (wt.kind == TA_TYPE_KIND_VIEW) {
+        uint32_t etid = 0;
+        if (!map_wire_tid(wt.elem_type_id, etid)) continue;
+        wire_to_local[wtid] = intern_view_type(etid, wt.is_mut != 0);
+        progress = true;
+      } else if (wt.kind == TA_TYPE_KIND_FLAGS) {
+        uint32_t etid = 0;
+        if (!map_wire_tid(wt.elem_type_id, etid)) continue;
+        wire_to_local[wtid] = intern_flags_type(etid, loc);
+        if (!ok()) return false;
+        progress = true;
+      } else if (wt.kind == TA_TYPE_KIND_REF) {
+        uint32_t etid = 0;
+        if (!map_wire_tid(wt.elem_type_id, etid)) continue;
+        wire_to_local[wtid] = intern_ref_type(etid, wt.is_mut != 0);
+        progress = true;
+      } else if (wt.kind == TA_TYPE_KIND_UNIQUE) {
+        uint32_t etid = 0;
+        if (!map_wire_tid(wt.elem_type_id, etid)) continue;
+        wire_to_local[wtid] = intern_unique_type(etid);
+        progress = true;
+      } else if (wt.kind == TA_TYPE_KIND_SHARED) {
+        uint32_t etid = 0;
+        if (!map_wire_tid(wt.elem_type_id, etid)) continue;
+        uint32_t canon_tid = intern_shared_type(etid, loc);
+        if (!ok()) return false;
+        wire_to_local[wtid] = canon_tid;
+        progress = true;
+      } else if (wt.kind == TA_TYPE_KIND_VARIANT) {
+        std::vector<uint32_t> alts;
+        bool ready = true;
+        for (uint32_t k = 0; k < wt.alt_count; ++k) {
+          uint32_t atid = 0;
+          if (!map_wire_tid(wt.alt_type_ids[k], atid)) { ready = false; break; }
+          alts.push_back(atid);
+        }
+        if (!ready) continue;
+        uint32_t canon_tid = intern_variant_type(alts, loc);
+        if (!ok()) return false;
+        wire_to_local[wtid] = canon_tid;
+        progress = true;
+      } else if (wt.kind == TA_TYPE_KIND_ARRAY) {
+        uint32_t etid = 0;
+        if (!map_wire_tid(wt.elem_type_id, etid)) continue;
+        wire_to_local[wtid] = intern_array_type(etid, wt.array_len);
+        progress = true;
+      } else if (wt.kind == TA_TYPE_KIND_FN_PTR) {
+        uint32_t rtid = 0;
+        if (!map_wire_tid(wt.fn_ret_tid, rtid)) continue;
+        std::vector<uint32_t> ptids;
+        std::vector<bool> pmuts;
+        bool ready = true;
+        for (uint32_t k = 0; k < wt.fn_param_cnt; ++k) {
+          uint32_t ptid = 0;
+          if (!map_wire_tid(wt.fn_params[k].type_id, ptid)) { ready = false; break; }
+          ptids.push_back(ptid);
+          pmuts.push_back(wt.fn_params[k].pass_mode == TA_PASS_MUT_VALUE);
+        }
+        if (!ready) continue;
+        wire_to_local[wtid] = intern_fn_ptr_type(ptids, pmuts, rtid);
+        progress = true;
+      }
+    }
+  }
+
+  // A field default from ConstDef[], rebuilt as the literal expression it was folded from, so
+  // that the consumer checks and lowers it like a default written in its own source.
+  auto literal = [&](auto &self, uint32_t idx) -> expr_ptr {
+    const auto &k = view.consts[idx];
+    auto e = std::make_unique<expr>();
+    e->loc = loc;
+    auto negated = [&](expr_ptr inner) {
+      auto u = std::make_unique<expr>();
+      u->kind = expr_kind::unary;
+      u->loc = loc;
+      u->op = token_kind::minus;
+      u->lhs = std::move(inner);
+      return u;
+    };
+    auto int_literal = [&](uint64_t bits, bool is_signed) {
+      auto l = std::make_unique<expr>();
+      l->kind = expr_kind::int_lit;
+      l->loc = loc;
+      const bool neg = is_signed && static_cast<int64_t>(bits) < 0;
+      l->int_val = neg ? (~bits + 1u) : bits;
+      return neg ? negated(std::move(l)) : std::move(l);
+    };
+    auto cast_call = [&](const std::string &callee, expr_ptr arg) {
+      e->kind = expr_kind::call;
+      e->lhs = std::make_unique<expr>();
+      e->lhs->kind = expr_kind::ident;
+      e->lhs->loc = loc;
+      e->lhs->text = callee;
+      e->elems.push_back(std::move(arg));
+    };
+    switch (k.kind) {
+      case TA_CONST_INT:
+        if (k.type_id >= TA_TYPE_USER_BASE) {
+          const auto &et = res_.types[wire_to_local.at(k.type_id)];
+          expr_ptr arg = int_literal(k.bits, is_signed_int(res_.types[et.underlying_tid].kind));
+          if (et.kind == sem_type_kind::flags_t) {
+            // `flags(module::block::E)(bits)`
+            auto named = std::make_unique<type_expr>();
+            named->loc = loc;
+            named->name = res_.types[et.elem_type_id].name;
+            auto fl = std::make_unique<type_expr>();
+            fl->kind = type_expr_kind::flags_t;
+            fl->loc = loc;
+            fl->args.push_back(std::move(named));
+            e->kind = expr_kind::call;
+            e->lhs = std::make_unique<expr>();
+            e->lhs->kind = expr_kind::type_value;
+            e->lhs->loc = loc;
+            e->lhs->target_type = std::move(fl);
+            e->elems.push_back(std::move(arg));
+          } else {
+            cast_call(et.name, std::move(arg));
+          }
+        } else if (k.type_id == TA_TYPE_BOOL) {
+          e->kind = expr_kind::bool_lit;
+          e->bool_val = k.bits != 0;
+        } else if (k.type_id == TA_TYPE_POINTER) {
+          e->kind = expr_kind::null_lit;
+        } else if (k.type_id == TA_TYPE_ERROR) {
+          cast_call("error", int_literal(0, false));
+        } else {
+          return int_literal(k.bits, is_signed_int(res_.types[k.type_id].kind));
+        }
+        return e;
+      case TA_CONST_FLOAT: {
+        double d = 0.0;
+        std::memcpy(&d, &k.bits, sizeof(d));
+        e->kind = expr_kind::float_lit;
+        e->float_val = std::signbit(d) ? -d : d;
+        return std::signbit(d) ? negated(std::move(e)) : std::move(e);
+      }
+      case TA_CONST_BYTES:
+        e->kind = expr_kind::string_lit;
+        e->text.assign(reinterpret_cast<const char *>(k.bytes), k.len);
+        return e;
+      default:
+        e->kind = expr_kind::tuple_lit;
+        for (uint32_t j = 0; j < k.elem_count; ++j) {
+          e->elems.push_back(self(self, k.elems[j].const_ref - 1u));
+          e->elem_names.push_back(k.elems[j].name_str ? pool_str(view.strings, k.elems[j].name_str) : std::string());
+        }
+        return e;
+    }
+  };
+
+  // 2b. Populate fields of imported classes, tuples & unions
+  for (uint32_t i = 0; i < view.header.type_count; ++i) {
+    const auto &wt = view.types[i];
+    if (wt.kind != TA_TYPE_KIND_CLASS && wt.kind != TA_TYPE_KIND_TUPLE &&
+        wt.kind != TA_TYPE_KIND_UNION) continue;
+    uint32_t ltid = wire_to_local.at(TA_TYPE_USER_BASE + i);
+    for (uint32_t k = 0; k < wt.field_count; ++k) {
+      uint32_t ftid = 0;
+      if (!map_wire_tid(wt.fields[k].type_id, ftid)) {
+        fail(loc, "unsupported field type in imported .taexp '" + scope + "'");
+        return false;
+      }
+      std::string fname = wt.fields[k].name_str ? pool_str(view.strings, wt.fields[k].name_str)
+                                                : std::to_string(k);
+      res_.types[ltid].fields.push_back({fname, ftid, wt.fields[k].offset, true});
+      if (wt.kind == TA_TYPE_KIND_CLASS && wt.fields[k].default_const) {
+        res_.synthetic_exprs.push_back(literal(literal, wt.fields[k].default_const - 1u));
+        res_.types[ltid].fields.back().default_expr = res_.synthetic_exprs.back().get();
+      }
+    }
+  }
+
+  // 2b. Populate imported interfaces (fields & methods) and register into flat_ifaces_
+  for (uint32_t i = 0; i < view.header.iface_count; ++i) {
+    const auto &wi = view.ifaces[i];
+    uint32_t lidx = wire_iface_to_local[i];
+    auto &si = res_.ifaces[lidx];
+    flat_iface fi;
+    fi.name = si.name;
+    for (uint32_t k = 0; k < wi.field_count; ++k) {
+      uint32_t ftid = 0;
+      if (!map_wire_tid(wi.fields[k].type_id, ftid)) {
+        fail(loc, "unsupported interface field type in imported .taexp");
+        return false;
+      }
+      std::string fname = pool_str(view.strings, wi.fields[k].name_str);
+      sem_field sf{fname, ftid, 0, wi.fields[k].is_mut != 0};
+      si.fields.push_back(sf);
+      fi.fields.push_back(sf);
+    }
+    for (uint32_t k = 0; k < wi.method_count; ++k) {
+      const auto &wm = wi.methods[k];
+      uint32_t rtid = 0;
+      if (!map_wire_tid(wm.ret_type_id, rtid)) {
+        fail(loc, "unsupported interface method return type in imported .taexp");
+        return false;
+      }
+      sem_iface_method sm;
+      sm.name = pool_str(view.strings, wm.name_str);
+      sm.receiver_mut = (wm.receiver_mode == TA_PASS_MUT_VALUE);
+      sm.ret_type = rtid;
+      flat_iface::method_sig ms;
+      ms.name = sm.name;
+      ms.receiver_mut = sm.receiver_mut;
+      ms.ret_type = rtid;
+      for (uint32_t p = 0; p < wm.param_count; ++p) {
+        uint32_t ptid = 0;
+        if (!map_wire_tid(wm.params[p].type_id, ptid)) {
+            fail(loc, "unsupported interface method param type in imported .taexp");
+          return false;
+        }
+        bool pmut = (wm.params[p].pass_mode == TA_PASS_MUT_VALUE);
+        bool pcop = (wm.params[p].pass_mode == TA_PASS_COPY);
+        bool pmov = (wm.params[p].pass_mode == TA_PASS_MOVE);
+        sm.param_types.push_back(ptid);
+        sm.param_is_mut.push_back(pmut);
+        sm.param_is_copy.push_back(pcop);
+        sm.param_is_move.push_back(pmov);
+        ms.param_types.push_back(ptid);
+        ms.param_is_mut.push_back(pmut);
+        ms.param_is_copy.push_back(pcop);
+        ms.param_is_move.push_back(pmov);
+      }
+      si.methods.push_back(std::move(sm));
+      fi.methods.push_back(std::move(ms));
+    }
+    flat_ifaces_[si.name] = std::move(fi);
+    iface_ancestors_[si.name].insert(si.name);
+  }
+
+  // 2c. The interfaces each imported class implements
+  for (uint32_t i = 0; i < view.header.type_count; ++i) {
+    const auto &wt = view.types[i];
+    if (wt.kind != TA_TYPE_KIND_CLASS) continue;
+    uint32_t ltid = wire_to_local.at(TA_TYPE_USER_BASE + i);
+    for (uint32_t k = 0; k < wt.impl_iface_count; ++k) {
+      res_.types[ltid].implemented_ifaces.insert(res_.ifaces[wire_iface_to_local[wt.impl_ifaces[k]]].name);
+    }
+  }
+
+  // 2d. Its public errors: `module::block::path`. The linker gives each the identity of the error
+  // the library bound to the alias of the block declares.
+  for (uint32_t i = 0; i < view.header.pub_error_count; ++i) {
+    const std::string path = pool_str(view.strings, view.pub_error_strs[i]);
+    const std::string qname = scope + "::" + path;
+    if (error_by_name_.count(qname)) continue;
+    sem_error_def sed;
+    sed.source_name = qname;
+    sed.path = path;
+    sed.export_block = b.block;
+    sed.slot_symbol = "__ta_err_lib_" + sanitize_sym(ast_.module_name) + "_" + std::to_string(res_.errors.size());
+    sed.decl_alias = b.alias;
+    sed.lazy = !b.direct;
+    error_by_name_[qname] = res_.errors.size();
+    res_.errors.push_back(std::move(sed));
+  }
+
+  // 2e. Its constants: `module::block::name`, compile-time values like constants of the consumer's own,
+  // each with its own copy in the consumer's object.
+  for (uint32_t i = 0; i < view.header.value_count; ++i) {
+    const auto &wv = view.values[i];
+    const std::string name = pool_str(view.strings, wv.name_str);
+    const std::string qname = scope + "::" + name;
+    if (module_const_by_name_.count(qname)) continue;
+    const auto &k = view.consts[wv.const_ref - 1u];
+    sem_module_const mc;
+    mc.source_name = qname;
+    mc.global_sym = "__ta_const_lib_" + sanitize_sym(ast_.module_name) + "_" + sanitize_sym(qname);
+    if (!map_wire_tid(k.type_id, mc.type_id)) {
+      fail(loc, "unsupported type of constant '" + name + "' in .taexp");
+      return false;
+    }
+    auto scalar = [&](const ta_export_const_info_t &c, uint32_t ltid, sem_const_elem &out) {
+      if (c.kind == TA_CONST_INT && res_.types[ltid].kind == sem_type_kind::bool_t) {
+        out.is_bool = true;
+        out.bval = c.bits != 0;
+      } else if (c.kind == TA_CONST_INT) {
+        out.is_int = true;
+        out.ival = static_cast<int64_t>(c.bits);
+      } else if (c.kind == TA_CONST_FLOAT) {
+        out.is_float = true;
+        std::memcpy(&out.fval, &c.bits, sizeof(out.fval));
+      } else if (c.kind == TA_CONST_BYTES) {
+        out.is_str = true;
+        out.sval.assign(reinterpret_cast<const char *>(c.bytes), c.len);
+      } else {
+        return false;
+      }
+      return true;
+    };
+    bool fits = true;
+    if (k.kind == TA_CONST_AGG) {
+      const auto &at = res_.types[mc.type_id];
+      fits = at.kind == sem_type_kind::array_t && at.array_len == k.elem_count;
+      mc.is_array = true;
+      for (uint32_t e = 0; fits && e < k.elem_count; ++e) {
+        sem_const_elem ce{};
+        fits = scalar(view.consts[k.elems[e].const_ref - 1u], at.elem_type_id, ce);
+        mc.array_elems.push_back(std::move(ce));
+      }
+    } else {
+      fits = scalar(k, mc.type_id, mc.scalar);
+    }
+    if (!fits) {
+      fail(loc, "constant '" + name + "' in .taexp is neither a value nor an array of values");
+      return false;
+    }
+    module_const_by_name_[qname] = res_.module_consts.size();
+    res_.module_consts.push_back(std::move(mc));
+  }
+
+  // 3. Register imported library functions (`module::block::fn` -> ObjImportReq on use)
+  for (uint32_t i = 0; i < view.header.fn_count; ++i) {
+    const auto &wf = view.fns[i];
+    std::string fname = pool_str(view.strings, wf.name_str);
+    uint32_t rtid = 0;
+    if (!map_wire_tid(wf.ret_type_id, rtid)) {
+      fail(loc, "unsupported return type for '" + fname + "' in .taexp");
+      return false;
+    }
+
+    // `Class.method`: a method of an imported class, its receiver first
+    const bool is_method = (wf.flags & TA_FN_FLAG_METHOD) != 0;
+    std::string owner;
+    if (is_method) {
+      auto dot = fname.find('.');
+      owner = scope + "::" + fname.substr(0, dot);
+      uint32_t otid = 0;
+      if (dot == std::string::npos || !map_wire_tid(wf.params[0].type_id, otid) || res_.types[otid].name != owner) {
+        fail(loc, "invalid method '" + fname + "' in .taexp");
+        return false;
+      }
+      fname = fname.substr(0, dot) + "::" + fname.substr(dot + 1);
+    }
+
+    sem_fn sf;
+    sf.source_name = scope + "::" + fname;
+    sf.owner_class = owner;
+    sf.elf_symbol = "__ta_imp_" + sanitize_sym(b.alias) + "_" + sanitize_sym(fname);
+    sf.decl_module = b.module;
+    sf.decl_block = b.block;
+    sf.ret_type_id = rtid;
+    sf.is_pure = (wf.flags & TA_FN_FLAG_PURE) != 0;
+    sf.is_unsafe = (wf.flags & TA_FN_FLAG_UNSAFE_BOUNDARY) != 0;
+    sf.is_extern = true;
+    sf.is_lib_import = true;
+    sf.export_abi = view.header.abi_profile;
+    sf.import_alias = b.alias;
+    sf.import_block = b.block;
+    std::memcpy(sf.import_api_hash.data(), view.exec_api_hash, TA_HASH_SIZE);
+    sf.import_fn_idx = i;
+    sf.import_fn_name = pool_str(view.strings, wf.name_str);  // Keep the TAEX spelling Class.method.
+
+    for (uint32_t p = 0; p < wf.param_count; ++p) {
+      uint32_t ptid = 0;
+      if (!map_wire_tid(wf.params[p].type_id, ptid)) {
+        fail(loc, "unsupported parameter type for '" + fname + "' in .taexp");
+        return false;
+      }
+      sf.params.push_back({is_method && p == 0 ? std::string("this") : "p" + std::to_string(p), ptid,
+                           wf.params[p].pass_mode == TA_PASS_MUT_VALUE,
+                           wf.params[p].pass_mode == TA_PASS_COPY,
+                           wf.params[p].pass_mode == TA_PASS_MOVE, is_method && p == 0});
+    }
+
+    size_t idx = res_.functions.size();
+    res_.functions.push_back(std::move(sf));
+    if (is_method) {
+      methods_[res_.functions[idx].source_name] = idx;
+    } else {
+      fn_overloads_[res_.functions[idx].source_name].push_back(idx);
+    }
+  }
+
+  return true;
+}
+
+
 
 
 bool analyzer::is_iface_constraint_type(const type_expr *te) const {

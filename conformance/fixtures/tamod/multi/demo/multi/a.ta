@@ -1,0 +1,13 @@
+// SPDX-FileCopyrightText: 2026 Tantalum Project Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+// A module of two files: the declaration here, the implementation in the other.
+module demo/multi
+
+export v1 {
+  fn get() : i32
+}
+
+namespace extra {
+  fn via(T : type) : i32 { return v1::get() + 1 }
+}

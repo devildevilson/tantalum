@@ -1,0 +1,11 @@
+// SPDX-FileCopyrightText: 2026 Tantalum Project Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+// Only the template: the binary block is reached, if at all, from inside it.
+import demo/counter::ops as c
+
+fn main(args : view(view(u8))) : variant(i32, error) {
+  a := c::template_def(i32)
+  b := c::template_def(u8)
+  return 10 * a + b
+}

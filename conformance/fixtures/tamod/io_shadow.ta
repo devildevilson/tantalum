@@ -1,0 +1,10 @@
+// SPDX-FileCopyrightText: 2026 Tantalum Project Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+// The client's `io` is another module; the template still writes to std/io.
+import demo/fake::v1 as io
+import demo/greet::t as g
+
+fn main(args : view(view(u8))) : variant(i32, error) {
+  return io::stderr().number() + g::fd_of(i32)
+}

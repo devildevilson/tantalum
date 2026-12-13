@@ -1,0 +1,13 @@
+// SPDX-FileCopyrightText: 2026 Tantalum Project Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+// One pure function, evaluated at compile time for a constant and called at run time.
+import demo/square::v1 as s
+
+const fn nine() : i32 { return s::sq(3) }
+
+fn main(args : view(view(u8))) : variant(i32, error) {
+  ta::static_assert(nine() == 9, "nine() is computed from the module's body")
+  n := i32(args.len) + 1
+  return nine() + s::sq(n)
+}

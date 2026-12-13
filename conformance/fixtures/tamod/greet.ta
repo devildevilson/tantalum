@@ -1,0 +1,11 @@
+// SPDX-FileCopyrightText: 2026 Tantalum Project Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+// A template that uses the module's own import of std/io.
+module demo/greet
+
+import std/io::v1 as io
+
+namespace t {
+  fn fd_of(T : type) : i32 { return io::stderr().number() }
+}

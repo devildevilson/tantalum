@@ -106,7 +106,7 @@ ctest --test-dir build -R 'conformance_(boot|hello_world)' --output-on-failure
 Основные команды CLI после сборки:
 
 ```bash
-./build/tools/ta compile     app.ta -o app.taobj [-O0|-O2] [-I <dir>] [--emit-exp v1=app.taexp] [--emit-llvm] [--emit-mir] [--backend=ast|mir|auto]
+./build/tools/ta compile     app.ta -o app.taobj [-O0|-O2] [-I <dir>] [--emit-exp v1=app.taexp] [--emit-llvm] [--emit-mir] [--backend=ast|mir|auto] [--emit-selection <file>]
 ./build/tools/ta test        app.ta [-O0|-O2] [-I <dir>] [--define key=val]
 ./build/tools/ta keygen      --pub pub.takey --sec sec.tasec [--force]
 ./build/tools/ta trust-grant --issuer-sec root.tasec --grant pub.takey:prefix:org.example.:publisher --out org.tatrust

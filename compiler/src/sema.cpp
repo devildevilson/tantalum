@@ -45,43 +45,15 @@ sema_result analyzer::run() {
   if (!flatten_top_level(ast_)) return std::move(res_);
   cur_fn_sym_.clear();
 
-  // 0. Process imports (library .taexp contracts & source modules, including logical `<family>/<name>`)
+  // 0. Imports: each module once, its names reached through every alias; contracts bind blocks
+  for (const auto *imp : flat_imports_) {
+    const auto *src = find_source_module(imp->primary);
+    direct_modules_.insert(src ? source_module_name(*src) : imp->primary);
+  }
+  if (!plan_bindings()) return std::move(res_);
   for (const auto *imp_p : flat_imports_) {
     const auto &imp = *imp_p;
-    if (imp.is_logical_path) {
-      bool has_lib = false;
-      if (!imp.is_source_mod && ctx_.library_exports) {
-        std::string want_blk = imp.block.empty() ? "v1" : imp.block;
-        for (const auto &e : *ctx_.library_exports) {
-          if (e.lib_name == imp.primary && e.block_name == want_blk) {
-            has_lib = true;
-            break;
-          }
-        }
-      }
-      bool has_mod = false;
-      if (ctx_.source_modules) {
-        for (const auto &m : *ctx_.source_modules) {
-          if (m.mod_name == imp.primary || m.ast.module_name == imp.primary) {
-            has_mod = true;
-            break;
-          }
-        }
-      }
-      if (has_lib) {
-        if (!load_library_import(imp)) return std::move(res_);
-      } else if (has_mod) {
-        if (!load_source_module_import(imp)) return std::move(res_);
-      } else {
-        fail(imp.loc, "cannot resolve logical import '" + imp.primary +
-                      (imp.block.empty() ? "" : ("::" + imp.block)) + "'");
-        return std::move(res_);
-      }
-    } else if (imp.is_source_mod) {
-      if (!load_source_module_import(imp)) return std::move(res_);
-    } else {
-      if (!load_library_import(imp)) return std::move(res_);
-    }
+    if (!import_module(imp, (imp.alias.empty() ? imp.primary : imp.alias) + "::")) return std::move(res_);
   }
 
   // 0.5. Exported declarations that live only in source: a binary contract names concrete
@@ -567,7 +539,23 @@ sema_result analyzer::run() {
     if (!check_function_body(idx)) return std::move(res_);
   }
 
-  // 10. Collect referenced library import requirements (ObjImportReq)
+  // 10. Collect referenced library import requirements (ObjImportReq), and the bound blocks the
+  // object needs: each the module being compiled imports, and each its code reaches.
+  std::set<std::string> used_aliases;
+  for (const auto &sf : res_.functions) {
+    if (sf.is_lib_import && sf.is_used) used_aliases.insert(sf.import_alias);
+  }
+  for (const auto &ed : res_.errors) {
+    if (!ed.decl_alias.empty() && (!ed.lazy || ed.used)) used_aliases.insert(ed.decl_alias);
+  }
+  {
+    std::vector<const block_binding *> bound;
+    for (const auto &[key, b] : bindings_) {
+      if (b.direct || used_aliases.count(b.alias)) bound.push_back(&b);
+    }
+    std::sort(bound.begin(), bound.end(), [](const auto *x, const auto *y) { return x->order < y->order; });
+    for (const auto *b : bound) res_.library_imports.push_back({b->alias, b->module, b->block});
+  }
   for (const auto &sf : res_.functions) {
     if (sf.is_lib_import && sf.is_used) {
       sem_import_req req;
@@ -581,7 +569,95 @@ sema_result analyzer::run() {
     }
   }
 
+  if (ctx_.selection_report) build_selection_report();
   return std::move(res_);
+}
+
+
+// For each call: the declaration it names, the export block the declaration belongs to, and the
+// code that runs, as chosen before any optimization.
+void analyzer::build_selection_report() {
+  auto hex = [](const std::array<uint8_t, 32> &h, size_t n) {
+    static const char digits[] = "0123456789abcdef";
+    std::string out;
+    for (size_t i = 0; i < n; ++i) {
+      out.push_back(digits[h[i] >> 4]);
+      out.push_back(digits[h[i] & 15]);
+    }
+    return out;
+  };
+  std::vector<const block_binding *> bound;
+  for (const auto &[key, b] : bindings_) {
+    if (b.input) bound.push_back(&b);
+  }
+  std::sort(bound.begin(), bound.end(), [](const auto *x, const auto *y) { return x->order < y->order; });
+  for (const auto *b : bound) {
+    res_.selection_report.push_back("binding " + b->module + "::" + b->block + " alias=" + b->alias + " api=" +
+                                    hex(b->api_hash, 32) + (b->input->found_by_search ? " found" : " given") +
+                                    (b->direct ? " imported" : ""));
+  }
+
+  std::unordered_map<std::string, size_t> by_sym;
+  for (size_t i = 0; i < res_.functions.size(); ++i) by_sym.emplace(res_.functions[i].elf_symbol, i);
+  auto file_of = [&](const sem_fn &f, source_loc loc) -> std::string {
+    const std::vector<std::string> &files =
+        f.src_scope < src_scope_files_.size() ? *src_scope_files_[f.src_scope] : ast_.source_files;
+    if (loc.file_id < files.size()) return files[loc.file_id];
+    return f.src_scope < src_scopes_.size() ? src_scopes_[f.src_scope] : ctx_.source_name;
+  };
+  auto where = [&](const std::string &file, source_loc loc) {
+    return file + ":" + std::to_string(loc.line) + ":" + std::to_string(loc.col);
+  };
+  // A template instance by its template, and the call that asked for it.
+  auto name_of = [&](const sem_fn &f) {
+    if (f.inst_name.empty()) return f.source_name;
+    std::string tmpl = f.source_name.substr(0, f.source_name.rfind("__s"));
+    if (!f.decl_module.empty()) tmpl = f.decl_module + "::" + tmpl;
+    return tmpl + "{" + where(f.inst_file, f.inst_loc) + "}";
+  };
+  for (const auto &caller : res_.functions) {
+    auto it = res_.fn_expr_info.find(caller.elf_symbol);
+    if (it == res_.fn_expr_info.end() || caller.is_const_fn) continue;
+    std::vector<std::pair<source_loc, std::string>> rows;
+    for (const auto &[e, ei] : it->second) {
+      const bool folded = ei.is_const_int || ei.is_const_float || ei.is_const_bool || ei.is_const_str;
+      if (ei.resolved_symbol.empty() && folded && e->kind == expr_kind::call && e->lhs &&
+          e->lhs->kind == expr_kind::ident) {
+        // A `const fn` call: its value, computed here.
+        rows.push_back({e->loc, where(file_of(caller, e->loc), e->loc) + " " + name_of(caller) + " -> " + e->lhs->text +
+                                    " const"});
+        continue;
+      }
+      if (ei.resolved_symbol.empty() || ei.is_error_slot) continue;
+      auto fit = by_sym.find(ei.resolved_symbol);
+      if (fit == by_sym.end()) continue;
+      const sem_fn &callee = res_.functions[fit->second];
+      const std::string block = callee.decl_module.empty() ? callee.export_block : callee.decl_block;
+      std::string decision;
+      if (callee.is_const_fn || ei.is_const_int || ei.is_const_float || ei.is_const_bool || ei.is_const_str) {
+        decision = "const";
+      } else if (callee.is_lib_import) {
+        decision = "taex " + (callee.decl_module.empty() ? callee.import_alias : callee.decl_module) + "::" +
+                   callee.import_block + " fn=" + callee.import_fn_name + "#" + std::to_string(callee.import_fn_idx) +
+                   " alias=" + callee.import_alias + " api=" + hex(callee.import_api_hash, 8);
+      } else if (callee.is_extern) {
+        decision = "object " + callee.decl_module;
+      } else if (!callee.decl_module.empty()) {
+        decision = "here " + callee.decl_module;
+      } else {
+        decision = "local";
+      }
+      rows.push_back({e->loc, where(file_of(caller, e->loc), e->loc) + " " + name_of(caller) + " -> " +
+                                  name_of(callee) + (block.empty() ? "" : " [export " + block + "]") + " " + decision});
+    }
+    std::sort(rows.begin(), rows.end(), [](const auto &a, const auto &b) {
+      return std::tie(a.first.file_id, a.first.line, a.first.col, a.second) <
+             std::tie(b.first.file_id, b.first.line, b.first.col, b.second);
+    });
+    rows.erase(std::unique(rows.begin(), rows.end(), [](const auto &a, const auto &b) { return a.second == b.second; }),
+               rows.end());
+    for (auto &r : rows) res_.selection_report.push_back(std::move(r.second));
+  }
 }
 
 

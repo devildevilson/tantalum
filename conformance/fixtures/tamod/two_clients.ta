@@ -1,0 +1,12 @@
+// SPDX-FileCopyrightText: 2026 Tantalum Project Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+import demo/counter::v1 as provider
+import demo/helper as h
+
+fn main(args : view(view(u8))) : variant(i32, error) {
+  a := provider::def()
+  b := h::step()
+  d := provider::def()
+  return 100 * a + 10 * b + d
+}

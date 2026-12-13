@@ -215,6 +215,7 @@ void print_usage() {
         << "  ta compile     [--exe [--entry <function>]] <in.ta> -o <out.taobj> [--emit-exp <blk>=<out.taexp>]...\n"
         << "                 [--import-exp <lib>::<blk>=<file.taexp>]... [--import-mod <mod>=<file.ta>]...\n"
         << "                 [-I <dir>]... [--dep <lib_id>]... [--emit-llvm] [--emit-mir] [--target <triplet>]\n"
+        << "                 [--emit-import-map <file>] [--emit-selection <file>]\n"
         << "  ta test        <in.ta> [-I <dir>]... [--import-mod <mod>=<file.ta>]...\n"
         << "  ta run         <local.tadyn> <export-block> <function> <i32>  (child process, abi(C) i32 -> i32)\n"
         << "  ta inspect     <taexe | file.taexp | file.taobj | file.talib | file.tadyn | file.tatrust | file.tapkg>\n"
@@ -1100,6 +1101,13 @@ int cmd_inspect_obj(const std::vector<uint8_t> &bytes) {
               << " imports=" << res.meta.header.import_req_count
               << " link_ids=" << res.meta.header.link_id_req_count
               << " deps=" << res.meta.header.dep_lib_count << "\n";
+    if (res.meta.header.import_req_count) std::cout << "Imports:\n";
+    for (uint32_t i = 0; i < res.meta.header.import_req_count; ++i) {
+        const auto &r = res.meta.import_reqs[i];
+        std::cout << "  " << pool_sv(res.meta.strings, r.alias_str) << "::" << pool_sv(res.meta.strings, r.block_str)
+                  << " " << pool_sv(res.meta.strings, r.fn_name_str) << " fn=" << r.fn_idx
+                  << " api=" << hex_str(r.expected_api_hash, TA_HASH_SIZE) << "\n";
+    }
     ta_obj_verify_result_free(&res);
     return 0;
 }
@@ -1449,6 +1457,7 @@ int cmd_compile(int argc, char **argv) {
     std::vector<std::string> in_paths;
     std::string out_path;
     std::string import_map;
+    std::string selection_path;
     ta_comp::compile_options opts;
     std::vector<std::pair<std::string, std::string>> emit_exps; // (block_name, out_path)
 
@@ -1471,6 +1480,10 @@ int cmd_compile(int argc, char **argv) {
         else if (arg == "--define" && i + 1 < argc) opts.defines.emplace_back(argv[++i]);
         else if (arg == "--define-file" && i + 1 < argc) opts.define_files.emplace_back(argv[++i]);
         else if (arg == "--emit-import-map" && i + 1 < argc) import_map = argv[++i];
+        else if (arg == "--emit-selection" && i + 1 < argc) {
+            selection_path = argv[++i];
+            opts.selection_report = true;
+        }
         else if (arg == "--emit-exp" && i + 1 < argc) {
             std::string spec = argv[++i];
             auto eq = spec.find('=');
@@ -1562,6 +1575,15 @@ int cmd_compile(int argc, char **argv) {
         std::cerr << "error: cannot write .taobj: " << out_path << "\n";
         return 1;
     }
+    if (!selection_path.empty()) {
+        std::ofstream report(selection_path);
+        for (const auto &line : res.selection_report) report << line << '\n';
+        report.close();
+        if (!report) {
+            std::cerr << "error: cannot write selection report: " << selection_path << '\n';
+            return 1;
+        }
+    }
     if (!import_map.empty()) {
         std::ofstream map(import_map);
         for (const auto &entry : res.imports) {
@@ -1580,8 +1602,8 @@ int cmd_compile(int argc, char **argv) {
             std::cerr << "error: export block '" << blk << "' of " << res.module_name
                       << " cannot be a binary contract: it exports";
             for (size_t k = 0; k < so->second.size(); ++k) std::cerr << (k ? ", " : " ") << so->second[k];
-            std::cerr << "\n  a module exporting templates or const fn is a source library; move them into"
-                         " their own module, which calls this one through its contract\n";
+            std::cerr << "\n  a binary contract carries no code for its client to compile; move them into a"
+                         " namespace of the module, where importers still find them\n";
             return 1;
         }
         bool found = false;

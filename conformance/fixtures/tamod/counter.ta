@@ -1,0 +1,21 @@
+// SPDX-FileCopyrightText: 2026 Tantalum Project Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+// A binary block and a namespace of one module share its state. The test makes a second
+// version whose template calls `v1::def()` instead of `abc()`; both have the same contract.
+module demo/counter
+
+static counter : mut i32 = 0
+
+fn abc() : i32 {
+  counter += 1
+  return counter
+}
+
+export v1 {
+  fn def() : i32 { return abc() }
+}
+
+namespace ops {
+  fn template_def(T : type) : i32 { return abc() }
+}

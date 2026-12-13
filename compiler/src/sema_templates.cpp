@@ -2102,7 +2102,11 @@ bool analyzer::instantiate_and_check_template_call(const fn_decl &tmpl, const st
     sf.ct_consts = std::move(ct_consts);
     sf.inst_name = cname;
     sf.inst_caller = cur_fn_sym_;
-    if (auto dit = decl_scope_.find(&tmpl); dit != decl_scope_.end()) sf.src_scope = dit->second;
+    if (auto dit = decl_scope_.find(&tmpl); dit != decl_scope_.end()) {
+      sf.src_scope = dit->second;
+      const std::string &pfx = src_scopes_[sf.src_scope];
+      sf.decl_module = pfx.substr(0, pfx.size() - 2);
+    }
     sf.inst_loc = call_expr->loc;
     sf.inst_file = loc_file(call_expr->loc);
     if (!validate_pure_signature(sf, call_expr->loc)) return false;

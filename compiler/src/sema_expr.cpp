@@ -319,6 +319,7 @@ expr_info analyzer::check_expr(const expr *e, uint32_t expected_tid) {
         ei.type_id = tid_err_;
         ei.is_error_slot = true;
         ei.resolved_symbol = res_.errors[erit->second].slot_symbol;
+        res_.errors[erit->second].used = true;
         return record_expr(e, ei);
       }
       // Inside a class method, allow direct unqualified field access

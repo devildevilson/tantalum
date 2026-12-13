@@ -1,0 +1,13 @@
+// SPDX-FileCopyrightText: 2026 Tantalum Project Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+// The client of main.ta with other aliases, importing the namespace first.
+import demo/counter::ops as t
+import demo/counter::v1 as p
+
+fn main(args : view(view(u8))) : variant(i32, error) {
+  a := p::def()
+  b := t::template_def(i64)
+  d := p::def()
+  return 100 * a + 10 * b + d
+}

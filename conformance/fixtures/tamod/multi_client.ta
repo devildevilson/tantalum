@@ -1,0 +1,9 @@
+// SPDX-FileCopyrightText: 2026 Tantalum Project Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+import demo/multi::extra as x
+import demo/multi::v1 as m
+
+fn main(args : view(view(u8))) : variant(i32, error) {
+  return 10 * m::get() + x::via(i32)
+}

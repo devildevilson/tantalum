@@ -1,0 +1,13 @@
+// SPDX-FileCopyrightText: 2026 Tantalum Project Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+// A module unrelated to std/io whose names look like it.
+module demo/fake
+
+export v1 {
+  class handle {
+    _n : i32 = 99
+    fn number() : i32 { return _n }
+  }
+  fn stderr() : handle { return handle{} }
+}

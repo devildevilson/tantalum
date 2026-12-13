@@ -166,6 +166,10 @@ struct sem_fn {
   std::string inst_caller;  // ... the function whose call first asked for it, and where
   source_loc inst_loc{};
   std::string inst_file;
+  // Declared by an imported module: its name and the export block of the declaration there. The
+  // function is called through that block's binary contract when `is_lib_import` is set.
+  std::string decl_module;
+  std::string decl_block;
   std::string export_block; // non-empty if exported (e.g. "v1")
   std::string export_abi;   // e.g. "std", "C"
   std::string export_name;  // name inside export block
@@ -207,6 +211,10 @@ struct sem_error_def {
   std::string slot_symbol;
   std::string decl_module;   // declared by a module imported from its source
   std::string decl_alias;    // declared by a library imported through its .taexp, bound by this alias
+  // Of a module this one does not import itself (reached through another module's imports): the
+  // object names it only if it is used.
+  bool lazy = false;
+  bool used = false;
 };
 
 struct sem_link_id_req {
@@ -502,6 +510,7 @@ struct sema_result {
   std::vector<sem_link_id_req> link_id_reqs;
   std::vector<sem_import_req> import_reqs;
   std::vector<compiled_import> library_imports;
+  std::vector<std::string> selection_report;
   std::string alloc_fn_sym;
   std::string free_fn_sym;
   uint32_t alloc_ret_tid = 0;
@@ -528,6 +537,7 @@ struct sema_context {
   const tavl_value *build_config = nullptr;
   const std::vector<imported_export_input> *library_exports = nullptr;
   const std::vector<resolved_source_module> *source_modules = nullptr;
+  bool selection_report = false;
 };
 
 bool is_signed_int(sem_type_kind k);

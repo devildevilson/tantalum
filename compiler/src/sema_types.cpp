@@ -1203,6 +1203,9 @@ std::string analyzer::resolve_iface_type_name(
          uit->second->kind == type_expr_kind::applied)) {
       return resolve_iface_type_name(uit->second, ct_types, ct_consts, fn_receiver_mut);
     }
+    // Reached through an alias of a module: the interface itself, by its name in that module.
+    auto fit = flat_ifaces_.find(te->name);
+    if (fit != flat_ifaces_.end() && !fit->second.name.empty()) return fit->second.name;
     return te->name;
   }
   if (te->kind == type_expr_kind::fn_iface_t) {

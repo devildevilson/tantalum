@@ -1,0 +1,9 @@
+// SPDX-FileCopyrightText: 2026 Tantalum Project Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+// A second client module: it uses only the template and never imports the binary block.
+module demo/helper
+
+import demo/counter::ops as c
+
+fn step() : i32 { return c::template_def(i32) }

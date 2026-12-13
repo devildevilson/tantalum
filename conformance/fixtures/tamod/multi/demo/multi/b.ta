@@ -1,0 +1,8 @@
+// SPDX-FileCopyrightText: 2026 Tantalum Project Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+module demo/multi
+
+impl v1 {
+  fn get() : i32 { return 7 }
+}

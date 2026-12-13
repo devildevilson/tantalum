@@ -1,0 +1,12 @@
+// SPDX-FileCopyrightText: 2026 Tantalum Project Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+// Two aliases of one block and a template of the module name one type.
+import demo/shapes::v1 as a
+import demo/shapes::util as u
+import demo/shapes::v1 as b
+
+fn main(args : view(view(u8))) : variant(i32, error) {
+  p : a::point = b::make(3)
+  return a::sum(p) + u::twice(i32, p) + 10 * p.diff()
+}

@@ -526,6 +526,20 @@ if(TA_BUILD_TOOLS AND TARGET ta_boot)
     endif()
 endif()
 
+# Selecting a module's function body or its binary contract, per call (the .tadyn runs need the
+# C bootstrap).
+if(TA_BUILD_TOOLS AND TA_BUILD_COMPILER)
+    if(TARGET ta_boot)
+        set(tamod_dynamic ON)
+    else()
+        set(tamod_dynamic OFF)
+    endif()
+    add_test(NAME conformance_tamod_select COMMAND "${CMAKE_COMMAND}"
+        "-DTA=$<TARGET_FILE:ta>" "-DSRC=${CMAKE_SOURCE_DIR}" "-DDYNAMIC=${tamod_dynamic}"
+        "-DWORK=${CMAKE_CURRENT_BINARY_DIR}/tamod_select"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/test_tamod_select.cmake")
+endif()
+
 if(TA_BUILD_TOOLS AND TA_BUILD_COMPILER AND TARGET ta_boot)
     add_test(NAME conformance_hello_world_dynamic COMMAND "${CMAKE_COMMAND}"
         "-DTA=$<TARGET_FILE:ta>" "-DWORK=${CMAKE_CURRENT_BINARY_DIR}/hello_world_dynamic"

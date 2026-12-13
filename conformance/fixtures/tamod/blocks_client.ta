@@ -1,0 +1,12 @@
+// SPDX-FileCopyrightText: 2026 Tantalum Project Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+import demo/blocks::v1 as one
+import demo/blocks::v2 as two
+
+fn main(args : view(view(u8))) : variant(i32, error) {
+  a := one::first()
+  b := two::second()
+  d := one::first()
+  return 100 * a + 10 * b + d
+}

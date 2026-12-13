@@ -4,6 +4,8 @@
 #include "ta_compiler/compiler.hpp"
 
 #include "codegen_llvm.hpp"
+#include "export_contract.hpp"
+#include "ta_runtime/format.h"
 #include "mir/mir.hpp"
 #include "lexer.hpp"
 #include "parser.hpp"
@@ -277,7 +279,7 @@ compile_output compile_source(const std::string &source, const compile_options &
           for (const auto &cand : exp_cands) {
             std::vector<uint8_t> raw;
             if (read_file_bytes(cand, raw)) {
-              resolved_exps.push_back({imp.primary, want_blk, std::move(raw)});
+              resolved_exps.push_back({imp.primary, want_blk, std::move(raw), true});
               found_any = true;
               break;
             }
@@ -363,7 +365,7 @@ compile_output compile_source(const std::string &source, const compile_options &
               std::filesystem::path(dir) / (imp.primary + "." + imp.block + ".taexp");
           std::vector<uint8_t> raw;
           if (read_file_bytes(cand, raw)) {
-            resolved_exps.push_back({imp.primary, imp.block, std::move(raw)});
+            resolved_exps.push_back({imp.primary, imp.block, std::move(raw), true});
             break;
           }
         }
@@ -386,6 +388,97 @@ compile_output compile_source(const std::string &source, const compile_options &
   sctx.build_config = &build_cfg;
   sctx.library_exports = &resolved_exps;
   sctx.source_modules = &resolved_mods;
+  sctx.selection_report = opts.selection_report;
+
+  // A contract presented for a block of a module also read from source binds that block, so it
+  // must be the contract the module's own declarations give for this target. A wrong one stops
+  // the build: the module's code is never used in its place.
+  {
+    auto hex = [](const uint8_t *h) {
+      static const char digits[] = "0123456789abcdef";
+      std::string text;
+      for (size_t i = 0; i < TA_HASH_SIZE; ++i) {
+        text.push_back(digits[h[i] >> 4]);
+        text.push_back(digits[h[i] & 15]);
+      }
+      return text;
+    };
+    struct module_contracts {
+      std::vector<emitted_export_block> blocks;
+      std::map<std::string, std::vector<std::string>> source_only;
+    };
+    std::map<const resolved_source_module *, module_contracts> expected;
+    std::set<std::pair<std::string, std::string>> presented;
+    for (const auto &e : resolved_exps) {
+      if (!presented.insert({e.lib_name, e.block_name}).second) {
+        out.error = "two contracts given for '" + e.lib_name + "::" + e.block_name + "'";
+        return out;
+      }
+    }
+    for (const auto &e : resolved_exps) {
+      const resolved_source_module *src = nullptr;
+      for (const auto &rm : resolved_mods) {
+        if (rm.mod_name == e.lib_name || rm.ast.module_name == e.lib_name) {
+          src = &rm;
+          break;
+        }
+      }
+      if (!src) continue;
+      const std::string what = "'" + e.lib_name + "::" + e.block_name + "'";
+      ta_export_view_t view{};
+      if (ta_parse_export_block(e.bytes.data(), e.bytes.size(), &view) != TA_OK) {
+        out.error = "invalid .taexp for " + what;
+        return out;
+      }
+      const std::string triplet = view.header.target_triplet;
+      const std::string got = hex(view.exec_api_hash);
+      ta_export_view_free(&view);
+      if (triplet != opts.target_triplet) {
+        out.error = "target triplet mismatch in contract " + what + ": expected " + opts.target_triplet + ", got " + triplet;
+        return out;
+      }
+      auto it = expected.find(src);
+      if (it == expected.end()) {
+        sema_context mctx = sctx;
+        mctx.source_name = src->ast.source_files.empty() ? e.lib_name : src->ast.source_files.front();
+        mctx.selection_report = false;
+        auto msema = analyze_module(src->ast, false, mctx);
+        if (!msema.ok()) {
+          out.error = "sema error: " + msema.error + "\n  note: while checking the contract " + what;
+          out.error_file = msema.error_file;
+          out.error_line = msema.error_line;
+          out.error_col = msema.error_col;
+          return out;
+        }
+        module_contracts mc;
+        mc.source_only = msema.source_only_exports;
+        std::string err;
+        if (!build_export_contracts(msema, opts.target_triplet, mc.blocks, err)) {
+          out.error = "cannot build the contract of module '" + e.lib_name + "': " + err;
+          return out;
+        }
+        it = expected.emplace(src, std::move(mc)).first;
+      }
+      const emitted_export_block *want = nullptr;
+      for (const auto &b : it->second.blocks) {
+        if (b.block_name == e.block_name) want = &b;
+      }
+      if (auto so = it->second.source_only.find(e.block_name); so != it->second.source_only.end()) {
+        out.error = "contract " + what + " binds a block that holds " + so->second.front() +
+                    ": a binary contract cannot carry templates or const fn";
+        return out;
+      }
+      if (!want) {
+        out.error = "contract " + what + " binds no export block of module '" + e.lib_name + "'";
+        return out;
+      }
+      if (hex(want->api_hash.data()) != got) {
+        out.error = "contract " + what + " does not match the module: expected exec_api_hash " +
+                    hex(want->api_hash.data()) + ", got " + got;
+        return out;
+      }
+    }
+  }
 
   auto sema = analyze_module(parsed.mod, opts.include_tests, sctx);
   if (!sema.ok()) {
@@ -458,6 +551,7 @@ compile_output compile_source(const std::string &source, const compile_options &
 
   auto res = emit_llvm_taobj(sema, opts, m);
   if (opts.emit_mir) res.mir_text = mir::print_module(sema, m);
+  res.selection_report = std::move(sema.selection_report);
   return res;
 }
 

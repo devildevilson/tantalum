@@ -48,6 +48,7 @@ add_library(ta_compiler STATIC
   src/sema_stmt.cpp
   src/sema_expr.cpp
   src/codegen_llvm.cpp
+  src/export_contract.cpp
   src/codegen_abi.cpp
   src/codegen_ownership.cpp
   src/codegen_values.cpp
