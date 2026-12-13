@@ -6,10 +6,12 @@
 //     and diagnostics as against the module's source;
 //   - corpus: every fixture that compiles gives the same object again when compiled from its own
 //     HIR, with its tests;
+//   - clients: every fixture or example that imports modules gives the same object when those modules (and
+//     theirs) come from their HIR, whose names are bound to the module's own declarations;
 //   - checks before use: damaged, cut and foreign files, another revision, configuration,
 //     compiler or target are refused with a reason, and no damaged body table is accepted.
 //
-// Usage: test_tamod_hir <fixtures> <stdlib>
+// Usage: test_tamod_hir <fixtures> <stdlib> <examples>
 
 #include "ta_compiler/compiler.hpp"
 
@@ -17,10 +19,12 @@
 #include "ta_runtime/crypto.h"
 
 #include <algorithm>
+#include <cctype>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <map>
+#include <set>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -118,6 +122,27 @@ void in_memory(const fs::path &tamod) {
             e2.error_file + ":" + e2.error + "'");
   check(e2.error_file == "bad.ta" && e2.error_line == 5, "the error is placed in bad.ta:5, got " + e2.error_file + ":" +
                                                              std::to_string(e2.error_line));
+
+  // A name in the module's body means what it meant to the module: a declaration of the client
+  // with the same name is not seen there, and one the module lacks is not taken from the client.
+  const std::string lib = "module demo/names\n\nfn own() : i32 { return 1 }\n\nnamespace t {\n"
+                          "  fn call(T : type) : i32 { return own() }\n  fn leak(T : type) : i32 { return helper() }\n}\n";
+  auto lib_provider = base_options("names.ta");
+  lib_provider.emit_module_hir = true;
+  auto lib_prepared = ta_comp::compile_source(lib, lib_provider);
+  check(lib_prepared.ok(), "a module of names prepares its HIR: " + lib_prepared.error);
+  auto names_user = base_options("user.ta");
+  names_user.source_modules.push_back({"demo/names", {}, "names.tamod", lib_prepared.module_hir});
+  auto own = ta_comp::compile_source(
+      "import demo/names::t as t\n\nfn own() : i32 { return 100 }\n\nfn f() : i32 { return t::call(i32) }\n", names_user);
+  check(own.ok() && has(std::string(own.taobj_bytes.begin(), own.taobj_bytes.end()), "__ta_m_demo/names__own"),
+        "the module's own function is called from its body: " + own.error);
+  auto leak = ta_comp::compile_source(
+      "import demo/names::t as t\n\nfn helper() : i32 { return 41 }\n\nfn f() : i32 { return t::leak(i32) }\n",
+      names_user);
+  check(!leak.ok() && has(leak.error, "unknown function: demo/names::helper") && leak.error_file == "names.ta" &&
+            leak.error_line == 7,
+        "a client's function is not seen from the module's body: " + leak.error_file + ":" + leak.error);
 }
 
 void corpus(const fs::path &fixtures, const fs::path &stdlib) {
@@ -144,6 +169,84 @@ void corpus(const fs::path &fixtures, const fs::path &stdlib) {
   }
   std::cout << "corpus: " << same << " of " << files.size() << " fixtures give the same object from their HIR\n";
   check(same >= 40, "too few fixtures compile: " + std::to_string(same));
+}
+
+// The modules each fixture or example imports, from them and the standard library, are prepared as
+// HIR; a client compiled against the HIR of all it imports gives the object it gets from sources.
+void clients(const fs::path &fixtures, const fs::path &stdlib, const fs::path &examples) {
+  struct prepared_module {
+    fs::path file;
+    std::string text;
+    std::vector<uint8_t> hir;
+  };
+  // The path after a keyword that starts a line: `module a/b`, `import a/b::v1 as x`.
+  auto paths_after = [](const std::string &text, const std::string &keyword) {
+    std::vector<std::string> names;
+    std::istringstream lines(text);
+    std::string line;
+    while (std::getline(lines, line)) {
+      const size_t at = line.find_first_not_of(" \t");
+      if (at == std::string::npos || line.compare(at, keyword.size() + 1, keyword + " ") != 0) continue;
+      size_t b = line.find_first_not_of(' ', at + keyword.size());
+      size_t e = b;
+      while (e < line.size() && (std::isalnum(static_cast<unsigned char>(line[e])) || line[e] == '_' || line[e] == '/')) ++e;
+      if (b != std::string::npos && e > b) names.push_back(line.substr(b, e - b));
+    }
+    return names;
+  };
+  auto imports_of = [&](const std::string &text) { return paths_after(text, "import"); };
+  std::vector<fs::path> files;
+  for (const auto *root : {&fixtures, &stdlib, &examples}) {
+    for (const auto &e : fs::recursive_directory_iterator(*root)) {
+      if (e.is_regular_file() && e.path().extension() == ".ta") files.push_back(e.path());
+    }
+  }
+  std::sort(files.begin(), files.end());
+  std::map<std::string, prepared_module> modules;
+  for (const auto &f : files) {
+    const std::string text = read_file(f);
+    const auto declared = paths_after(text, "module");
+    const std::string name = declared.empty() ? std::string() : declared.front();
+    if (name.empty() || modules.contains(name)) continue;
+    auto o = base_options(f.filename().string());
+    o.search_paths = {stdlib.string(), f.parent_path().string()};
+    o.emit_module_hir = true;
+    auto r = ta_comp::compile_source(text, o);
+    if (r.ok()) modules[name] = {f, text, r.module_hir};
+  }
+
+  size_t compared = 0;
+  for (const auto &f : files) {
+    const std::string text = read_file(f);
+    std::vector<std::string> todo = imports_of(text);
+    std::set<std::string> used;
+    while (!todo.empty()) {
+      const std::string n = todo.back();
+      todo.pop_back();
+      auto it = modules.find(n);
+      if (it == modules.end() || !used.insert(n).second) continue;
+      for (const auto &d : imports_of(it->second.text)) todo.push_back(d);
+    }
+    if (used.empty()) continue;
+    auto from_source = base_options(f.filename().string());
+    from_source.include_tests = true;
+    from_source.search_paths = {stdlib.string(), f.parent_path().string()};
+    auto from_hir = from_source;
+    for (const auto &n : used) {
+      const auto &pm = modules.at(n);
+      from_source.source_modules.push_back({n, pm.text, pm.file.filename().string(), {}});
+      from_hir.source_modules.push_back({n, {}, pm.file.stem().string() + ".tamod", pm.hir});
+    }
+    auto a = ta_comp::compile_source(text, from_source);
+    if (!a.ok()) continue; // a fixture of a rejection, or one needing other inputs
+    auto b = ta_comp::compile_source(text, from_hir);
+    check(b.ok(), f.string() + " against HIR: " + b.error_file + ":" + b.error);
+    if (!b.ok()) continue;
+    check(a.taobj_bytes == b.taobj_bytes, f.string() + ": the object against HIR differs");
+    ++compared;
+  }
+  std::cout << "clients: " << compared << " clients give the same object against the HIR of their imports\n";
+  check(compared >= 10, "too few clients compile: " + std::to_string(compared));
 }
 
 // Only the branches a top-level `const if` took are in the HIR: the other one names a library
@@ -195,8 +298,8 @@ void refusals(const fs::path &tamod) {
     other[0] = 'X';
     refused(other, plain, "not a .tamod file");
     other = hir;
-    other[12] = 2;
-    refused(other, plain, "unsupported revision 2 of the module representation");
+    other[12] = 3;
+    refused(other, plain, "unsupported revision 3 of the module representation (this compiler reads 2)");
     other = hir;
     other[8] = 'B';
     refused(other, plain, "a representation of the module this compiler does not read");
@@ -251,13 +354,14 @@ void refusals(const fs::path &tamod) {
 } // namespace
 
 int main(int argc, char **argv) {
-  if (argc != 3) {
-    std::cerr << "usage: test_tamod_hir <fixtures> <stdlib>\n";
+  if (argc != 4) {
+    std::cerr << "usage: test_tamod_hir <fixtures> <stdlib> <examples>\n";
     return 2;
   }
   const fs::path fixtures = argv[1];
   in_memory(fixtures / "tamod");
   corpus(fixtures, argv[2]);
+  clients(fixtures, argv[2], argv[3]);
   chosen_branches(fixtures);
   refusals(fixtures / "tamod");
   if (g_failures) {

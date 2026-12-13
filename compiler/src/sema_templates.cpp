@@ -1263,6 +1263,8 @@ bool analyzer::const_fn_instance(const fn_decl &fn, uint32_t &fn_idx) {
 
 bool analyzer::eval_const_fn_mir(const fn_decl &fn, const std::vector<ct_eval_val> &args, source_loc call_loc,
                                  ct_eval_val &out_val) {
+  timed t(timing_.const_eval_ms, &timing_.const_depth);
+  ++timing_.const_evals;
   uint32_t idx = 0;
   if (!const_fn_instance(fn, idx)) return false;
   const std::vector<sem_param> params = res_.functions[idx].params;
@@ -1416,6 +1418,8 @@ bool analyzer::eval_const_fn_mir(const fn_decl &fn, const std::vector<ct_eval_va
 bool analyzer::eval_const_fn(const fn_decl &fn, const std::vector<ct_eval_val> &args,
                    source_loc call_loc, ct_eval_val &out_val, int depth) {
   if (is_value_const_fn(fn)) return eval_const_fn_mir(fn, args, call_loc, out_val);
+  timed t(timing_.const_eval_ms, &timing_.const_depth);
+  ++timing_.const_evals;
   if (depth > 64) {
     fail(call_loc, "const fn recursion depth exceeded for '" + fn.name + "'");
     return false;
@@ -1741,6 +1745,8 @@ expr_info analyzer::check_default_arg_expr(const expr *def_e, uint32_t expected_
 bool analyzer::instantiate_and_check_template_call(const fn_decl &tmpl, const std::string &cname,
                                          const expr *call_expr, uint32_t expected_tid,
                                          expr_info &out_ei) {
+  timed t(timing_.instance_ms, &timing_.instance_depth);
+  ++timing_.instances;
   // The template's own types and defaults are read in the module it comes from; the arguments of
   // the call in the caller's.
   uint32_t tscope = UINT32_MAX;

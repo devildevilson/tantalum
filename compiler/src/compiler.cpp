@@ -14,6 +14,7 @@
 #include "tavl.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -122,14 +123,27 @@ const char *flow_check_name(mir::flow_check k) {
 
 } // namespace
 
+class phase_clock {
+public:
+  void lap(std::vector<std::pair<std::string, double>> &out, std::string name) {
+    const auto now = std::chrono::steady_clock::now();
+    out.emplace_back(std::move(name), std::chrono::duration<double, std::milli>(now - start_).count());
+    start_ = now;
+  }
+
+private:
+  std::chrono::steady_clock::time_point start_ = std::chrono::steady_clock::now();
+};
+
 // The language edition a module's HIR is prepared for.
 constexpr const char *k_edition = "v0";
 
 compile_output compile_parsed(module_ast mod, bool main_bound, const module_hir_config *main_config,
-                              const compile_options &opts);
+                              const compile_options &opts, std::vector<std::pair<std::string, double>> times);
 
 compile_output compile_source(const std::string &source, const compile_options &opts) {
   compile_output out;
+  phase_clock clock;
 
   auto lex = lex_source(source, 0);
   if (!lex.ok()) {
@@ -171,11 +185,14 @@ compile_output compile_source(const std::string &source, const compile_options &
     merge_module_ast(parsed.mod, std::move(eparsed.mod));
   }
 
-  return compile_parsed(std::move(parsed.mod), false, nullptr, opts);
+  std::vector<std::pair<std::string, double>> times;
+  clock.lap(times, "parse");
+  return compile_parsed(std::move(parsed.mod), false, nullptr, opts, std::move(times));
 }
 
 compile_output compile_module_hir(const std::vector<uint8_t> &hir, const compile_options &opts) {
   compile_output out;
+  phase_clock clock;
   module_ast mod;
   module_hir_config config;
   std::string err;
@@ -184,12 +201,15 @@ compile_output compile_module_hir(const std::vector<uint8_t> &hir, const compile
     out.error = "invalid module HIR: " + err;
     return out;
   }
-  return compile_parsed(std::move(mod), true, &config, opts);
+  std::vector<std::pair<std::string, double>> times;
+  clock.lap(times, "read module HIR");
+  return compile_parsed(std::move(mod), true, &config, opts, std::move(times));
 }
 
 compile_output compile_parsed(module_ast mod, bool main_bound, const module_hir_config *main_config,
-                              const compile_options &opts) {
+                              const compile_options &opts, std::vector<std::pair<std::string, double>> times) {
   compile_output out;
+  phase_clock clock;
 
   // Build `ta::build` TAVL configuration from compiler defaults + --define-file + --define
   tavl_value build_cfg = tavl_value::make_object();
@@ -244,10 +264,10 @@ compile_output compile_parsed(module_ast mod, bool main_bound, const module_hir_
   for (const auto &sm : opts.source_modules) {
     const std::string where = sm.path.empty() ? sm.mod_name : sm.path;
     if (!sm.hir.empty()) {
-      resolved_source_module rm{sm.mod_name, {}, true};
+      resolved_source_module rm{sm.mod_name, {}, true, true, &sm.hir};
       module_hir_config have;
       std::string err;
-      if (!read_module_hir(sm.hir.data(), sm.hir.size(), rm.ast, have, err)) {
+      if (!read_module_hir(sm.hir.data(), sm.hir.size(), rm.ast, have, err, true)) {
         out.error = "invalid module HIR '" + where + "': " + err;
         return out;
       }
@@ -425,6 +445,7 @@ compile_output compile_parsed(module_ast mod, bool main_bound, const module_hir_
     }
   }
 
+  clock.lap(times, "find and read imported modules");
   auto bind = [&](module_ast &module) {
     auto error = bind_implementations(module);
     if (error.empty()) return true;
@@ -494,7 +515,18 @@ compile_output compile_parsed(module_ast mod, bool main_bound, const module_hir_
         sema_context mctx = sctx;
         mctx.source_name = src->ast.source_files.empty() ? e.lib_name : src->ast.source_files.front();
         mctx.selection_report = false;
-        auto msema = analyze_module(src->ast, false, mctx);
+        // A module read from its HIR for this client has its names qualified; checked alone it
+        // is read again with names as the module itself sees them.
+        module_ast own;
+        if (src->names_resolved && src->hir) {
+          module_hir_config have;
+          std::string err;
+          if (!read_module_hir(src->hir->data(), src->hir->size(), own, have, err)) {
+            out.error = "invalid module HIR for " + what + ": " + err;
+            return out;
+          }
+        }
+        auto msema = analyze_module(src->names_resolved && src->hir ? own : src->ast, false, mctx);
         if (!msema.ok()) {
           out.error = "sema error: " + msema.error + "\n  note: while checking the contract " + what;
           out.error_file = msema.error_file;
@@ -532,6 +564,7 @@ compile_output compile_parsed(module_ast mod, bool main_bound, const module_hir_
     }
   }
 
+  clock.lap(times, "check contracts");
   auto sema = analyze_module(mod, opts.include_tests, sctx);
   if (!sema.ok()) {
     out.error = "sema error: " + sema.error;
@@ -541,6 +574,17 @@ compile_output compile_parsed(module_ast mod, bool main_bound, const module_hir_
     return out;
   }
 
+  {
+    // The analysis in its steps; what follows them is its last part.
+    clock.lap(times, "sema");
+    double total = times.back().second;
+    times.pop_back();
+    for (const auto &p : sema.phase_ms) {
+      times.push_back(p);
+      total -= p.second;
+    }
+    times.emplace_back("sema: import requirements and report", total);
+  }
   mir::module m = mir::lower_module(sema);
   {
     // Moves, initialization, return paths and borrows are checked on MIR. The error is the first
@@ -601,8 +645,19 @@ compile_output compile_parsed(module_ast mod, bool main_bound, const module_hir_
     }
   }
 
+  clock.lap(times, "MIR and flow checks");
   auto res = emit_llvm_taobj(sema, opts, m);
   if (!res.ok()) return res;
+  {
+    clock.lap(times, "codegen");
+    double total = times.back().second;
+    times.pop_back();
+    for (const auto &p : res.phase_times) {
+      times.push_back(p);
+      total -= p.second;
+    }
+    times.emplace_back("codegen: object metadata", total);
+  }
   if (opts.emit_mir) res.mir_text = mir::print_module(sema, m);
   if (opts.emit_module_hir) {
     res.module_hir = write_module_hir(mod, sema.top_if_choices, config);
@@ -612,6 +667,9 @@ compile_output compile_parsed(module_ast mod, bool main_bound, const module_hir_
     }
   }
   res.selection_report = std::move(sema.selection_report);
+  clock.lap(times, "module HIR and reports");
+  res.phase_times = std::move(times);
+  res.analysis_stats = std::move(sema.stats);
   return res;
 }
 

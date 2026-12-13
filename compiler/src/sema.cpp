@@ -3,6 +3,8 @@
 
 #include "sema_internal.hpp"
 
+#include <chrono>
+
 namespace ta_comp {
 
 bool is_signed_int(sem_type_kind k) {
@@ -36,6 +38,12 @@ bool is_numeric_type(sem_type_kind k) {
 
 
 sema_result analyzer::run() {
+  auto lap_start = std::chrono::steady_clock::now();
+  auto lap = [&](const char *name) {
+    const auto now = std::chrono::steady_clock::now();
+    res_.phase_ms.emplace_back(name, std::chrono::duration<double, std::milli>(now - lap_start).count());
+    lap_start = now;
+  };
   res_.module_name = ast_.module_name;
   init_builtin_types();
   init_build_config();
@@ -55,6 +63,8 @@ sema_result analyzer::run() {
     const auto &imp = *imp_p;
     if (!import_module(imp, (imp.alias.empty() ? imp.primary : imp.alias) + "::")) return std::move(res_);
   }
+
+  lap("sema: imported modules");
 
   // 0.5. Exported declarations that live only in source: a binary contract names concrete
   // functions and types, never code for its client to compile.
@@ -511,6 +521,8 @@ sema_result analyzer::run() {
     }
   }
 
+  lap("sema: declarations");
+
   // 9. Verify all forward declarations have implementations, then type-check function bodies
   for (size_t idx = 0; idx < res_.functions.size(); ++idx) {
     if (res_.functions[idx].is_forward_decl && !res_.functions[idx].is_extern) {
@@ -538,6 +550,16 @@ sema_result analyzer::run() {
     }
     if (!check_function_body(idx)) return std::move(res_);
   }
+
+  lap("sema: bodies and specializations");
+  res_.stats = {{"bodies checked", double(timing_.bodies)},
+                {"template calls instantiated or reused", double(timing_.instances)},
+                {"ms in template calls (inclusive)", timing_.instance_ms},
+                {"compile-time evaluations", double(timing_.const_evals)},
+                {"ms in compile-time evaluation (inclusive)", timing_.const_eval_ms},
+                {"module scope switches", double(timing_.scope_switches)},
+                {"entries aliased by them", double(timing_.scope_entries)},
+                {"ms switching module scopes", timing_.scope_ms}};
 
   // 10. Collect referenced library import requirements (ObjImportReq), and the bound blocks the
   // object needs: each the module being compiled imports, and each its code reaches.

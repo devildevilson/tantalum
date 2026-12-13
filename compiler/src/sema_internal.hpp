@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <chrono>
 #include "sema.hpp"
 #include "ct_int.hpp"
 
@@ -274,12 +275,31 @@ private:
   // checked in.
   std::vector<std::string> src_scopes_;
   std::vector<const std::vector<std::string> *> src_scope_files_; // the module's files, by file id
+  std::vector<bool> src_scope_resolved_; // its names already carry its prefix
   // The file of a position in the body being checked.
   std::string loc_file(source_loc loc) const;
   std::unordered_map<const fn_decl *, uint32_t> decl_scope_;
   std::unordered_map<uint32_t, uint32_t> type_scope_; // a class of such a module: its field defaults
   uint32_t cur_src_scope_ = UINT32_MAX;
   struct src_scope_guard;
+  // Where the analysis spends its time (inclusive; the outermost entry of each kind counts).
+  struct timing {
+    double scope_ms = 0, const_eval_ms = 0, instance_ms = 0;
+    uint64_t scope_switches = 0, scope_entries = 0, const_evals = 0, instances = 0, bodies = 0;
+    int const_depth = 0, instance_depth = 0;
+  } timing_;
+  struct timed {
+    double &acc;
+    int *depth;
+    std::chrono::steady_clock::time_point t0;
+    timed(double &a, int *d = nullptr) : acc(a), depth(d) {
+      if (!depth || (*depth)++ == 0) t0 = std::chrono::steady_clock::now();
+    }
+    ~timed() {
+      if (!depth || --(*depth) == 0)
+        acc += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    }
+  };
   // `const fn` declarations & compile-time unified `meta` descriptors
   std::unordered_map<std::string, const fn_decl *> const_fns_;
   // `const fn` over values: their instances in `res_.functions` (checked like any body, run by
@@ -712,6 +732,9 @@ struct analyzer::src_scope_guard {
   src_scope_guard(analyzer &an, uint32_t scope) : a(an), saved(an.cur_src_scope_) {
     if (scope == UINT32_MAX || scope == a.cur_src_scope_ || scope >= a.src_scopes_.size()) return;
     a.cur_src_scope_ = scope;
+    if (scope < a.src_scope_resolved_.size() && a.src_scope_resolved_[scope]) return;
+    timed t(a.timing_.scope_ms);
+    ++a.timing_.scope_switches;
     const std::string &pfx = a.src_scopes_[scope];
     alias(a.named_types_, pfx);
     alias(a.using_map_, pfx);
@@ -728,6 +751,8 @@ struct analyzer::src_scope_guard {
   }
 
   ~src_scope_guard() {
+    timed t(a.timing_.scope_ms);
+    a.timing_.scope_entries += undo.size();
     for (auto it = undo.rbegin(); it != undo.rend(); ++it) (*it)();
     a.cur_src_scope_ = saved;
   }

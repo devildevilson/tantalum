@@ -32,6 +32,7 @@ bool analyzer::check_function_body_nested(size_t fn_idx) {
 
 
 bool analyzer::check_function_body(size_t fn_idx) {
+  ++timing_.bodies;
   src_scope_guard g_src(*this, res_.functions[fn_idx].src_scope);
   // Copy metadata fields before body checking (res_.functions may reallocate on mono!)
   cur_fn_sym_ = res_.functions[fn_idx].elf_symbol;

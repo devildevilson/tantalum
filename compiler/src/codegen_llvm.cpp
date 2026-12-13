@@ -5,6 +5,7 @@
 #include "export_contract.hpp"
 #include "mir/mir.hpp"
 
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <deque>
@@ -150,6 +151,12 @@ compile_output llvm_emitter::emit() {
   const char *triple = "x86_64-unknown-linux-gnu";
   LLVMSetTarget(mod_, triple);
 
+  auto lap_start = std::chrono::steady_clock::now();
+  auto lap = [&](const char *name) {
+    const auto now = std::chrono::steady_clock::now();
+    out.phase_times.emplace_back(name, std::chrono::duration<double, std::milli>(now - lap_start).count());
+    lap_start = now;
+  };
   build_llvm_types();
   declare_error_slots();
   declare_link_id_slots();
@@ -223,6 +230,7 @@ compile_output llvm_emitter::emit() {
     }
   }
 
+  lap("codegen: LLVM IR");
   char *ver_err = nullptr;
   if (LLVMVerifyModule(mod_, LLVMReturnStatusAction, &ver_err) != 0) {
     out.error = std::string("LLVM IR verification failed: ") + (ver_err ? ver_err : "");
@@ -302,6 +310,7 @@ compile_output llvm_emitter::emit() {
   }
   if (emit_err) LLVMDisposeMessage(emit_err);
 
+  lap("codegen: LLVM passes and object");
   const char *raw_ptr = LLVMGetBufferStart(obj_buf);
   size_t raw_len = LLVMGetBufferSize(obj_buf);
   std::vector<uint8_t> raw_elf(reinterpret_cast<const uint8_t *>(raw_ptr),

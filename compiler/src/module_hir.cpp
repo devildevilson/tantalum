@@ -8,7 +8,10 @@
 #include <algorithm>
 #include <cstring>
 #include <limits>
+#include <map>
+#include <set>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace ta_comp {
 
@@ -16,7 +19,7 @@ namespace {
 
 constexpr uint8_t k_magic[8] = {'T', 'A', 'M', 'O', 'D', '\0', '\r', '\n'};
 constexpr uint32_t k_representation_a = 'A';
-constexpr uint32_t k_revision = 1;
+constexpr uint32_t k_revision = 2;
 constexpr size_t k_digest_at = 16;
 constexpr size_t k_payload_at = k_digest_at + TA_HASH_SIZE;
 constexpr uint32_t k_max_depth = 1000;
@@ -66,8 +69,345 @@ bool flatten(const module_ast &m, const std::vector<bool> &choices, size_t &next
   return true;
 }
 
+
+// Names in the module's bodies and declarations, resolved when it is prepared. A free name whose
+// first segment the module declares (a declaration, a namespace, an export block or one of its own
+// imports) is a name of the module: a client reads it with the module's prefix and finds the
+// module's declaration without searching. A type name found relative to the namespace of its
+// class is written as that path. A path whose first segment is neither declared nor known to the
+// language would name something of the importer: it gets the prefix too, so it is never found
+// there. Every other name (locals, parameters, template parameters, fields, builtins) is kept, and
+// so are the bases of classes and interfaces: the module's table of its own interfaces knows them.
+class name_binder {
+public:
+  std::unordered_map<const void *, std::string> rewritten;
+  std::unordered_set<const void *> qualified;
+
+  explicit name_binder(const flat_module &fm) : fm_(fm) {
+    auto qual = [](const std::string &ns, const std::string &n) { return ns.empty() ? n : ns + "::" + n; };
+    auto add = [&](const std::string &ns, const std::string &blk, const std::string &n) {
+      const std::string q = qual(ns, n);
+      decls_.insert(q);
+      if (!blk.empty()) decls_.insert(blk + "::" + q);
+    };
+    for (const auto *x : fm.functions) if (x->owner_class.empty()) add(x->ns_prefix, x->export_block, x->name);
+    for (const auto *x : fm.classes) {
+      add(x->ns_prefix, x->export_block, x->name);
+      auto &members = members_[qual(x->ns_prefix, x->name)];
+      for (const auto &f : x->fields) members.insert(f.name);
+      for (const auto &m : x->methods) members.insert(m.name);
+    }
+    for (const auto *x : fm.interfaces) {
+      add(x->ns_prefix, x->export_block, x->name);
+      auto &members = members_[qual(x->ns_prefix, x->name)];
+      for (const auto &f : x->fields) members.insert(f.name);
+      for (const auto &m : x->methods) members.insert(m.name);
+    }
+    for (const auto *x : fm.enums) add(x->ns_prefix, x->export_block, x->name);
+    for (const auto *x : fm.usings) add(x->ns_prefix, x->export_block, x->alias);
+    for (const auto *x : fm.consts) add(x->ns_prefix, x->export_block, x->name);
+    for (const auto *x : fm.statics) add(x->ns_prefix, "", x->name);
+    for (const auto *x : fm.errors) add(x->ns_prefix, x->export_block, x->path);
+    for (const auto *x : fm.export_blocks) decls_.insert(*x);
+    for (const auto &d : decls_) roots_.insert(d.substr(0, d.find("::")));
+    for (const auto *x : fm.imports) roots_.insert(x->alias.empty() ? x->primary : x->alias);
+  }
+
+  void run() {
+    for (const auto *x : fm_.usings) {
+      owner_ns_ = x->ns_prefix;
+      type(x->target.get());
+    }
+    owner_ns_.clear();
+    for (const auto *x : fm_.consts) {
+      type(x->type.get());
+      expr_node(x->init.get());
+    }
+    for (const auto *x : fm_.statics) {
+      type(x->type.get());
+      expr_node(x->init.get());
+    }
+    for (const auto *x : fm_.enums) {
+      type(x->underlying_type.get());
+      scopes_.emplace_back(); // a variant's value names the variants before it
+      for (const auto &v : x->variants) bind(v.name);
+      for (const auto &v : x->variants) expr_node(v.value_expr.get());
+      scopes_.pop_back();
+    }
+    for (const auto *x : fm_.interfaces) {
+      member_scope(x->ns_prefix, x->name, x->template_params, {});
+      for (const auto &f : x->fields) field(f);
+      for (const auto &m : x->methods) fn(m);
+      leave_members();
+    }
+    for (const auto *x : fm_.classes) {
+      std::vector<const type_expr *> bases;
+      if (x->from_iface) bases.push_back(x->from_iface.get());
+      for (const auto &t : x->ifaces) bases.push_back(t.get());
+      member_scope(x->ns_prefix, x->name, x->template_params, bases);
+      for (const auto &f : x->fields) field(f);
+      for (const auto &m : x->methods) fn(m);
+      leave_members();
+    }
+    for (const auto *x : fm_.impls) {
+      const auto sep = x->class_name.rfind("::");
+      member_scope(sep == std::string::npos ? std::string() : x->class_name.substr(0, sep),
+                   sep == std::string::npos ? x->class_name : x->class_name.substr(sep + 2), x->template_params, {});
+      for (const auto &m : x->methods) fn(m);
+      leave_members();
+    }
+    for (const auto *x : fm_.functions) fn(*x);
+    for (const auto *x : fm_.tests) block(x->body);
+  }
+
+private:
+  const flat_module &fm_;
+  std::set<std::string> decls_, roots_;
+  std::map<std::string, std::set<std::string>> members_;
+  std::vector<std::set<std::string>> scopes_;
+  std::string owner_ns_;
+
+  static bool builtin(const std::string &first) {
+    static const std::set<std::string> names = {
+        "ta", "self", "this", "assert", "swap", "shared", "unique", "bool", "c8", "c16", "c32", "error", "f32",
+        "f64", "i8", "i16", "i32", "i64", "i128", "isize", "pointer", "u8", "u16", "u32", "u64", "u128", "usize",
+        "void"};
+    return names.contains(first);
+  }
+  bool bound(const std::string &n) const {
+    for (auto it = scopes_.rbegin(); it != scopes_.rend(); ++it) {
+      if (it->contains(n)) return true;
+    }
+    return false;
+  }
+  void bind(const std::string &n) {
+    if (!n.empty() && !scopes_.empty()) scopes_.back().insert(n);
+  }
+
+  void classify(const void *node, const std::string &text, bool type_name) {
+    if (text.empty()) return;
+    const auto sep = text.find("::");
+    const std::string first = text.substr(0, sep);
+    if (bound(first) || builtin(first)) return;
+    if (roots_.contains(first)) {
+      qualified.insert(node);
+      return;
+    }
+    if (type_name) {
+      // As the analysis does inside a namespaced class: `vec3` in `geo::vec2` is `geo::vec3`.
+      for (std::string scope = owner_ns_; !scope.empty();) {
+        const std::string candidate = scope + "::" + text;
+        if (decls_.contains(candidate)) {
+          rewritten[node] = candidate;
+          qualified.insert(node);
+          return;
+        }
+        const auto pos = scope.rfind("::");
+        scope = pos == std::string::npos ? std::string() : scope.substr(0, pos);
+      }
+    }
+    qualified.insert(node);
+  }
+
+  // Members of a class or interface are names in its methods: fields (`x` for `this.x`), methods,
+  // template parameters, and those of the module's classes and interfaces it builds on.
+  void member_scope(const std::string &ns, const std::string &name, const std::vector<param_decl> &tparams,
+                    const std::vector<const type_expr *> &bases) {
+    const std::string q = ns.empty() ? name : ns + "::" + name;
+    owner_ns_ = q;
+    scopes_.emplace_back();
+    for (const auto &p : tparams) bind(p.name);
+    std::vector<std::string> todo = {q};
+    for (const auto *b : bases) if (b) todo.push_back(b->name);
+    std::set<std::string> seen;
+    while (!todo.empty()) {
+      const std::string c = todo.back();
+      todo.pop_back();
+      if (!seen.insert(c).second) continue;
+      if (auto it = members_.find(c); it != members_.end()) {
+        for (const auto &m : it->second) bind(m);
+      }
+      for (const auto *x : fm_.classes) {
+        if ((x->ns_prefix.empty() ? x->name : x->ns_prefix + "::" + x->name) != c) continue;
+        if (x->from_iface) todo.push_back(x->from_iface->name);
+        for (const auto &t : x->ifaces) todo.push_back(t->name);
+      }
+    }
+  }
+  void leave_members() {
+    scopes_.pop_back();
+    owner_ns_.clear();
+  }
+
+  // Parameters whose type introduces a name: `T : type` inside `view(T : type)`, `N : const usize`.
+  void infer_names(const type_expr *t) {
+    if (!t) return;
+    if (t->kind == type_expr_kind::infer_type_param) bind(t->name);
+    for (const auto &a : t->args) infer_names(a.get());
+    for (const auto &a : t->app_args) {
+      infer_names(a.type.get());
+      if (a.expr_val && a.expr_val->kind == expr_kind::infer_const_param) bind(a.expr_val->text);
+    }
+    for (const auto &e : t->expr_args) {
+      if (e && e->kind == expr_kind::infer_const_param) bind(e->text);
+    }
+    infer_names(t->fn_ret_type.get());
+  }
+
+  void fn(const fn_decl &f) {
+    scopes_.emplace_back();
+    for (const auto &p : f.params) {
+      bind(p.name);
+      infer_names(p.type.get());
+    }
+    for (const auto &c : f.captures) {
+      expr_node(c.init.get());
+      type(c.type.get());
+      bind(c.name);
+    }
+    for (const auto &p : f.params) {
+      type(p.type.get());
+      type(p.default_type.get());
+      expr_node(p.default_expr.get());
+    }
+    type(f.ret_type.get());
+    block(f.body);
+    scopes_.pop_back();
+  }
+  void field(const field_decl &f) {
+    type(f.type.get());
+    expr_node(f.default_expr.get());
+  }
+
+  void block(const std::vector<stmt_ptr> &v) {
+    scopes_.emplace_back();
+    for (const auto &s : v) stmt_node(s.get());
+    scopes_.pop_back();
+  }
+
+  void stmt_node(const stmt *s) {
+    if (!s) return;
+    switch (s->kind) {
+      case stmt_kind::var_decl:
+      case stmt_kind::static_decl:
+        type(s->type.get());
+        expr_node(s->expr1.get());
+        bind(s->name);
+        return;
+      case stmt_kind::local_fn:
+        bind(s->name);
+        if (s->local_fn_decl) fn(*s->local_fn_decl);
+        return;
+      case stmt_kind::tuple_destr:
+        type(s->type.get());
+        expr_node(s->expr1.get());
+        for (const auto &n : s->names) bind(n);
+        return;
+      case stmt_kind::for_range:
+      case stmt_kind::for_each:
+        expr_node(s->expr1.get());
+        expr_node(s->expr2.get());
+        scopes_.emplace_back();
+        bind(s->name);
+        for (const auto &n : s->names) bind(n);
+        type(s->type.get());
+        block(s->body);
+        scopes_.pop_back();
+        return;
+      case stmt_kind::for_c:
+        scopes_.emplace_back();
+        stmt_node(s->init_stmt.get());
+        expr_node(s->expr1.get());
+        stmt_node(s->step_stmt.get());
+        block(s->body);
+        scopes_.pop_back();
+        return;
+      case stmt_kind::with_stmt:
+        expr_node(s->expr1.get());
+        expr_node(s->expr2.get());
+        scopes_.emplace_back();
+        bind(s->name);
+        block(s->body);
+        block(s->else_body);
+        scopes_.pop_back();
+        return;
+      default:
+        break;
+    }
+    type(s->type.get());
+    expr_node(s->expr1.get());
+    expr_node(s->expr2.get());
+    stmt_node(s->init_stmt.get());
+    stmt_node(s->step_stmt.get());
+    block(s->body);
+    block(s->else_body);
+    for (const auto &a : s->match_arms) {
+      type(a.type.get());
+      expr_node(a.value_expr.get());
+      block(a.body);
+    }
+    if (s->local_fn_decl) fn(*s->local_fn_decl);
+  }
+
+  void expr_node(const expr *e) {
+    if (!e) return;
+    switch (e->kind) {
+      case expr_kind::ident: classify(e, e->text, false); break;
+      case expr_kind::field: expr_node(e->lhs.get()); return; // its text is a member
+      case expr_kind::infer_const_param: bind(e->text); return;
+      case expr_kind::lambda:
+        if (e->lambda_fn) fn(*e->lambda_fn);
+        return;
+      default: break;
+    }
+    expr_node(e->lhs.get());
+    expr_node(e->rhs.get());
+    expr_node(e->else_expr.get());
+    if (!e->or_body.empty()) {
+      scopes_.emplace_back();
+      bind("err");
+      block(e->or_body);
+      scopes_.pop_back();
+    }
+    type(e->target_type.get());
+    for (const auto &x : e->elems) expr_node(x.get());
+    if (e->lambda_fn) fn(*e->lambda_fn);
+  }
+
+  void type(const type_expr *t) {
+    if (!t) return;
+    switch (t->kind) {
+      case type_expr_kind::named:
+      case type_expr_kind::applied:
+        classify(t, t->name, true);
+        break;
+      case type_expr_kind::meta_type_t: classify(t, t->name, false); break;
+      case type_expr_kind::infer_type_param: bind(t->name); return;
+      default: break; // `as a` names a parameter
+    }
+    for (const auto &a : t->args) type(a.get());
+    type(t->fn_ret_type.get());
+    for (const auto &x : t->expr_args) expr_node(x.get());
+    for (const auto &a : t->app_args) {
+      type(a.type.get());
+      expr_node(a.expr_val.get());
+    }
+  }
+};
+
 class writer {
 public:
+  const name_binder *names = nullptr;
+
+  // The text of a name as resolved, and whether it is a name of the module.
+  void name(const void *node, const std::string &text) {
+    const std::string *resolved = &text;
+    if (names) {
+      if (auto it = names->rewritten.find(node); it != names->rewritten.end()) resolved = &it->second;
+    }
+    str(*resolved);
+    flag(names && names->qualified.contains(node));
+  }
   std::vector<uint8_t> payload;
 
   void u8(uint8_t v) { out_->push_back(v); }
@@ -130,7 +470,7 @@ public:
     if (!t) return;
     kind(t->kind);
     loc(t->loc);
-    str(t->name);
+    name(t, t->name);
     flag(t->is_mut);
     flag(t->is_pure);
     u32(static_cast<uint32_t>(t->args.size()));
@@ -156,7 +496,7 @@ public:
     u64(e->int_val);
     f64(e->float_val);
     flag(e->bool_val);
-    str(e->text);
+    name(e, e->text);
     str(e->lit_prefix);
     kind(e->op);
     expr_node(e->lhs.get());
@@ -309,7 +649,6 @@ public:
   }
 
   void module(const module_ast &m, const flat_module &fm) {
-    str(m.module_name);
     strs(m.source_files);
     u32(static_cast<uint32_t>(fm.imports.size()));
     for (const auto *x : fm.imports) {
@@ -439,6 +778,7 @@ public:
     tavl(config.build_config);
     u32(static_cast<uint32_t>(strings_.size()));
     for (const auto &s : strings_) raw_str(s);
+    u32(module_name_);
     u32(static_cast<uint32_t>(bodies_.size()));
     for (const auto &b : bodies_) file.insert(file.end(), b.begin(), b.end());
     file.insert(file.end(), module_bytes.begin(), module_bytes.end());
@@ -447,6 +787,14 @@ public:
   }
 
   std::vector<uint8_t> *out_ = &payload;
+  uint32_t module_name_ = 0;
+
+  // The module's name, in the string table before the bodies: a reader qualifies names with it.
+  void module_name(const std::string &n) {
+    auto [it, fresh] = str_idx_.try_emplace(n, static_cast<uint32_t>(strings_.size()));
+    if (fresh) strings_.push_back(n);
+    module_name_ = it->second;
+  }
 
 private:
   std::unordered_map<std::string, uint32_t> str_idx_;
@@ -521,6 +869,15 @@ public:
     if (i >= strings_.size()) fail("a string reference is out of range");
     return strings_[i];
   }
+  // A name of the module gets the module's prefix when it is read for a client.
+  std::string name() {
+    std::string text = str();
+    if (flag() && !prefix_.empty()) text = prefix_ + text;
+    return text;
+  }
+  std::string prefix_; // set once the module's name is read, when its names are qualified
+  bool qualify_ = false;
+
   source_loc loc() {
     source_loc l;
     l.line = u32();
@@ -570,7 +927,7 @@ public:
     auto t = std::make_unique<type_expr>();
     t->kind = kind(type_expr_kind::infer_type_param);
     t->loc = loc();
-    t->name = str();
+    t->name = name();
     t->is_mut = flag();
     t->is_pure = flag();
     for (uint32_t n = count(); n > 0; --n) t->args.push_back(type());
@@ -597,7 +954,7 @@ public:
     e->int_val = u64();
     e->float_val = f64();
     e->bool_val = flag();
-    e->text = str();
+    e->text = name();
     e->lit_prefix = str();
     e->op = kind(token_kind::shr_eq);
     e->lhs = expr_node();
@@ -782,6 +1139,8 @@ public:
     config.edition = raw_str();
     config.build_config = tavl();
     for (uint32_t n = count(); n > 0; --n) strings_.push_back(raw_str());
+    m.module_name = str();
+    if (qualify_) prefix_ = m.module_name + "::";
 
     const uint32_t nbodies = count();
     bodies_.resize(nbodies);
@@ -792,7 +1151,6 @@ public:
     }
     body_limit_ = nbodies;
 
-    m.module_name = str();
     m.source_files = strs();
     files_ = static_cast<uint32_t>(m.source_files.size());
     for (uint32_t n = count(); n > 0; --n) {
@@ -970,15 +1328,20 @@ std::vector<uint8_t> write_module_hir(const module_ast &m, const std::vector<boo
   flat_module fm;
   size_t next = 0;
   if (!flatten(m, top_if_choices, next, fm)) return {};
+  name_binder names(fm);
+  names.run();
   writer w;
+  w.names = &names;
+  w.module_name(m.module_name);
   w.module(m, fm);
   return w.finish(config, std::move(w.payload));
 }
 
 bool read_module_hir(const uint8_t *data, size_t size, module_ast &out, module_hir_config &config,
-                     std::string &error) {
+                     std::string &error, bool qualify_names) {
   try {
     reader r(data, size);
+    r.qualify_ = qualify_names;
     module_ast m;
     r.read(m, config);
     out = std::move(m);

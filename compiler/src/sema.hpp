@@ -515,6 +515,10 @@ struct sema_result {
   std::vector<std::string> selection_report;
   // The branch each top-level `const if` of the module took, in the order they were evaluated.
   std::vector<bool> top_if_choices;
+  // Wall time of the analysis steps, in milliseconds.
+  std::vector<std::pair<std::string, double>> phase_ms;
+  // Counters of the analysis: name, value (a count or milliseconds, as the name says).
+  std::vector<std::pair<std::string, double>> stats;
   std::string alloc_fn_sym;
   std::string free_fn_sym;
   uint32_t alloc_ret_tid = 0;
@@ -534,6 +538,10 @@ struct resolved_source_module {
   std::string mod_name;
   module_ast ast;
   bool bound = false; // read from its HIR: its `impl` blocks are already bound
+  // Its names are resolved: each name of the module in its bodies already carries the module's
+  // prefix, so they are checked without making the module's names visible unqualified.
+  bool names_resolved = false;
+  const std::vector<uint8_t> *hir = nullptr; // the `.tamod` it was read from
 };
 
 struct sema_context {

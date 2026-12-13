@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <map>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace ta_comp {
@@ -100,6 +101,9 @@ struct compile_output {
   std::vector<std::string> selection_report;
   std::vector<compiled_test_entry> tests;
   std::vector<uint8_t> module_hir; // `compile_options::emit_module_hir`: the .tamod bytes
+  // Wall time of each compilation phase, in milliseconds, in order.
+  std::vector<std::pair<std::string, double>> phase_times;
+  std::vector<std::pair<std::string, double>> analysis_stats; // counters of the analysis
   std::string error;
   std::string error_file;
   uint32_t error_line = 0;

@@ -304,6 +304,8 @@ bool analyzer::load_source_names(const resolved_source_module &found, const std:
   const uint32_t scope = static_cast<uint32_t>(src_scopes_.size());
   src_scopes_.push_back(name + "::");
   src_scope_files_.push_back(&mast.source_files);
+  src_scope_resolved_.resize(src_scopes_.size(), false);
+  src_scope_resolved_.back() = found.names_resolved;
   modules_[name].scope = scope;
 
   // Its own imports are names in its scope: `io::write` in its body is always its `std/io`, however

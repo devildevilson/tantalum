@@ -470,6 +470,7 @@ if(TA_BUILD_TOOLS)
         COMMAND test_tamod_hir
           "${CMAKE_CURRENT_SOURCE_DIR}/fixtures"
           "${PROJECT_SOURCE_DIR}/stdlib"
+          "${PROJECT_SOURCE_DIR}/examples"
       )
 
       # MIR lowering: golden printouts and the validator over the fixture corpus

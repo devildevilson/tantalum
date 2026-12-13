@@ -216,7 +216,7 @@ void print_usage() {
         << "  ta compile     [--exe [--entry <function>]] <in.ta> -o <out.taobj> [--emit-exp <blk>=<out.taexp>]...\n"
         << "                 [--import-exp <lib>::<blk>=<file.taexp>]... [--import-mod <mod>=<file.ta|file.tamod>]...\n"
         << "                 [-I <dir>]... [--dep <lib_id>]... [--emit-llvm] [--emit-mir] [--target <triplet>]\n"
-        << "                 [--emit-import-map <file>] [--emit-selection <file>] [--emit-mod <out.tamod>]\n"
+        << "                 [--emit-import-map <file>] [--emit-selection <file>] [--emit-mod <out.tamod>] [--time-phases]\n"
         << "  ta compile     <in.tamod> -o <out.taobj> [--for <client.taobj>]...  (a module from its HIR)\n"
         << "  ta test        <in.ta> [-I <dir>]... [--import-mod <mod>=<file.ta>]...\n"
         << "  ta run         <local.tadyn> <export-block> <function> <i32>  (child process, abi(C) i32 -> i32)\n"
@@ -1461,6 +1461,7 @@ int cmd_compile(int argc, char **argv) {
     std::string import_map;
     std::string selection_path;
     std::string module_hir_path;
+    bool time_phases = false;
     ta_comp::compile_options opts;
     std::vector<std::pair<std::string, std::string>> emit_exps; // (block_name, out_path)
     auto is_tamod = [](std::string_view path) { return path.ends_with(".tamod"); };
@@ -1488,6 +1489,7 @@ int cmd_compile(int argc, char **argv) {
             selection_path = argv[++i];
             opts.selection_report = true;
         }
+        else if (arg == "--time-phases") time_phases = true;
         else if (arg == "--emit-mod" && i + 1 < argc) {
             module_hir_path = argv[++i];
             opts.emit_module_hir = true;
@@ -1592,6 +1594,15 @@ int cmd_compile(int argc, char **argv) {
     if (!res.ok()) {
         std::cerr << (res.error_file.empty() ? in_path : res.error_file) << ":" << res.error << "\n";
         return 1;
+    }
+    if (time_phases) {
+        double total = 0;
+        for (const auto &[phase, ms] : res.phase_times) {
+            std::fprintf(stderr, "%9.2f ms  %s\n", ms, phase.c_str());
+            total += ms;
+        }
+        std::fprintf(stderr, "%9.2f ms  total\n", total);
+        for (const auto &[what, v] : res.analysis_stats) std::fprintf(stderr, "%12.2f  %s\n", v, what.c_str());
     }
     if (!module_hir_path.empty() &&
         !write_file_bytes(module_hir_path, res.module_hir.data(), res.module_hir.size())) {
