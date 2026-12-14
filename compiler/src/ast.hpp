@@ -216,6 +216,18 @@ struct field_decl {
   expr_ptr default_expr; // optional default value `a : i32 = 4`
 };
 
+// A body kept in a module representation and read when it is first needed. `src` is null once
+// the body is in place (or when it never was elsewhere).
+struct lazy_body_source {
+  virtual ~lazy_body_source() = default;
+  virtual bool load(uint32_t index, std::vector<stmt_ptr> &out, std::string &error) = 0;
+  virtual std::string where() const = 0; // the file, for a diagnostic
+};
+struct lazy_body {
+  std::shared_ptr<lazy_body_source> src;
+  uint32_t index = 0;
+};
+
 struct fn_decl {
   source_loc loc;
   std::string name;
@@ -227,6 +239,7 @@ struct fn_decl {
   std::vector<param_decl> params;
   type_ptr ret_type;         // nullptr => unit
   std::vector<stmt_ptr> body;
+  lazy_body lazy;            // the body, until it is read from a module representation
   bool has_body = true;
   bool is_dtor = false;
   bool is_ctor = false;
@@ -342,6 +355,7 @@ struct test_decl {
   source_loc loc;
   std::string name;
   std::vector<stmt_ptr> body;
+  lazy_body lazy;
 };
 
 struct module_ast {

@@ -555,10 +555,13 @@ if(TA_BUILD_TOOLS AND TA_BUILD_COMPILER)
         "-DTA=$<TARGET_FILE:ta>" "-DSRC=${CMAKE_SOURCE_DIR}" "-DDYNAMIC=${tamod_dynamic}"
         "-DWORK=${CMAKE_CURRENT_BINARY_DIR}/tamod_select"
         -P "${CMAKE_CURRENT_SOURCE_DIR}/test_tamod_select.cmake")
-    add_test(NAME conformance_tamod_unit COMMAND "${CMAKE_COMMAND}"
-        "-DTA=$<TARGET_FILE:ta>" "-DSRC=${CMAKE_SOURCE_DIR}" "-DDYNAMIC=${tamod_dynamic}" "-DNM=${CMAKE_NM}"
-        "-DWORK=${CMAKE_CURRENT_BINARY_DIR}/tamod_unit"
-        -P "${CMAKE_CURRENT_SOURCE_DIR}/test_tamod_unit.cmake")
+    foreach(repr A B)
+        string(TOLOWER "${repr}" repr_lower)
+        add_test(NAME conformance_tamod_unit_${repr_lower} COMMAND "${CMAKE_COMMAND}"
+            "-DTA=$<TARGET_FILE:ta>" "-DSRC=${CMAKE_SOURCE_DIR}" "-DDYNAMIC=${tamod_dynamic}" "-DNM=${CMAKE_NM}"
+            "-DREPR=${repr}" "-DWORK=${CMAKE_CURRENT_BINARY_DIR}/tamod_unit_${repr_lower}"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/test_tamod_unit.cmake")
+    endforeach()
 endif()
 
 if(TA_BUILD_TOOLS AND TA_BUILD_COMPILER AND TARGET ta_boot)

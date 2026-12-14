@@ -9,6 +9,7 @@
 #include <cstring>
 #include <limits>
 #include <map>
+#include <memory>
 #include <set>
 #include <unordered_map>
 #include <unordered_set>
@@ -19,7 +20,10 @@ namespace {
 
 constexpr uint8_t k_magic[8] = {'T', 'A', 'M', 'O', 'D', '\0', '\r', '\n'};
 constexpr uint32_t k_representation_a = 'A';
-constexpr uint32_t k_revision = 2;
+constexpr uint32_t k_representation_b = 'B';
+constexpr uint32_t k_revision_a = 3;
+constexpr uint32_t k_revision_b = 2;
+constexpr uint32_t k_no_body = std::numeric_limits<uint32_t>::max();
 constexpr size_t k_digest_at = 16;
 constexpr size_t k_payload_at = k_digest_at + TA_HASH_SIZE;
 constexpr uint32_t k_max_depth = 1000;
@@ -83,6 +87,18 @@ public:
   std::unordered_map<const void *, std::string> rewritten;
   std::unordered_set<const void *> qualified;
 
+  // What a name of the module names: 0 a declaration, 1 something of one of its imports, 2 nothing
+  // it declares.
+  uint8_t kind_of(const std::string &text) const {
+    if (decls_.contains(text)) return 0;
+    const std::string first = text.substr(0, text.find("::"));
+    if (imports_.contains(first)) return 1;
+    for (const auto &d : decls_) {
+      if (text.size() > d.size() && text.compare(0, d.size(), d) == 0 && text.compare(d.size(), 2, "::") == 0) return 0;
+    }
+    return 2;
+  }
+
   explicit name_binder(const flat_module &fm) : fm_(fm) {
     auto qual = [](const std::string &ns, const std::string &n) { return ns.empty() ? n : ns + "::" + n; };
     auto add = [&](const std::string &ns, const std::string &blk, const std::string &n) {
@@ -110,7 +126,10 @@ public:
     for (const auto *x : fm.errors) add(x->ns_prefix, x->export_block, x->path);
     for (const auto *x : fm.export_blocks) decls_.insert(*x);
     for (const auto &d : decls_) roots_.insert(d.substr(0, d.find("::")));
-    for (const auto *x : fm.imports) roots_.insert(x->alias.empty() ? x->primary : x->alias);
+    for (const auto *x : fm.imports) {
+      roots_.insert(x->alias.empty() ? x->primary : x->alias);
+      imports_.insert(x->alias.empty() ? x->primary : x->alias);
+    }
   }
 
   void run() {
@@ -162,7 +181,7 @@ public:
 
 private:
   const flat_module &fm_;
-  std::set<std::string> decls_, roots_;
+  std::set<std::string> decls_, roots_, imports_;
   std::map<std::string, std::set<std::string>> members_;
   std::vector<std::set<std::string>> scopes_;
   std::string owner_ns_;
@@ -395,9 +414,14 @@ private:
   }
 };
 
+// Both representations share the encoding of nodes. A writes a name as text with a flag, each
+// type in place and its bodies one after another. B writes a name of the module as a reference to
+// its table of names, a type of a declaration as a reference to its table of types, and keeps a
+// directory of bodies, each of which can be read alone.
 class writer {
 public:
   const name_binder *names = nullptr;
+  bool b = false;
 
   // The text of a name as resolved, and whether it is a name of the module.
   void name(const void *node, const std::string &text) {
@@ -405,8 +429,23 @@ public:
     if (names) {
       if (auto it = names->rewritten.find(node); it != names->rewritten.end()) resolved = &it->second;
     }
-    str(*resolved);
-    flag(names && names->qualified.contains(node));
+    const bool of_module = names && names->qualified.contains(node);
+    if (!b) {
+      str(*resolved);
+      flag(of_module);
+      return;
+    }
+    if (!of_module) {
+      u32(0);
+      str(*resolved);
+      return;
+    }
+    auto [it, fresh] = name_idx_.try_emplace(*resolved, static_cast<uint32_t>(name_list_.size()));
+    if (fresh) {
+      name_list_.push_back(*resolved);
+      intern(*resolved);
+    }
+    u32(it->second + 1);
   }
   std::vector<uint8_t> payload;
 
@@ -433,11 +472,12 @@ public:
     u32(static_cast<uint32_t>(s.size()));
     out_->insert(out_->end(), s.begin(), s.end());
   }
-  void str(const std::string &s) {
+  uint32_t intern(const std::string &s) {
     auto [it, fresh] = str_idx_.try_emplace(s, static_cast<uint32_t>(strings_.size()));
     if (fresh) strings_.push_back(s);
-    u32(it->second);
+    return it->second;
   }
+  void str(const std::string &s) { u32(intern(s)); }
   void loc(source_loc l) {
     u32(l.line);
     u32(l.col);
@@ -466,6 +506,30 @@ public:
   }
 
   void type(const type_expr *t) {
+    if (b && !inline_types_) {
+      // 0 none, 1 in place (a type holding a body), else an entry of the table of types.
+      if (!t) {
+        u32(0);
+        return;
+      }
+      std::vector<uint8_t> buf;
+      std::vector<uint8_t> *saved = out_;
+      const size_t nbodies = bodies_.size();
+      out_ = &buf;
+      inline_types_ = true;
+      type(t);
+      inline_types_ = false;
+      out_ = saved;
+      if (bodies_.size() != nbodies) {
+        u32(1);
+        out_->insert(out_->end(), buf.begin(), buf.end());
+        return;
+      }
+      auto [it, fresh] = type_idx_.try_emplace(buf, static_cast<uint32_t>(type_list_.size()));
+      if (fresh) type_list_.push_back(std::move(buf));
+      u32(it->second + 2);
+      return;
+    }
     flag(t != nullptr);
     if (!t) return;
     kind(t->kind);
@@ -565,10 +629,20 @@ public:
     std::vector<uint8_t> buf;
     std::vector<uint8_t> *saved = out_;
     out_ = &buf;
+    const bool saved_inline = inline_types_;
+    inline_types_ = false; // a type inside a body goes to the table again
+    nested_.emplace_back();
     stmts(v);
+    std::vector<uint32_t> nested = std::move(nested_.back());
+    nested_.pop_back();
+    inline_types_ = saved_inline;
     out_ = saved;
+    const auto index = static_cast<uint32_t>(bodies_.size());
     bodies_.push_back(std::move(buf));
-    u32(static_cast<uint32_t>(bodies_.size() - 1));
+    parents_.push_back(k_no_body);
+    for (uint32_t n : nested) parents_[n] = index;
+    if (!nested_.empty()) nested_.back().push_back(index);
+    u32(index);
   }
 
   void param(const param_decl &p) {
@@ -764,22 +838,61 @@ public:
     }
   }
 
-  // The file: magic, representation, revision, digest of the rest, then the configuration, the
-  // string table, the body table and the module.
+  // The file: magic, representation, revision, digest of the rest, then the configuration, contracts,
+  // the string table, the body table and the module.
+  //
+  // B, after the string table and the module's name: the directory of bodies (size and owner: 0 a
+  // declaration, else 1 + the body it is nested in, which comes after it), the table of names
+  // (text and what it names), the table of types (each a sized record), the bodies, and the
+  // declarations.
   std::vector<uint8_t> finish(const module_hir_config &config, std::vector<uint8_t> module_bytes) {
     std::vector<uint8_t> file(k_magic, k_magic + sizeof k_magic);
     out_ = &file;
-    fixed32(k_representation_a);
-    fixed32(k_revision);
+    fixed32(b ? k_representation_b : k_representation_a);
+    fixed32(b ? k_revision_b : k_revision_a);
     file.resize(k_payload_at);
     raw_str(config.compiler_id);
     raw_str(config.target_triplet);
     raw_str(config.edition);
     tavl(config.build_config);
+    // Ordered maps make the manifest independent of the order of compiler inputs.
+    const auto &contracts = config.contracts;
+    u32(static_cast<uint32_t>(contracts.exports.size()));
+    for (const auto &[block, hash] : contracts.exports) {
+      raw_str(block);
+      file.insert(file.end(), hash.begin(), hash.end());
+    }
+    u32(static_cast<uint32_t>(contracts.source_only.size()));
+    for (const auto &[block, reason] : contracts.source_only) {
+      raw_str(block);
+      raw_str(reason);
+    }
+    u32(static_cast<uint32_t>(contracts.dependencies.size()));
+    for (const auto &[key, hash] : contracts.dependencies) {
+      raw_str(key.first);
+      raw_str(key.second);
+      file.insert(file.end(), hash.begin(), hash.end());
+    }
     u32(static_cast<uint32_t>(strings_.size()));
     for (const auto &s : strings_) raw_str(s);
     u32(module_name_);
     u32(static_cast<uint32_t>(bodies_.size()));
+    if (b) {
+      for (size_t i = 0; i < bodies_.size(); ++i) {
+        u32(static_cast<uint32_t>(bodies_[i].size()));
+        u32(parents_[i] == k_no_body ? 0 : parents_[i] + 1);
+      }
+      u32(static_cast<uint32_t>(name_list_.size()));
+      for (const auto &n : name_list_) {
+        str_existing(n);
+        u8(names ? names->kind_of(n) : 2);
+      }
+      u32(static_cast<uint32_t>(type_list_.size()));
+      for (const auto &t : type_list_) {
+        u32(static_cast<uint32_t>(t.size()));
+        file.insert(file.end(), t.begin(), t.end());
+      }
+    }
     for (const auto &b : bodies_) file.insert(file.end(), b.begin(), b.end());
     file.insert(file.end(), module_bytes.begin(), module_bytes.end());
     ta_sha256(file.data() + k_payload_at, file.size() - k_payload_at, file.data() + k_digest_at);
@@ -790,16 +903,22 @@ public:
   uint32_t module_name_ = 0;
 
   // The module's name, in the string table before the bodies: a reader qualifies names with it.
-  void module_name(const std::string &n) {
-    auto [it, fresh] = str_idx_.try_emplace(n, static_cast<uint32_t>(strings_.size()));
-    if (fresh) strings_.push_back(n);
-    module_name_ = it->second;
-  }
+  void module_name(const std::string &n) { module_name_ = intern(n); }
 
 private:
+  // A string already in the table (the table is written before this is called).
+  void str_existing(const std::string &s) { u32(str_idx_.at(s)); }
+
   std::unordered_map<std::string, uint32_t> str_idx_;
   std::vector<std::string> strings_;
   std::vector<std::vector<uint8_t>> bodies_;
+  std::vector<uint32_t> parents_;
+  std::vector<std::vector<uint32_t>> nested_;
+  bool inline_types_ = false;
+  std::unordered_map<std::string, uint32_t> name_idx_;
+  std::vector<std::string> name_list_;
+  std::map<std::vector<uint8_t>, uint32_t> type_idx_;
+  std::vector<std::vector<uint8_t>> type_list_;
 };
 
 struct bad_hir {
@@ -871,6 +990,12 @@ public:
   }
   // A name of the module gets the module's prefix when it is read for a client.
   std::string name() {
+    if (b_) {
+      const uint32_t v = u32();
+      if (v == 0) return str();
+      if (v - 1 >= names_.size()) fail("a name reference is out of range");
+      return names_[v - 1];
+    }
     std::string text = str();
     if (flag() && !prefix_.empty()) text = prefix_ + text;
     return text;
@@ -922,6 +1047,23 @@ public:
   }
 
   type_ptr type() {
+    if (b_ && !inline_types_) {
+      const uint32_t v = u32();
+      if (v == 0) return nullptr;
+      if (v == 1) {
+        inline_types_ = true;
+        type_ptr t = type();
+        inline_types_ = false;
+        return t;
+      }
+      if (v - 2 >= types_.size()) fail("a type reference is out of range");
+      span_guard g(*this, types_[v - 2]);
+      inline_types_ = true;
+      type_ptr t = type();
+      inline_types_ = false;
+      if (p_ != end_) fail("a record has data after its end");
+      return t;
+    }
     if (!flag()) return nullptr;
     depth_guard g(*this);
     auto t = std::make_unique<type_expr>();
@@ -1024,7 +1166,21 @@ public:
   }
 
   // Each body of the table belongs to exactly one declaration; one nested in a body comes before it.
-  std::vector<stmt_ptr> body() {
+  // In B a body of a declaration is read when it is first needed if `lazy` is given.
+  std::vector<stmt_ptr> body(lazy_body *lazy = nullptr) {
+    if (b_) {
+      const uint32_t i = u32();
+      if (i >= spans_.size()) fail("a body reference is out of range");
+      if (parents_[i] != cur_body_) fail("a body is referenced outside its owner");
+      if (taken_[i]) fail("a body is referenced twice");
+      taken_[i] = true;
+      if (lazy && lazy_ && cur_body_ == k_no_body && source_) {
+        lazy->src = source_;
+        lazy->index = i;
+        return {};
+      }
+      return decode_body(i);
+    }
     uint32_t i = u32();
     if (i >= body_limit_ || i >= bodies_.size()) fail("a body reference is out of range");
     if (taken_[i]) fail("a body is referenced twice");
@@ -1073,7 +1229,8 @@ public:
     return v;
   }
 
-  fn_decl fn() {
+  // `top`: a function of the module or a method, whose body may wait until it is needed.
+  fn_decl fn(bool top = false) {
     depth_guard g(*this);
     fn_decl f;
     f.loc = loc();
@@ -1094,7 +1251,7 @@ public:
     }
     f.params = params();
     f.ret_type = type();
-    f.body = body();
+    f.body = body(top ? &f.lazy : nullptr);
     f.has_body = flag();
     f.is_dtor = flag();
     f.is_ctor = flag();
@@ -1112,22 +1269,59 @@ public:
   }
   std::shared_ptr<fn_decl> fn_ptr() {
     if (!flag()) return nullptr;
-    return std::make_shared<fn_decl>(fn());
+    return std::make_shared<fn_decl>(fn(false));
   }
   std::vector<fn_decl> fns() {
     std::vector<fn_decl> v;
-    for (uint32_t n = count(); n > 0; --n) v.push_back(fn());
+    for (uint32_t n = count(); n > 0; --n) v.push_back(fn(true));
     return v;
   }
+
+  // A body of the directory alone, with the bodies nested in it.
+  std::vector<stmt_ptr> decode_body(uint32_t i) {
+    span_guard g(*this, spans_[i]);
+    const uint32_t saved_body = cur_body_;
+    const bool saved_inline = inline_types_;
+    cur_body_ = i;
+    inline_types_ = false;
+    std::vector<stmt_ptr> v = stmts();
+    if (p_ != end_) fail("a record has data after its end");
+    for (uint32_t c : children_[i]) {
+      if (!taken_[c]) fail("a body belongs to no declaration");
+    }
+    cur_body_ = saved_body;
+    inline_types_ = saved_inline;
+    return v;
+  }
+
+  // A body read when the analysis first needs it.
+  std::vector<stmt_ptr> load_body(uint32_t i) {
+    depth_ = 0;
+    cur_body_ = k_no_body;
+    inline_types_ = false;
+    if (i >= spans_.size() || parents_[i] != k_no_body) fail("a body reference is out of range");
+    return decode_body(i);
+  }
+
+  uint32_t body_count() const { return static_cast<uint32_t>(spans_.size()); }
+
+  bool b_ = false;
+  bool lazy_ = false;
+  std::shared_ptr<lazy_body_source> source_; // set while the declarations are read
 
   void read(module_ast &m, module_hir_config &config) {
     need(k_payload_at);
     if (std::memcmp(p_, k_magic, sizeof k_magic) != 0) fail("not a .tamod file");
     p_ += sizeof k_magic;
-    if (fixed32() != k_representation_a) fail("a representation of the module this compiler does not read");
-    if (const uint32_t rev = fixed32(); rev != k_revision) {
-      fail("unsupported revision " + std::to_string(rev) + " of the module representation (this compiler reads " +
-           std::to_string(k_revision) + ")");
+    const uint32_t repr = fixed32();
+    if (repr != k_representation_a && repr != k_representation_b) {
+      fail("a representation of the module this compiler does not read");
+    }
+    b_ = repr == k_representation_b;
+    const uint32_t want = b_ ? k_revision_b : k_revision_a;
+    if (const uint32_t rev = fixed32(); rev != want) {
+      fail("unsupported revision " + std::to_string(rev) + " of the module representation " +
+           std::string(1, static_cast<char>(repr)) + " (this compiler reads " + std::to_string(want) + ")");
     }
     uint8_t digest[TA_HASH_SIZE];
     ta_sha256(p_ + TA_HASH_SIZE, static_cast<size_t>(end_ - p_) - TA_HASH_SIZE, digest);
@@ -1138,18 +1332,72 @@ public:
     config.target_triplet = raw_str();
     config.edition = raw_str();
     config.build_config = tavl();
+    auto hash = [&]() {
+      hir_api_hash h;
+      need(h.size());
+      std::memcpy(h.data(), p_, h.size());
+      p_ += h.size();
+      return h;
+    };
+    auto &contracts = config.contracts;
+    contracts = {};
+    for (uint32_t n = count(1 + hir_api_hash{}.size()); n > 0; --n) {
+      auto block = raw_str();
+      if (block.empty() || !contracts.exports.emplace(block, hash()).second) fail("invalid export contract entry");
+    }
+    for (uint32_t n = count(2); n > 0; --n) {
+      auto block = raw_str();
+      auto reason = raw_str();
+      if (block.empty() || reason.empty() || contracts.exports.contains(block) ||
+          !contracts.source_only.emplace(block, reason).second) fail("invalid source-only block entry");
+    }
+    for (uint32_t n = count(2 + hir_api_hash{}.size()); n > 0; --n) {
+      hir_block_key key{raw_str(), raw_str()};
+      if (key.first.empty() || key.second.empty() || !contracts.dependencies.emplace(key, hash()).second) {
+        fail("invalid dependency contract entry");
+      }
+    }
     for (uint32_t n = count(); n > 0; --n) strings_.push_back(raw_str());
     m.module_name = str();
     if (qualify_) prefix_ = m.module_name + "::";
 
     const uint32_t nbodies = count();
-    bodies_.resize(nbodies);
     taken_.assign(nbodies, false);
-    for (uint32_t i = 0; i < nbodies; ++i) {
-      body_limit_ = i;
-      bodies_[i] = stmts();
+    if (b_) {
+      std::vector<uint32_t> sizes(nbodies);
+      parents_.assign(nbodies, k_no_body);
+      children_.assign(nbodies, {});
+      for (uint32_t i = 0; i < nbodies; ++i) {
+        sizes[i] = u32();
+        if (const uint32_t owner = u32(); owner != 0) {
+          if (owner - 1 <= i || owner - 1 >= nbodies) fail("a body reference is out of range");
+          parents_[i] = owner - 1;
+          children_[owner - 1].push_back(i);
+        }
+      }
+      for (uint32_t n = count(2); n > 0; --n) {
+        std::string text = str();
+        if (u8() > 2) fail("an unknown kind of name");
+        names_.push_back(prefix_ + text);
+      }
+      for (uint32_t n = count(); n > 0; --n) {
+        const uint32_t size = count();
+        types_.push_back({p_, p_ + size});
+        p_ += size;
+      }
+      for (uint32_t i = 0; i < nbodies; ++i) {
+        need(sizes[i]);
+        spans_.push_back({p_, p_ + sizes[i]});
+        p_ += sizes[i];
+      }
+    } else {
+      bodies_.resize(nbodies);
+      for (uint32_t i = 0; i < nbodies; ++i) {
+        body_limit_ = i;
+        bodies_[i] = stmts();
+      }
+      body_limit_ = nbodies;
     }
-    body_limit_ = nbodies;
 
     m.source_files = strs();
     files_ = static_cast<uint32_t>(m.source_files.size());
@@ -1259,12 +1507,12 @@ public:
       x.methods = fns();
       m.impls.push_back(std::move(x));
     }
-    for (uint32_t n = count(); n > 0; --n) m.functions.push_back(fn());
+    for (uint32_t n = count(); n > 0; --n) m.functions.push_back(fn(true));
     for (uint32_t n = count(); n > 0; --n) {
       test_decl x;
       x.loc = loc();
       x.name = str();
-      x.body = body();
+      x.body = body(&x.lazy);
       m.tests.push_back(std::move(x));
     }
     for (uint32_t n = count(); n > 0; --n) {
@@ -1277,13 +1525,40 @@ public:
     }
     if (p_ != end_) fail("unexpected data after the module");
     for (uint32_t i = 0; i < nbodies; ++i) {
-      if (!taken_[i]) fail("a body belongs to no declaration");
+      // A nested body of B is checked when its owner is read.
+      if (!taken_[i] && (!b_ || parents_[i] == k_no_body)) fail("a body belongs to no declaration");
     }
   }
 
 private:
+  struct span {
+    const uint8_t *begin;
+    const uint8_t *end;
+  };
+  // Reads a record of a table in place of the rest of the file, then returns to where it was.
+  struct span_guard {
+    reader &r;
+    const uint8_t *p;
+    const uint8_t *end;
+    span_guard(reader &rr, span s) : r(rr), p(rr.p_), end(rr.end_) {
+      r.p_ = s.begin;
+      r.end_ = s.end;
+    }
+    ~span_guard() {
+      r.p_ = p;
+      r.end_ = end;
+    }
+  };
+
   const uint8_t *p_;
   const uint8_t *end_;
+  bool inline_types_ = false;
+  uint32_t cur_body_ = k_no_body;
+  std::vector<std::string> names_;
+  std::vector<span> types_;
+  std::vector<span> spans_;
+  std::vector<uint32_t> parents_;
+  std::vector<std::vector<uint32_t>> children_;
   uint32_t depth_ = 0;
   uint32_t files_ = 0;
   uint32_t body_limit_ = 0;
@@ -1323,8 +1598,31 @@ std::string tavl_difference(const tavl_value &a, const tavl_value &b, const std:
 
 } // namespace
 
+// The file kept by the bodies of B read later, with its reader.
+class hir_body_source final : public lazy_body_source {
+public:
+  hir_body_source(const uint8_t *data, size_t size, std::string where)
+      : data_(data, data + size), where_(std::move(where)), reader_(data_.data(), data_.size()) {}
+  reader &r() { return reader_; }
+  bool load(uint32_t index, std::vector<stmt_ptr> &out, std::string &error) override {
+    try {
+      out = reader_.load_body(index);
+      return true;
+    } catch (const bad_hir &e) {
+      error = e.what;
+      return false;
+    }
+  }
+  std::string where() const override { return where_; }
+
+private:
+  std::vector<uint8_t> data_;
+  std::string where_;
+  reader reader_;
+};
+
 std::vector<uint8_t> write_module_hir(const module_ast &m, const std::vector<bool> &top_if_choices,
-                                      const module_hir_config &config) {
+                                      const module_hir_config &config, char representation) {
   flat_module fm;
   size_t next = 0;
   if (!flatten(m, top_if_choices, next, fm)) return {};
@@ -1332,18 +1630,32 @@ std::vector<uint8_t> write_module_hir(const module_ast &m, const std::vector<boo
   names.run();
   writer w;
   w.names = &names;
+  w.b = representation == 'B';
   w.module_name(m.module_name);
   w.module(m, fm);
   return w.finish(config, std::move(w.payload));
 }
 
 bool read_module_hir(const uint8_t *data, size_t size, module_ast &out, module_hir_config &config,
-                     std::string &error, bool qualify_names) {
+                     std::string &error, const module_hir_read_options &opts) {
   try {
-    reader r(data, size);
-    r.qualify_ = qualify_names;
     module_ast m;
-    r.read(m, config);
+    if (opts.lazy_bodies) {
+      auto source = std::make_shared<hir_body_source>(data, size, opts.where);
+      reader &r = source->r();
+      r.qualify_ = opts.qualify_names;
+      r.lazy_ = true;
+      r.source_ = source;
+      struct release {
+        reader &r;
+        ~release() { r.source_.reset(); } // the declarations keep it
+      } released{r};
+      r.read(m, config);
+    } else {
+      reader r(data, size);
+      r.qualify_ = opts.qualify_names;
+      r.read(m, config);
+    }
     out = std::move(m);
     return true;
   } catch (const bad_hir &e) {

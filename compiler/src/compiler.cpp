@@ -37,6 +37,40 @@ bool read_file_bytes(const std::filesystem::path &p, std::vector<uint8_t> &out) 
   return sz == 0 || static_cast<bool>(ifs.read(reinterpret_cast<char *>(out.data()), sz));
 }
 
+std::string hex_hash(const hir_api_hash &hash) {
+  static constexpr char digits[] = "0123456789abcdef";
+  std::string text;
+  for (uint8_t byte : hash) {
+    text.push_back(digits[byte >> 4]);
+    text.push_back(digits[byte & 15]);
+  }
+  return text;
+}
+
+void record_exports(hir_contracts &result, const std::vector<emitted_export_block> &blocks,
+                    const std::map<std::string, std::vector<std::string>> &source_only) {
+  for (const auto &[block, reasons] : source_only) {
+    if (!reasons.empty()) result.source_only.emplace(block, reasons.front());
+  }
+  for (const auto &block : blocks) {
+    if (!result.source_only.contains(block.block_name)) result.exports.emplace(block.block_name, block.api_hash);
+  }
+}
+
+// Bodies of a module read from its HIR that wait in the file until the analysis needs them.
+size_t count_kept_bodies(const module_ast &m) {
+  size_t n = 0;
+  auto fns = [&n](const std::vector<fn_decl> &v) {
+    for (const auto &f : v) n += f.lazy.src ? 1 : 0;
+  };
+  fns(m.functions);
+  for (const auto &c : m.classes) fns(c.methods);
+  for (const auto &i : m.interfaces) fns(i.methods);
+  for (const auto &i : m.impls) fns(i.methods);
+  for (const auto &t : m.tests) n += t.lazy.src ? 1 : 0;
+  return n;
+}
+
 void merge_module_ast(module_ast &dst, module_ast &&src) {
   auto append_vec = [](auto &a, auto &&b) {
     a.reserve(a.size() + b.size());
@@ -248,7 +282,7 @@ compile_output compile_parsed(module_ast mod, bool main_bound, const module_hir_
     }
   }
   // A module's HIR is used only under the configuration it was prepared for.
-  const module_hir_config config{opts.compiler_id, opts.target_triplet, k_edition, build_cfg};
+  module_hir_config config{opts.compiler_id, opts.target_triplet, k_edition, build_cfg};
   if (main_config) {
     if (auto why = module_hir_config_mismatch(*main_config, config); !why.empty()) {
       out.error_file = opts.source_name;
@@ -260,14 +294,16 @@ compile_output compile_parsed(module_ast mod, bool main_bound, const module_hir_
   // Resolve imported .taexp contracts and imported source modules (explicit opts + sys_roots + search_paths)
   std::vector<imported_export_input> resolved_exps = opts.library_exports;
   std::vector<resolved_source_module> resolved_mods;
+  std::map<std::string, hir_contracts> contracts;
+  size_t hir_bodies_kept = 0; // bodies of imported modules left in their HIR until needed
 
   for (const auto &sm : opts.source_modules) {
     const std::string where = sm.path.empty() ? sm.mod_name : sm.path;
     if (!sm.hir.empty()) {
-      resolved_source_module rm{sm.mod_name, {}, true, true, &sm.hir};
+      resolved_source_module rm{sm.mod_name, {}, true, true};
       module_hir_config have;
       std::string err;
-      if (!read_module_hir(sm.hir.data(), sm.hir.size(), rm.ast, have, err, true)) {
+      if (!read_module_hir(sm.hir.data(), sm.hir.size(), rm.ast, have, err, {true, true, where})) {
         out.error = "invalid module HIR '" + where + "': " + err;
         return out;
       }
@@ -275,6 +311,8 @@ compile_output compile_parsed(module_ast mod, bool main_bound, const module_hir_
         out.error = "module HIR '" + where + "' cannot be used here: " + why;
         return out;
       }
+      contracts.emplace(sm.mod_name, std::move(have.contracts));
+      hir_bodies_kept += count_kept_bodies(rm.ast);
       resolved_mods.push_back(std::move(rm));
       continue;
     }
@@ -311,6 +349,9 @@ compile_output compile_parsed(module_ast mod, bool main_bound, const module_hir_
   for (const auto &r : opts.sys_roots) roots.push_back(r);
   for (const auto &r : opts.search_paths) roots.push_back(r);
 
+  // A discovered module ends the search at its root, after checking that root's
+  // contract for each requested block. An explicitly supplied module skips discovery.
+  std::map<std::string, std::string> source_roots;
   size_t imp_cursor = 0;
   while (imp_cursor < pending_imports.size() || scanned_mods < resolved_mods.size()) {
     while (scanned_mods < resolved_mods.size()) {
@@ -334,7 +375,10 @@ compile_output compile_parsed(module_ast mod, bool main_bound, const module_hir_
 
     if (imp.is_logical_path) {
       std::string want_blk = imp.block.empty() ? "v1" : imp.block;
-      if (has_exp(imp.block) || has_mod()) continue;
+      // A source found for a previous namespace does not decide this block.
+      // Only an explicit module input suppresses discovery of adjacent contracts.
+      const auto root = source_roots.find(imp.primary);
+      if ((!imp.is_source_mod && has_exp(want_blk)) || (has_mod() && root == source_roots.end())) continue;
 
       bool found_any = false;
       for (const auto &dir : roots) {
@@ -358,13 +402,17 @@ compile_output compile_parsed(module_ast mod, bool main_bound, const module_hir_
           }
           if (found_any) break;
         }
+        if (root != source_roots.end()) {
+          if (root->second == dir) break;
+          continue;
+        }
         // 2. Multi-file source module directory `<root>/<family>/<name>/*.ta`
         {
           module_ast dir_mod;
           std::string derr;
           if (load_source_module_from_dir(base, imp.primary, dir_mod, derr)) {
             resolved_mods.push_back({imp.primary, std::move(dir_mod)});
-            found_any = true;
+            source_roots.emplace(imp.primary, dir);
             break;
           }
           if (!derr.empty()) {
@@ -389,7 +437,7 @@ compile_output compile_parsed(module_ast mod, bool main_bound, const module_hir_
               return out;
             }
             resolved_mods.push_back({imp.primary, std::move(mparsed.mod)});
-            found_any = true;
+            source_roots.emplace(imp.primary, dir);
             break;
           }
         }
@@ -462,106 +510,122 @@ compile_output compile_parsed(module_ast mod, bool main_bound, const module_hir_
   sctx.library_exports = &resolved_exps;
   sctx.source_modules = &resolved_mods;
   sctx.selection_report = opts.selection_report;
+  sctx.local_unit = opts.local_unit && main_config;
 
-  // A contract presented for a block of a module also read from source binds that block, so it
-  // must be the contract the module's own declarations give for this target. A wrong one stops
-  // the build: the module's code is never used in its place.
-  {
-    auto hex = [](const uint8_t *h) {
-      static const char digits[] = "0123456789abcdef";
-      std::string text;
-      for (size_t i = 0; i < TA_HASH_SIZE; ++i) {
-        text.push_back(digits[h[i] >> 4]);
-        text.push_back(digits[h[i] & 15]);
-      }
-      return text;
-    };
-    struct module_contracts {
-      std::vector<emitted_export_block> blocks;
-      std::map<std::string, std::vector<std::string>> source_only;
-    };
-    std::map<const resolved_source_module *, module_contracts> expected;
-    std::set<std::pair<std::string, std::string>> presented;
-    for (const auto &e : resolved_exps) {
-      if (!presented.insert({e.lib_name, e.block_name}).second) {
-        out.error = "two contracts given for '" + e.lib_name + "::" + e.block_name + "'";
+  // Index the explicit and discovered names together. Aliases of one input are fine,
+  // but two different inputs must never share a declaration or storage by accident.
+  std::map<std::string, const resolved_source_module *> modules;
+  for (const auto &rm : resolved_mods) {
+    for (const auto &name : {rm.mod_name, rm.ast.module_name}) {
+      if (name.empty()) continue;
+      auto [it, fresh] = modules.emplace(name, &rm);
+      if (!fresh && it->second != &rm) {
+        out.error = "ambiguous module '" + name + "': supplied by both '" + it->second->mod_name +
+                    "' and '" + rm.mod_name + "'";
         return out;
       }
     }
-    for (const auto &e : resolved_exps) {
-      const resolved_source_module *src = nullptr;
-      for (const auto &rm : resolved_mods) {
-        if (rm.mod_name == e.lib_name || rm.ast.module_name == e.lib_name) {
-          src = &rm;
-          break;
-        }
-      }
-      if (!src) continue;
-      const std::string what = "'" + e.lib_name + "::" + e.block_name + "'";
-      ta_export_view_t view{};
-      if (ta_parse_export_block(e.bytes.data(), e.bytes.size(), &view) != TA_OK) {
-        out.error = "invalid .taexp for " + what;
-        return out;
-      }
-      const std::string triplet = view.header.target_triplet;
-      const std::string got = hex(view.exec_api_hash);
-      ta_export_view_free(&view);
-      if (triplet != opts.target_triplet) {
-        out.error = "target triplet mismatch in contract " + what + ": expected " + opts.target_triplet + ", got " + triplet;
-        return out;
-      }
-      auto it = expected.find(src);
-      if (it == expected.end()) {
-        sema_context mctx = sctx;
-        mctx.source_name = src->ast.source_files.empty() ? e.lib_name : src->ast.source_files.front();
-        mctx.selection_report = false;
-        // A module read from its HIR for this client has its names qualified; checked alone it
-        // is read again with names as the module itself sees them.
-        module_ast own;
-        if (src->names_resolved && src->hir) {
-          module_hir_config have;
-          std::string err;
-          if (!read_module_hir(src->hir->data(), src->hir->size(), own, have, err)) {
-            out.error = "invalid module HIR for " + what + ": " + err;
-            return out;
-          }
-        }
-        auto msema = analyze_module(src->names_resolved && src->hir ? own : src->ast, false, mctx);
-        if (!msema.ok()) {
-          out.error = "sema error: " + msema.error + "\n  note: while checking the contract " + what;
-          out.error_file = msema.error_file;
-          out.error_line = msema.error_line;
-          out.error_col = msema.error_col;
-          return out;
-        }
-        module_contracts mc;
-        mc.source_only = msema.source_only_exports;
-        std::string err;
-        if (!build_export_contracts(msema, opts.target_triplet, mc.blocks, err)) {
-          out.error = "cannot build the contract of module '" + e.lib_name + "': " + err;
-          return out;
-        }
-        it = expected.emplace(src, std::move(mc)).first;
-      }
-      const emitted_export_block *want = nullptr;
-      for (const auto &b : it->second.blocks) {
-        if (b.block_name == e.block_name) want = &b;
-      }
-      if (auto so = it->second.source_only.find(e.block_name); so != it->second.source_only.end()) {
-        out.error = "contract " + what + " binds a block that holds " + so->second.front() +
-                    ": a binary contract cannot carry templates or const fn";
-        return out;
-      }
-      if (!want) {
-        out.error = "contract " + what + " binds no export block of module '" + e.lib_name + "'";
-        return out;
-      }
-      if (hex(want->api_hash.data()) != got) {
-        out.error = "contract " + what + " does not match the module: expected exec_api_hash " +
-                    hex(want->api_hash.data()) + ", got " + got;
-        return out;
-      }
+  }
+
+  // HIR already carries canonical target-specific hashes. Only raw sources need a
+  // separate analysis, once per module, when a contract is requested or recorded.
+  auto contracts_for = [&](const resolved_source_module &src) -> const hir_contracts * {
+    if (auto it = contracts.find(src.mod_name); it != contracts.end()) return &it->second;
+    sema_context mctx = sctx;
+    mctx.source_name = src.ast.source_files.empty() ? src.mod_name : src.ast.source_files.front();
+    mctx.selection_report = false;
+    mctx.local_unit = false;
+    auto checked = analyze_module(src.ast, false, mctx);
+    if (!checked.ok()) {
+      out.error = "sema error: " + checked.error + "\n  note: while checking the contract of '" + src.mod_name + "'";
+      out.error_file = checked.error_file;
+      out.error_line = checked.error_line;
+      out.error_col = checked.error_col;
+      return nullptr;
     }
+    std::vector<emitted_export_block> blocks;
+    std::string err;
+    if (!build_export_contracts(checked, opts.target_triplet, blocks, err)) {
+      out.error = "cannot build the contract of module '" + src.mod_name + "': " + err;
+      return nullptr;
+    }
+    auto &result = contracts[src.mod_name];
+    record_exports(result, blocks, checked.source_only_exports);
+    return &result;
+  };
+
+  std::map<hir_block_key, hir_api_hash> presented;
+  for (const auto &e : resolved_exps) {
+    const std::string what = "'" + e.lib_name + "::" + e.block_name + "'";
+    auto [it, fresh] = presented.try_emplace({e.lib_name, e.block_name});
+    if (!fresh) {
+      out.error = "two contracts given for " + what;
+      return out;
+    }
+    ta_export_view_t view{};
+    if (ta_parse_export_block(e.bytes.data(), e.bytes.size(), &view) != TA_OK) {
+      out.error = "invalid .taexp for " + what;
+      return out;
+    }
+    const std::string triplet = view.header.target_triplet;
+    std::copy_n(view.exec_api_hash, it->second.size(), it->second.begin());
+    ta_export_view_free(&view);
+    if (triplet != opts.target_triplet) {
+      out.error = "target triplet mismatch in contract " + what + ": expected " + opts.target_triplet + ", got " + triplet;
+      return out;
+    }
+    const hir_contracts *owner = nullptr;
+    if (main_config && opts.local_unit && e.lib_name == mod.module_name) {
+      owner = &main_config->contracts;
+    } else if (auto src = modules.find(e.lib_name); src != modules.end()) {
+      owner = contracts_for(*src->second);
+      if (!owner) return out;
+    }
+    if (!owner) continue;
+    if (auto so = owner->source_only.find(e.block_name); so != owner->source_only.end()) {
+      out.error = "contract " + what + " binds a block that holds " + so->second +
+                  ": a binary contract cannot carry templates or const fn";
+      return out;
+    }
+    auto want = owner->exports.find(e.block_name);
+    if (want == owner->exports.end()) {
+      out.error = "contract " + what + " binds no export block of module '" + e.lib_name + "'";
+      return out;
+    }
+    if (want->second != it->second) {
+      out.error = "contract " + what + " does not match the module: expected exec_api_hash " +
+                  hex_hash(want->second) + ", got " + hex_hash(it->second);
+      return out;
+    }
+  }
+
+  // An expectation belongs to the module that was prepared, not to the client's
+  // choice of provider. A matching local module may replace a binary dependency.
+  auto check_dependencies = [&](const std::string &name, const hir_contracts &saved, bool importing) {
+    for (const auto &[key, expected] : saved.dependencies) {
+      const hir_api_hash *got = nullptr;
+      if (auto it = presented.find(key); it != presented.end()) {
+        got = &it->second;
+      } else if (auto src = modules.find(key.first); src != modules.end()) {
+        const auto *local = contracts_for(*src->second);
+        if (!local) return false;
+        if (auto block = local->exports.find(key.second); block != local->exports.end()) got = &block->second;
+      } else if (importing) {
+        // An unopened body may be the only user. As with a source import, its
+        // dependency is required when that body is compiled, not at declaration lookup.
+        continue;
+      }
+      if (got && *got == expected) continue;
+      out.error = "contract '" + key.first + "::" + key.second + "' required by module HIR '" + name +
+                  "': expected exec_api_hash " + hex_hash(expected) +
+                  (got ? ", got " + hex_hash(*got) : ", missing contract");
+      return false;
+    }
+    return true;
+  };
+  if (main_config && !check_dependencies(mod.module_name, main_config->contracts, false)) return out;
+  for (const auto &rm : resolved_mods) {
+    if (rm.names_resolved && !check_dependencies(rm.mod_name, contracts.at(rm.mod_name), true)) return out;
   }
 
   clock.lap(times, "check contracts");
@@ -572,6 +636,23 @@ compile_output compile_parsed(module_ast mod, bool main_bound, const module_hir_
     out.error_line = sema.error_line;
     out.error_col = sema.error_col;
     return out;
+  }
+
+  if (opts.emit_module_hir) {
+    // Only selected imports belong in the HIR. A block used only in an uninstantiated
+    // template still matters, while unused --import-exp inputs and dead branches do not.
+    for (const auto &imp : sema.module_imports) {
+      const hir_block_key key{imp.primary, imp.block.empty() ? "v1" : imp.block};
+      if (auto src = modules.find(imp.primary); src != modules.end()) {
+        const auto *dep = contracts_for(*src->second);
+        if (!dep) return out;
+        for (const auto &[block, hash] : dep->exports) {
+          if (imp.block.empty() || block == imp.block) config.contracts.dependencies[{imp.primary, block}] = hash;
+        }
+      } else if (auto it = presented.find(key); it != presented.end()) {
+        config.contracts.dependencies.emplace(key, it->second);
+      }
+    }
   }
 
   {
@@ -660,7 +741,12 @@ compile_output compile_parsed(module_ast mod, bool main_bound, const module_hir_
   }
   if (opts.emit_mir) res.mir_text = mir::print_module(sema, m);
   if (opts.emit_module_hir) {
-    res.module_hir = write_module_hir(mod, sema.top_if_choices, config);
+    if (opts.local_unit && main_config) {
+      config.contracts = main_config->contracts;
+    } else {
+      record_exports(config.contracts, res.exports, sema.source_only_exports);
+    }
+    res.module_hir = write_module_hir(mod, sema.top_if_choices, config, opts.module_hir_repr);
     if (res.module_hir.empty()) {
       res.error = "internal error: the top-level 'const if' choices do not match the module";
       return res;
@@ -670,6 +756,7 @@ compile_output compile_parsed(module_ast mod, bool main_bound, const module_hir_
   clock.lap(times, "module HIR and reports");
   res.phase_times = std::move(times);
   res.analysis_stats = std::move(sema.stats);
+  if (hir_bodies_kept) res.analysis_stats.emplace_back("module bodies kept in HIR", double(hir_bodies_kept));
   return res;
 }
 

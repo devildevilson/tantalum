@@ -106,7 +106,7 @@ ctest --test-dir build -R 'conformance_(boot|hello_world)' --output-on-failure
 Основные команды CLI после сборки:
 
 ```bash
-./build/tools/ta compile     app.ta -o app.taobj [-O0|-O2] [-I <dir>] [--emit-exp v1=app.taexp] [--emit-llvm] [--emit-mir] [--backend=ast|mir|auto] [--emit-selection <file>] [--emit-mod mod.tamod] [--import-mod <mod>=<file.ta|file.tamod>]
+./build/tools/ta compile     app.ta -o app.taobj [-O0|-O2] [-I <dir>] [--emit-exp v1=app.taexp] [--emit-llvm] [--emit-mir] [--backend=ast|mir|auto] [--emit-selection <file>] [--emit-mod mod.tamod [--mod-repr A|B]] [--import-mod <mod>=<file.ta|file.tamod>]
 ./build/tools/ta compile     mod.tamod -o mod.taobj [--for app.taobj]...
 ./build/tools/ta test        app.ta [-O0|-O2] [-I <dir>] [--define key=val]
 ./build/tools/ta keygen      --pub pub.takey --sec sec.tasec [--force]
@@ -118,6 +118,23 @@ ctest --test-dir build -R 'conformance_(boot|hello_world)' --output-on-failure
 ./build/tools/ta inspect     <taexe | file.taexp | file.taobj | file.talib | file.tadyn | file.tatrust | file.tapkg>
 ./build/tools/ta verify      <file> [--key pub.takey | --root root.takey --trust org.tatrust] [--now <unix>] [--role publisher|builder]
 ```
+
+### Экспериментальный HIR
+
+`ta compile --emit-mod` по умолчанию пишет представление Б (`--mod-repr B`, ревизия 2). Для сравнения доступно `--mod-repr A` (ревизия 3). Старые файлы нужно пересобрать. Компилятор проверяет хеши контрактов для цели, с которой подготовлен модуль. Тела функций из Б при импорте читаются по запросу.
+
+Для [примера со счётчиком](spec/08-tamod-v0.md#4-пример-со-счётчиком) без бинарной привязки достаточно следующих команд из корня репозитория.
+
+```bash
+ta=./build/tools/ta
+src=conformance/fixtures/tamod
+"$ta" compile "$src/counter.ta" --emit-mod counter.tamod -o counter.taobj
+"$ta" compile --exe "$src/main.ta" --import-mod demo/counter=counter.tamod -o main.taobj
+"$ta" compile counter.tamod --for main.taobj -o unit.taobj
+"$ta" link --exe --in main.taobj --in unit.taobj --out app
+```
+
+Код возврата `app` равен `123`. При выборе бинарного блока передайте один и тот же `--import-exp demo/counter::v1=counter.taexp` при компиляции клиента и при сборке вспомогательного объекта с `--for`. Привязки для линковщика можно получить через `--emit-import-map` для каждого объекта.
 
 ## Лицензия
 

@@ -700,10 +700,9 @@ bool analyzer::load_source_names(const resolved_source_module &found, const std:
     sf.export_abi = f.export_abi;
     sf.body = nullptr;
     if (f.is_pure && local_owner.empty()) {
-      // A `const fn` may call it: its body is checked here to run at compile time, and the
-      // module's own object still defines it.
-      sf.body = &f.body;
-      sf.check_extern_body = true;
+      // A runtime call needs only the signature. The interpreter asks for the
+      // body when a constant evaluation actually reaches this declaration.
+      sf.pure_decl = &f;
       sf.src_scope = scope;
     }
     if (local_owner.empty()) {
@@ -1495,6 +1494,21 @@ bool analyzer::register_special_class_op(const fn_decl &f, sem_fn &sf, const std
 }
 
 
+bool analyzer::ensure_body(const fn_decl &f) {
+  if (!f.lazy.src) return true;
+  // The module's tree belongs to this compilation; only the body is filled in.
+  auto &target = const_cast<fn_decl &>(f);
+  auto src = std::move(target.lazy.src);
+  std::string err;
+  if (!src->load(target.lazy.index, target.body, err)) {
+    fail(f.loc, "invalid module HIR '" + src->where() + "': " + err);
+    return false;
+  }
+  ++timing_.bodies_read;
+  return true;
+}
+
+
 bool analyzer::register_function(const fn_decl &f, const std::string &owner_class) {
   if (f.is_const_fn) {
     return true; // Evaluated at compile time; never emitted as a runtime symbol
@@ -1561,6 +1575,7 @@ bool analyzer::register_function(const fn_decl &f, const std::string &owner_clas
     op.owner_class = cname;
     op.source_name = cname + "::operator()";
     op.elf_symbol = make_fn_elf_sym(ast_.module_name, "", "", cname, "operator_call");
+    if (!ensure_body(f)) return false;
     op.body = &f.body;
     op.is_pure = f.is_pure;
     op.params.push_back({"this", ctid, any_mut && !f.is_pure, false, false, true});
@@ -1598,6 +1613,7 @@ bool analyzer::register_function(const fn_decl &f, const std::string &owner_clas
   sf.export_abi = f.export_abi;
   sf.export_name = sf.source_name;
   sf.elf_symbol = make_fn_elf_sym(ast_.module_name, f.export_block, f.ns_prefix, owner_class, f.name);
+  if (!ensure_body(f)) return false;
   sf.body = f.has_body ? &f.body : nullptr;
   sf.is_forward_decl = !f.has_body && !f.is_deleted && !f.is_defaulted;
   sf.is_pure = f.is_pure;

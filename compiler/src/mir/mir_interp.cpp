@@ -44,13 +44,14 @@ struct slot {
 
 struct interp {
   const sema_result &sema;
+  const std::function<bool(uint32_t)> &prepare_body;
   std::map<uint32_t, body> bodies;
   uint64_t steps = 0;
   bool failed = false;
   ct_error err;
   bool last_div_by_zero = true; // why the last `div_ok` failed
 
-  explicit interp(const sema_result &s) : sema(s) {}
+  interp(const sema_result &s, const std::function<bool(uint32_t)> &prepare) : sema(s), prepare_body(prepare) {}
 
   bool fail(source_loc loc, std::string msg) {
     if (!failed) {
@@ -578,6 +579,7 @@ struct interp {
   const body *body_of(uint32_t fn, source_loc loc) {
     auto it = bodies.find(fn);
     if (it != bodies.end()) return &it->second;
+    if (prepare_body && !prepare_body(fn)) return nullptr;
     body b;
     std::string reason;
     source_loc rl;
@@ -696,8 +698,9 @@ struct interp {
 
 } // namespace
 
-bool interpret(const sema_result &sema, uint32_t fn_index, std::vector<ct_value> args, ct_value &out, ct_error &err) {
-  interp in(sema);
+bool interpret(const sema_result &sema, uint32_t fn_index, std::vector<ct_value> args, ct_value &out, ct_error &err,
+               const std::function<bool(uint32_t)> &prepare_body) {
+  interp in(sema, prepare_body);
   const body *b = in.body_of(fn_index, {});
   if (b) {
     // A parameter passed by pointer receives the address of its own copy of the argument.

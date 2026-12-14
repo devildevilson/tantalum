@@ -13,11 +13,16 @@
 # steps by 2 has the same contract: with policy publisher an unchanged client goes to 246 (nested)
 # and 214 (split); with exact the image is refused before entry.
 #
+# REPR selects the representation of every .tamod (A or B); the results are the same.
+#
 # demo/store: a template uses the module's static directly. Two clients compiled apart reach one
 # storage (1 + 11 + 21 + 22 = 55); bound to a provider, the provider keeps its own
 # (1 + 10 + 20 + 2 = 33).
 
 set(fix "${SRC}/conformance/fixtures/tamod")
+if(NOT REPR)
+    set(REPR B)
+endif()
 file(REMOVE_RECURSE "${WORK}")
 file(MAKE_DIRECTORY "${WORK}/module" "${WORK}/client")
 function(run)
@@ -68,20 +73,23 @@ endfunction()
 file(READ "${fix}/counter.ta" code)
 string(REPLACE "fn template_def(T : type) : i32 { return abc() }" "fn template_def(T : type) : i32 { return v1::def() }"
        via "${code}")
+string(REPLACE "return v1::def()" "return bridge()" bridge "${via}")
+string(REPLACE "namespace ops {" "fn bridge() : i32 { return v1::def() }\nnamespace ops {" bridge "${bridge}")
 string(REPLACE "counter += 1" "counter += 2" step2 "${code}")
 if(via STREQUAL code OR step2 STREQUAL code)
     message(FATAL_ERROR "counter.ta no longer has the template body or the step this test changes")
 endif()
 file(WRITE "${WORK}/module/counter.ta" "${code}")
+file(WRITE "${WORK}/module/bridge.ta" "${bridge}")
 file(WRITE "${WORK}/module/via.ta" "${via}")
 file(WRITE "${WORK}/module/step2.ta" "${step2}")
 configure_file("${fix}/store.ta" "${WORK}/module/store.ta" COPYONLY)
-foreach(m counter via step2 store)
+foreach(m counter via bridge step2 store)
     execute_process(COMMAND "${TA}" compile "${m}.ta" -o "${m}.taobj" --emit-mod "${WORK}/client/${m}.tamod"
-                            --emit-exp "v1=${WORK}/client/${m}.taexp"
+                            --mod-repr "${REPR}" --emit-exp "v1=${WORK}/client/${m}.taexp"
                     WORKING_DIRECTORY "${WORK}/module" OUTPUT_QUIET COMMAND_ERROR_IS_FATAL ANY)
 endforeach()
-foreach(m via step2)
+foreach(m via bridge step2)
     file(SHA256 "${WORK}/client/${m}.taexp" h)
     file(SHA256 "${WORK}/client/counter.taexp" c)
     if(NOT h STREQUAL c)
@@ -92,7 +100,38 @@ if(DYNAMIC)
     run("${TA}" keygen --pub local.takey --sec local.tasec)
 endif()
 
+# Neither a compile-time call nor a call in a dead function requires a runtime provider.
+run("${TA}" compile "${fix}/square.ta" --emit-exp v1=square.taexp --emit-mod square.tamod --mod-repr "${REPR}" -o square.taobj)
+file(WRITE "${WORK}/client/constant.ta" [=[
+import demo/square::v1 as s
+const fn nine() : i32 { return s::sq(3) }
+fn main(args : view(view(u8))) : variant(i32, error) { return nine() }
+]=])
+file(WRITE "${WORK}/client/unused.ta" [=[
+module demo/unused
+import demo/counter::v1 as c
+fn reachable() : i32 { return 7 }
+fn unused() : i32 { return c::def() }
+]=])
+file(WRITE "${WORK}/client/dead.ta" [=[
+import demo/unused as u
+fn main(args : view(view(u8))) : variant(i32, error) { return u::reachable() }
+]=])
+run("${TA}" compile unused.ta --import-exp demo/counter::v1=counter.taexp --emit-mod unused.tamod
+    --mod-repr "${REPR}" -o unused.taobj)
+
 foreach(opt -O0 -O2)
+    run("${TA}" compile --exe constant.ta ${opt} --import-mod demo/square=square.tamod
+        --import-exp demo/square::v1=square.taexp -o constant.taobj)
+    run("${TA}" link --exe --in constant.taobj --out constant)
+    expect_run(constant 9 "compile-time only ${opt}")
+    run("${TA}" compile --exe dead.ta ${opt} --import-mod demo/unused=unused.tamod -o dead.taobj)
+    run("${TA}" compile unused.tamod ${opt} --for dead.taobj --import-exp demo/counter::v1=counter.taexp -o dead_unit.taobj)
+    run("${TA}" link --exe --in dead.taobj --in dead_unit.taobj --out dead)
+    expect_run(dead 7 "removed import ${opt}")
+    compile_fails("expected exec_api_hash .*got" unused.tamod --for dead.taobj
+        --import-exp demo/counter::v1=store.taexp -o bad.taobj)
+
     # The providers come from the .tamod too, without preparing the module again.
     foreach(m counter step2 store)
         run("${TA}" compile "${m}.tamod" ${opt} -o "${m}.provider.taobj" --emit-exp "v1=${m}.check.taexp")
@@ -117,7 +156,8 @@ foreach(opt -O0 -O2)
     foreach(entry
             "local|counter|123||T __ta_m_demo/counter__abc,T __ta_m_demo/counter__e_v1__def"
             "split|counter|112|214|T __ta_m_demo/counter__abc"
-            "nested|via|123|246|")
+            "nested|via|123|246|"
+            "bridge|bridge|123|246|T __ta_m_demo/counter__bridge")
         string(REPLACE "|" ";" row "${entry}")
         list(GET row 0 mode)
         list(GET row 1 m)
@@ -132,7 +172,13 @@ foreach(opt -O0 -O2)
         endif()
         run("${TA}" compile --exe "${fix}/main.ta" ${opt} --import-mod "demo/counter=${m}.tamod" ${contract}
             -o main.taobj)
-        run("${TA}" compile "${m}.tamod" ${opt} --for main.taobj -o unit.taobj)
+        run("${TA}" compile "${m}.tamod" ${opt} --for main.taobj ${contract} -o unit.taobj)
+        set(unit_bind)
+        if(mode STREQUAL "bridge")
+            set(unit_bind --bind demo/counter:demo/counter::v1=dep)
+            compile_fails("expected exec_api_hash .*got" bridge.tamod --for main.taobj
+                --import-exp demo/counter::v1=store.taexp -o bad.taobj)
+        endif()
         expect_defined(unit.taobj "${unit}" "${label}")
         exports(unit.taobj 0 "${label}")
         if(mode STREQUAL "local")
@@ -149,13 +195,13 @@ foreach(opt -O0 -O2)
         endif()
         # A static provider next to the same module's code in one image: each keeps its own.
         run("${TA}" link --exe --in main.taobj --in unit.taobj --in-lib counter.talib
-            --provider-exp dep=counter.taexp:org.demo.counter:v1 --bind main:provider=dep --out app)
+            --provider-exp dep=counter.taexp:org.demo.counter:v1 --bind main:provider=dep ${unit_bind} --out app)
         expect_run(app ${expected} "${label} static")
         if(DYNAMIC)
             configure_file("${WORK}/client/counter.v.tadyn" "${WORK}/client/counter.tadyn" COPYONLY)
             foreach(policy publisher exact)
                 run("${TA}" link --exe --in main.taobj --in unit.taobj --provider-dyn dep=counter.tadyn
-                    --root local.takey --bind main:provider=dep --dyn-policy dep=${policy} --out "app_${policy}")
+                    --root local.takey --bind main:provider=dep ${unit_bind} --dyn-policy dep=${policy} --out "app_${policy}")
                 expect_run("app_${policy}" ${expected} "${label} ${policy}")
             endforeach()
             # The update: the same contract, another implementation.
@@ -167,7 +213,7 @@ foreach(opt -O0 -O2)
 
     # The module's static from template instances of two clients compiled apart.
     run("${TA}" compile "${fix}/store_user.ta" ${opt} --import-mod demo/store=store.tamod -o user.taobj
-        --emit-mod user.tamod --emit-exp v1=user.taexp)
+        --emit-mod user.tamod --mod-repr "${REPR}" --emit-exp v1=user.taexp)
     run("${TA}" compile --exe "${fix}/store_main.ta" ${opt} --import-mod demo/store=store.tamod
         --import-mod demo/user=user.tamod -o main.taobj)
     run("${TA}" compile store.tamod ${opt} --for main.taobj --for user.taobj -o unit.taobj)

@@ -9,6 +9,7 @@
 
 #include "../ct_int.hpp"
 #include "../sema.hpp"
+#include <functional>
 #include <memory>
 
 #include <cstdint>
@@ -389,8 +390,10 @@ struct ct_error {
   std::string msg;
 };
 // Runs function `fn_index` (marked `is_const_fn`) on `args`; a trap, an unsupported construct
-// or a limit is an error at its position.
-bool interpret(const sema_result &sema, uint32_t fn_index, std::vector<ct_value> args, ct_value &out, ct_error &err);
+// or a limit is an error at its position. Immediately before lowering a reached
+// function, sema can supply and check a previously deferred pure body.
+bool interpret(const sema_result &sema, uint32_t fn_index, std::vector<ct_value> args, ct_value &out, ct_error &err,
+               const std::function<bool(uint32_t)> &prepare_body = {});
 
 // Type of a place / operand / rvalue (UINT32_MAX when it cannot be determined).
 uint32_t place_type(const body &b, const sema_result &sema, const place &p);

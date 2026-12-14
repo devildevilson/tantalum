@@ -139,6 +139,7 @@ bool analyzer::register_method_with_ct(const fn_decl &f, const std::string &owne
   sf.owner_class = owner_class;
   sf.source_name = owner_class + "::" + f.name;
   sf.elf_symbol = make_fn_elf_sym(ast_.module_name, "", "", owner_class, f.name);
+  if (!ensure_body(f)) return false;
   sf.body = (f.is_deleted || f.is_defaulted) ? nullptr : &f.body;
   sf.ct_types = ct_types;
   sf.ct_consts = ct_consts;
@@ -1238,6 +1239,7 @@ bool analyzer::const_fn_instance(const fn_decl &fn, uint32_t &fn_idx) {
   src_scope_guard g_src(*this, sf.src_scope);
   std::string scope_tag = sf.src_scope == UINT32_MAX ? "" : sanitize_sym(src_scopes_[sf.src_scope]);
   sf.elf_symbol = make_fn_elf_sym(ast_.module_name, "", fn.ns_prefix, "", "__constfn_" + scope_tag + fn.name);
+  if (!ensure_body(fn)) return false;
   sf.body = &fn.body;
   sf.is_pure = fn.is_pure;
   sf.is_const_fn = true;
@@ -1345,7 +1347,25 @@ bool analyzer::eval_const_fn_mir(const fn_decl &fn, const std::vector<ct_eval_va
   }
   mir::ct_value rv;
   mir::ct_error err;
-  if (!mir::interpret(res_, idx, std::move(margs), rv, err)) {
+  auto prepare_body = [&](uint32_t index) {
+    auto &callee = res_.functions[index];
+    if (!callee.is_extern || !callee.is_pure || checked_fn_syms_.contains(callee.elf_symbol)) return true;
+    if (const auto *decl = callee.pure_decl) {
+      src_scope_guard scope(*this, callee.src_scope);
+      if (!ensure_body(*decl)) return false;
+      callee.body = &decl->body;
+    }
+    // A local unit already has the body of a bound function. A bare TAEX
+    // never supplies one. Checking can append instances and invalidate callee.
+    if (!callee.body) {
+      fail(call_loc, "no body for compile-time call to '" + callee.source_name + "'");
+      return false;
+    }
+    if (check_function_body_nested(index)) return true;
+    checked_fn_syms_.erase(res_.functions[index].elf_symbol);
+    return false;
+  };
+  if (!mir::interpret(res_, idx, std::move(margs), rv, err, prepare_body)) {
     if (ok()) {
       fail(err.loc.line > 1 || err.loc.col > 1 ? err.loc : call_loc,
            err.msg + " (evaluated at " + std::to_string(call_loc.line) + ":" + std::to_string(call_loc.col) + ")");
@@ -1453,6 +1473,7 @@ bool analyzer::eval_const_fn(const fn_decl &fn, const std::vector<ct_eval_val> &
     }
     env.frames.back()[p.name] = std::move(av);
   }
+  if (!ensure_body(fn)) return false;
   if (!eval_ct_block(fn.body, env)) return false;
   bool ret_is_type = fn.ret_type && fn.ret_type->kind == type_expr_kind::type_kw;
   if (ret_is_type) {
@@ -2103,6 +2124,7 @@ bool analyzer::instantiate_and_check_template_call(const fn_decl &tmpl, const st
     sf.ret_type_id = ret_tid;
     sf.is_pure = tmpl.is_pure;
     sf.is_unsafe = tmpl.is_unsafe;
+    if (!ensure_body(tmpl)) return false;
     sf.body = &tmpl.body;
     sf.ct_types = std::move(ct_types);
     sf.ct_consts = std::move(ct_consts);

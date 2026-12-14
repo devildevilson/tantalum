@@ -161,7 +161,7 @@ struct sem_fn {
   std::string source_name;  // logical name
   std::string elf_symbol;   // unique ELF symbol name
   uint32_t src_scope = UINT32_MAX; // declared in an imported source module: its scope there
-  bool check_extern_body = false;  // an imported `pure fn`: its body is checked to run at compile time
+  const fn_decl *pure_decl = nullptr; // imported body to materialize only during constant evaluation
   std::string inst_name;    // a template instance: the template's name
   std::string inst_caller;  // ... the function whose call first asked for it, and where
   source_loc inst_loc{};
@@ -512,6 +512,8 @@ struct sema_result {
   std::vector<sem_link_id_req> link_id_reqs;
   std::vector<sem_import_req> import_reqs;
   std::vector<compiled_import> library_imports;
+  // Direct imports after top-level const if, including those only used in unspecialized bodies.
+  std::vector<import_decl> module_imports;
   std::vector<std::string> selection_report;
   // The branch each top-level `const if` of the module took, in the order they were evaluated.
   std::vector<bool> top_if_choices;
@@ -541,7 +543,6 @@ struct resolved_source_module {
   // Its names are resolved: each name of the module in its bodies already carries the module's
   // prefix, so they are checked without making the module's names visible unqualified.
   bool names_resolved = false;
-  const std::vector<uint8_t> *hir = nullptr; // the `.tamod` it was read from
 };
 
 struct sema_context {
@@ -551,6 +552,7 @@ struct sema_context {
   const std::vector<imported_export_input> *library_exports = nullptr;
   const std::vector<resolved_source_module> *source_modules = nullptr;
   bool selection_report = false;
+  bool local_unit = false; // own export blocks may be bound to a separate provider
 };
 
 bool is_signed_int(sem_type_kind k);

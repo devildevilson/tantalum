@@ -331,4 +331,11 @@ expect_def_imports(main.taobj 0 "neighbour contract")
 run("${TA}" link --exe --in main.taobj --in counter.taobj --out app)
 expect_run(123 "neighbour contract")
 
+# With discovery enabled, finding the namespace first must not hide the other block.
+configure_file("${WORK}/counter.ta" "${WORK}/neighbour/demo/counter/counter.ta" COPYONLY)
+foreach(client main reversed)
+    run("${TA}" compile --exe "${fix}/${client}.ta" -I neighbour -o main.taobj)
+    expect_def_imports(main.taobj 1 "discovery order ${client}")
+endforeach()
+
 file(REMOVE "${WORK}/local.tasec")

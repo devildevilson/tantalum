@@ -285,6 +285,15 @@ compile_output llvm_emitter::emit() {
     }
   }
 
+  // Semantic analysis also visits compile-time calls and bodies dropped from a local
+  // unit. Only runtime references left in the module need a function binding. Error
+  // identities have their own link-id requirements, independent of function calls.
+  std::set<std::string> live_imports;
+  for (const auto &req : sema_.import_reqs) {
+    LLVMValueRef fn = LLVMGetNamedFunction(mod_, req.local_sym.c_str());
+    if (fn && LLVMGetFirstUse(fn)) live_imports.insert(req.local_sym);
+  }
+
   // Emit freestanding hidden weak definitions for memset/memcpy/memmove (and memcmp/bcmp
   // if referenced) AFTER optimization passes so LLVM ISel lowering of `@llvm.memset` /
   // `@llvm.memcpy` / large zero-init stores never emits external PLT/JUMP_SLOT relocations!
@@ -334,6 +343,7 @@ compile_output llvm_emitter::emit() {
 
   std::vector<ta_obj_import_req_spec_t> imps;
   for (const auto &req : sema_.import_reqs) {
+    if (!live_imports.contains(req.local_sym)) continue;
     ta_obj_import_req_spec_t r{};
     r.alias = req.alias.c_str();
     r.block = req.block.c_str();

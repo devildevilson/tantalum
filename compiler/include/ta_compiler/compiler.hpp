@@ -53,6 +53,9 @@ struct compile_options {
   std::string exe_entry = "main";
   // Fill `compile_output::module_hir` with the module's HIR, for its clients to compile against.
   bool emit_module_hir = false;
+  // Its representation: 'A' (a tree with resolved names) or 'B' (tables of names, types and
+  // declarations, and bodies read when needed). A reader takes either.
+  char module_hir_repr = 'B';
   // The module is code of one link unit, not a library: no export block or contract of it is
   // emitted, and only the definitions `keep_symbols` need are (the symbols its clients there
   // leave undefined; others are ignored). Used with `compile_module_hir`.

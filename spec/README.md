@@ -14,6 +14,7 @@
 6. [05-language-v0.md](05-language-v0.md) — **Draft v0**: синтаксис и семантика минимального языка Tantalum v0 (без `;`, `{}` для кортежей, `do {}`, `as`, `using`, `interface`/`from`/`impl`, `for`/`while`/`if`, `test`).
 7. [06-platform-evolution.md](06-platform-evolution.md) — **Draft v0**: независимые оси эволюции платформы (TAELF, `edition`, триплет, `abi(...)`, `export`, подписи без устаревания, `.tapkg`, инвариант локаль-независимости).
 8. [07-execution-concurrency-roadmap-v0.md](07-execution-concurrency-roadmap-v0.md) — **Draft v0**. Запуск программы, stackful-файберы, `Send`/`Sync` и правила статики, обобщённый `with`, порядок работ, инфраструктурные оптимизации и встраиваемый компилятор.
+9. [08-tamod-v0.md](08-tamod-v0.md) — **Проект семантики v0**. Полный HIR модуля, выбор между телом функции и бинарным контрактом, состояние и диагностика.
 
 ## Документация референсных инструментов
 

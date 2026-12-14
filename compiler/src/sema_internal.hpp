@@ -285,7 +285,7 @@ private:
   // Where the analysis spends its time (inclusive; the outermost entry of each kind counts).
   struct timing {
     double scope_ms = 0, const_eval_ms = 0, instance_ms = 0;
-    uint64_t scope_switches = 0, scope_entries = 0, const_evals = 0, instances = 0, bodies = 0;
+    uint64_t scope_switches = 0, scope_entries = 0, const_evals = 0, instances = 0, bodies = 0, bodies_read = 0;
     int const_depth = 0, instance_depth = 0;
   } timing_;
   struct timed {
@@ -611,6 +611,8 @@ private:
                                const std::unordered_map<std::string, uint32_t> &ct_types,
                                const std::unordered_map<std::string, ct_const_val> &ct_consts);
   bool register_function(const fn_decl &f, const std::string &owner_class);
+  // A body of an imported module kept in its HIR is read here, when it is first needed.
+  bool ensure_body(const fn_decl &f);
   bool verify_class_implements_by_name(const std::string &cname,
                                        const std::string &iface_name,
                                        source_loc loc);

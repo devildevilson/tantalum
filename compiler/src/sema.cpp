@@ -61,6 +61,7 @@ sema_result analyzer::run() {
   if (!plan_bindings()) return std::move(res_);
   for (const auto *imp_p : flat_imports_) {
     const auto &imp = *imp_p;
+    res_.module_imports.push_back(imp);
     if (!import_module(imp, (imp.alias.empty() ? imp.primary : imp.alias) + "::")) return std::move(res_);
   }
 
@@ -497,6 +498,19 @@ sema_result analyzer::run() {
   // 7.5. Verify export ABI rules (no abi(native) crosses a public export boundary)
   if (!verify_export_abis()) return std::move(res_);
 
+  // A local unit belongs to the consumer. Its calls into its own bound blocks follow
+  // the same contract as calls from specialized bodies in the other consumer objects.
+  if (ctx_.local_unit) {
+    for (auto &sf : res_.functions) {
+      if (sf.is_extern || sf.export_block.empty()) continue;
+      auto *binding = binding_of(ast_.module_name, sf.export_block);
+      if (!binding) continue;
+      if (!route_to_contract(sf, *binding, sf.export_name, {1, 1})) return std::move(res_);
+      sf.decl_module = ast_.module_name;
+      sf.decl_block = sf.export_block;
+    }
+  }
+
   // 8. Register test blocks (when compiling with include_tests)
   if (include_tests_) {
     for (size_t i = 0; i < flat_tests_.size(); ++i) {
@@ -531,23 +545,8 @@ sema_result analyzer::run() {
     }
   }
   for (size_t idx = 0; idx < res_.functions.size(); ++idx) {
-    if ((res_.functions[idx].is_extern && !res_.functions[idx].check_extern_body) ||
-        res_.functions[idx].is_fn_thunk) continue;
+    if (res_.functions[idx].is_extern || res_.functions[idx].is_fn_thunk) continue;
     if (checked_fn_syms_.count(res_.functions[idx].elf_symbol)) continue;
-    if (res_.functions[idx].check_extern_body) {
-      // An imported `pure fn`, checked here only so that `const fn`s can run it. A body this
-      // module cannot read (it names its module's own imports) leaves it callable at run time
-      // only; the module's own compilation checks it.
-      if (!check_function_body(idx)) {
-        res_.error.clear();
-        res_.error_file.clear();
-        res_.error_line = res_.error_col = 0;
-        res_.fn_expr_info.erase(res_.functions[idx].elf_symbol);
-        res_.functions[idx].check_extern_body = false;
-        res_.functions[idx].body = nullptr;
-      }
-      continue;
-    }
     if (!check_function_body(idx)) return std::move(res_);
   }
 
@@ -559,7 +558,8 @@ sema_result analyzer::run() {
                 {"ms in compile-time evaluation (inclusive)", timing_.const_eval_ms},
                 {"module scope switches", double(timing_.scope_switches)},
                 {"entries aliased by them", double(timing_.scope_entries)},
-                {"ms switching module scopes", timing_.scope_ms}};
+                {"ms switching module scopes", timing_.scope_ms},
+                {"module bodies read from HIR", double(timing_.bodies_read)}};
 
   // 10. Collect referenced library import requirements (ObjImportReq), and the bound blocks the
   // object needs: each the module being compiled imports, and each its code reaches.

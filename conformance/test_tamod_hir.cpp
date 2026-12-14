@@ -1,7 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Tantalum Project Contributors
 // SPDX-License-Identifier: Apache-2.0
 //
-// A module's HIR (.tamod, representation A) between independent compilations:
+// A module's HIR (.tamod, representations A and B, each checked alone) between independent
+// compilations:
 //   - in memory: a client compiled against the HIR alone gives the same object, selection report
 //     and diagnostics as against the module's source;
 //   - corpus: every fixture that compiles gives the same object again when compiled from its own
@@ -9,7 +10,8 @@
 //   - clients: every fixture or example that imports modules gives the same object when those modules (and
 //     theirs) come from their HIR, whose names are bound to the module's own declarations;
 //   - checks before use: damaged, cut and foreign files, another revision, configuration,
-//     compiler or target are refused with a reason, and no damaged body table is accepted.
+//     compiler or target are refused with a reason, and no damaged body table is accepted;
+//   - B: a client reads only the bodies it needs, and a damaged body is refused when it is read.
 //
 // Usage: test_tamod_hir <fixtures> <stdlib> <examples>
 
@@ -34,11 +36,12 @@ namespace fs = std::filesystem;
 namespace {
 
 int g_failures = 0;
+char g_repr = 'A'; // the representation every preparation in the run writes
 
 void check(bool ok, const std::string &what) {
   if (!ok) {
     ++g_failures;
-    std::cerr << "FAIL: " << what << "\n";
+    std::cerr << "FAIL [" << g_repr << "]: " << what << "\n";
   }
 }
 
@@ -54,6 +57,7 @@ bool has(const std::string &text, const std::string &part) { return text.find(pa
 ta_comp::compile_options base_options(const std::string &name) {
   ta_comp::compile_options o;
   o.source_name = name;
+  o.module_hir_repr = g_repr;
   return o;
 }
 
@@ -145,6 +149,79 @@ void in_memory(const fs::path &tamod) {
         "a client's function is not seen from the module's body: " + leak.error_file + ":" + leak.error);
 }
 
+// A template may be the only user of a dependency. Its contract must survive
+// preparation, re-emission and import even though no runtime call was emitted.
+void dependency_contracts() {
+  const std::string dep = "module demo/dep\nexport v1 {\n  fn value() : i32 { return 1 }\n}\n";
+  const std::string changed = "module demo/dep\nexport v1 {\n  fn value() : i32 { return 1 }\n"
+                              "  fn extra() : i32 { return 2 }\n}\n";
+  const std::string wrap = "module demo/wrap\nimport demo/dep::v1 as d\nnamespace ops {\n"
+                           "  fn use(T : type) : i32 { return d::value() }\n}\n";
+  const std::string user = "import demo/wrap::ops as w\nfn f() : i32 { return w::use(i32) }\n";
+
+  auto prep = base_options("dep.ta");
+  prep.emit_module_hir = true;
+  auto original = ta_comp::compile_source(dep, prep);
+  auto other = ta_comp::compile_source(changed, prep);
+  check(original.ok() && other.ok() && original.exports.size() == 1 && other.exports.size() == 1,
+        "prepare two different contracts: " + original.error + other.error);
+  if (original.exports.empty() || other.exports.empty()) return;
+  auto &a = original.exports.front();
+  auto &b = other.exports.front();
+  auto options = base_options("wrap.ta");
+  options.emit_module_hir = true;
+  options.library_exports.push_back({"demo/dep", "v1", a.taexp_bytes});
+  auto first = ta_comp::compile_source(wrap, options);
+  options.library_exports.front().bytes = b.taexp_bytes;
+  auto second = ta_comp::compile_source(wrap, options);
+  check(first.ok() && second.ok() && first.module_hir != second.module_hir,
+        "the binary dependency changes the prepared HIR: " + first.error + second.error);
+  if (!first.ok() || !second.ok()) return;
+
+  auto mismatch = [&](const ta_comp::compile_output &r) {
+    auto hex = [](const auto &hash) {
+      std::string text;
+      for (auto byte : hash) {
+        text += "0123456789abcdef"[byte >> 4];
+        text += "0123456789abcdef"[byte & 15];
+      }
+      return text;
+    };
+    check(!r.ok() && has(r.error, "demo/dep::v1") && has(r.error, "demo/wrap") &&
+              has(r.error, "expected exec_api_hash " + hex(a.api_hash) + ", got " + hex(b.api_hash)),
+          "expected dependency mismatch with both hashes, got " + r.error);
+  };
+  mismatch(ta_comp::compile_module_hir(first.module_hir, options));
+  options.library_exports.clear();
+  auto missing = ta_comp::compile_module_hir(first.module_hir, options);
+  check(!missing.ok() && has(missing.error, "missing contract"), "missing dependency of the module");
+  options.source_modules.push_back({"demo/dep", dep, "dep.ta", {}});
+  auto local = ta_comp::compile_source(wrap, options);
+  check(local.ok() && local.module_hir == first.module_hir, "same dependency from source: " + local.error);
+  options.source_modules.front() = {"demo/dep", {}, "dep.tamod", original.module_hir};
+  auto again = ta_comp::compile_module_hir(first.module_hir, options);
+  check(again.ok() && again.module_hir == first.module_hir, "same dependency from HIR: " + again.error);
+
+  auto client = base_options("client.ta");
+  client.source_modules.push_back({"demo/wrap", {}, "wrap.tamod", first.module_hir});
+  client.library_exports.push_back({"demo/dep", "v1", a.taexp_bytes});
+  auto same = ta_comp::compile_source(user, client);
+  check(same.ok(), "an unchanged dependency at specialization: " + same.error);
+  client.library_exports.front().bytes = b.taexp_bytes;
+  mismatch(ta_comp::compile_source(user, client));
+  client.library_exports.clear();
+  client.source_modules.push_back({"demo/dep", {}, "dep.tamod", other.module_hir});
+  mismatch(ta_comp::compile_source(user, client));
+  client.source_modules.back().hir = original.module_hir;
+  same = ta_comp::compile_source(user, client);
+  check(same.ok(), "the client can use local code for the dependency: " + same.error);
+
+  client.source_modules.push_back({"demo/another", {}, "other.tamod", other.module_hir});
+  auto collision = ta_comp::compile_source(user, client);
+  check(!collision.ok() && has(collision.error, "ambiguous module 'demo/dep'"),
+        "two inputs declaring the same module are ambiguous: " + collision.error);
+}
+
 void corpus(const fs::path &fixtures, const fs::path &stdlib) {
   std::vector<fs::path> files;
   for (const auto &e : fs::recursive_directory_iterator(fixtures)) {
@@ -167,7 +244,7 @@ void corpus(const fs::path &fixtures, const fs::path &stdlib) {
     check(hir.tests.size() == src.tests.size(), f.string() + ": the tests from its HIR differ");
     if (hir.taobj_bytes == src.taobj_bytes) ++same;
   }
-  std::cout << "corpus: " << same << " of " << files.size() << " fixtures give the same object from their HIR\n";
+  std::cout << "corpus [" << g_repr << "]: " << same << " of " << files.size() << " fixtures give the same object from their HIR\n";
   check(same >= 40, "too few fixtures compile: " + std::to_string(same));
 }
 
@@ -245,7 +322,7 @@ void clients(const fs::path &fixtures, const fs::path &stdlib, const fs::path &e
     check(a.taobj_bytes == b.taobj_bytes, f.string() + ": the object against HIR differs");
     ++compared;
   }
-  std::cout << "clients: " << compared << " clients give the same object against the HIR of their imports\n";
+  std::cout << "clients [" << g_repr << "]: " << compared << " clients give the same object against the HIR of their imports\n";
   check(compared >= 10, "too few clients compile: " + std::to_string(compared));
 }
 
@@ -298,10 +375,11 @@ void refusals(const fs::path &tamod) {
     other[0] = 'X';
     refused(other, plain, "not a .tamod file");
     other = hir;
-    other[12] = 3;
-    refused(other, plain, "unsupported revision 3 of the module representation (this compiler reads 2)");
+    other[12] = 9;
+    refused(other, plain, g_repr == 'A' ? "unsupported revision 9 of the module representation A (this compiler reads 3)"
+                                        : "unsupported revision 9 of the module representation B (this compiler reads 2)");
     other = hir;
-    other[8] = 'B';
+    other[8] = 'C';
     refused(other, plain, "a representation of the module this compiler does not read");
     other = hir;
     other.back() ^= 1;
@@ -351,6 +429,108 @@ void refusals(const fs::path &tamod) {
   check(body, "no changed byte was refused as a wrong body reference");
 }
 
+
+double stat(const ta_comp::compile_output &r, const std::string &key) {
+  for (const auto &[k, v] : r.analysis_stats) {
+    if (k == key) return v;
+  }
+  return 0;
+}
+
+// B: a client reads only the bodies its analysis needs; a damaged body is found when it is read.
+void lazy_bodies(const fs::path &tamod, const fs::path &stdlib) {
+  g_repr = 'B';
+  auto prepare = [&](const fs::path &file) {
+    auto o = base_options(file.filename().string());
+    o.search_paths = {stdlib.string()};
+    o.emit_module_hir = true;
+    auto r = ta_comp::compile_source(read_file(file), o);
+    check(r.ok(), file.string() + " prepares B: " + r.error);
+    return r.module_hir;
+  };
+  const auto fmt = prepare(stdlib / "std" / "fmt" / "fmt.ta");
+  const auto io = prepare(stdlib / "std" / "io" / "io.ta");
+  auto client = [&](const std::string &text) {
+    auto o = base_options("client.ta");
+    o.source_modules.push_back({"std/fmt", {}, "fmt.tamod", fmt});
+    o.source_modules.push_back({"std/io", {}, "io.tamod", io});
+    return ta_comp::compile_source(text, o);
+  };
+  auto none = client("import std/fmt::v1 as fmt\n\nfn f() : i32 { return 1 }\n");
+  auto one = client("import std/fmt::v1 as fmt\n\nfn f() : error { return fmt::print(\"{}\", 7) }\n");
+  check(none.ok() && one.ok(), "clients of fmt in B compile: " + none.error + one.error);
+  const double kept = stat(one, "module bodies kept in HIR");
+  const double read_none = stat(none, "module bodies read from HIR");
+  const double read_one = stat(one, "module bodies read from HIR");
+  std::cout << "lazy bodies [B]: " << kept << " kept, " << read_none << " read without a call, " << read_one
+            << " for one print\n";
+  check(kept > 50, "fmt and io keep their bodies in B: " + std::to_string(kept));
+  check(read_none == 0 && read_one > 0 && read_one < kept / 2,
+        "a client reads only what it needs: " + std::to_string(read_none) + " / " + std::to_string(read_one));
+
+  // A runtime reference needs no body. During constant evaluation the interpreter
+  // loads only the reached pure functions, once, even across repeated evaluations.
+  auto pure = base_options("math.ta");
+  pure.emit_module_hir = true;
+  auto math = ta_comp::compile_source(
+      "module demo/math\npure fn inner(x : i32) : i32 { return x + 1 }\n"
+      "export v1 {\n  pure fn inc(x : i32) : i32 { return inner(x) }\n"
+      "  pure fn unused(x : i32) : i32 { return x }\n}\n", pure);
+  check(math.ok() && math.exports.size() == 1, "a module of pure functions: " + math.error);
+  if (math.exports.empty()) return;
+  auto consumer = base_options("consumer.ta");
+  consumer.source_modules.push_back({"demo/math", {}, "math.tamod", math.module_hir});
+  consumer.library_exports.push_back({"demo/math", "v1", math.exports.front().taexp_bytes});
+  const std::string use = "import demo/math::v1 as m\n";
+  auto runtime = ta_comp::compile_source(use + "fn f(x : i32) : i32 { return m::inc(x) }\n", consumer);
+  check(runtime.ok() && stat(runtime, "module bodies read from HIR") == 0,
+        "a runtime call needs only the signature: " + runtime.error);
+  auto folded = ta_comp::compile_source(use + "const fn five() : i32 { return m::inc(4) }\n"
+                                          "n : const i32 = five()\nfn f() : i32 { return n + five() }\n", consumer);
+  check(folded.ok() && stat(folded, "module bodies read from HIR") == 2,
+        "a top-level constant and a second evaluation share the two reached pure bodies: " + folded.error);
+
+  // A changed byte that only a body holds passes the opening and is refused when the body is read.
+  auto provider = base_options("counter.ta");
+  provider.emit_module_hir = true;
+  provider.module_hir_repr = ta_comp::compile_options{}.module_hir_repr;
+  const auto prepared = ta_comp::compile_source(read_file(tamod / "counter.ta"), provider);
+  const auto &counter = prepared.module_hir;
+  check(counter.size() > 8 && counter[8] == 'B' && prepared.exports.size() == 1, "B is the default representation");
+  if (prepared.exports.empty()) return;
+  const std::string main_text = read_file(tamod / "main.ta");
+  auto direct = base_options("direct.ta");
+  direct.library_exports.push_back({"demo/counter", "v1", prepared.exports.front().taexp_bytes});
+  const std::string call = "import demo/counter::v1 as d\nfn f() : i32 { return d::def() }\n";
+  size_t later = 0;
+  size_t tried = 0;
+  for (size_t i = 48; i < counter.size() && later < 3 && tried < 200; ++i) {
+    auto bytes = counter;
+    bytes[i] ^= 0xff;
+    reseal(bytes);
+    ta_comp::module_ast lazy_m, eager_m;
+    ta_comp::module_hir_config c;
+    std::string lazy_err, eager_err;
+    const bool lazy_ok = ta_comp::read_module_hir(bytes.data(), bytes.size(), lazy_m, c, lazy_err, {true, true, "x"});
+    const bool eager_ok = ta_comp::read_module_hir(bytes.data(), bytes.size(), eager_m, c, eager_err);
+    if (!lazy_ok || eager_ok) continue;
+    ++tried;
+    auto o = base_options("main.ta");
+    o.emit_exe_entry = true;
+    o.source_modules.push_back({"demo/counter", {}, "counter.tamod", bytes});
+    auto r = ta_comp::compile_source(main_text, o);
+    if (!r.ok() && has(r.error, "invalid module HIR 'counter.tamod': ")) {
+      ++later;
+      // The same damaged template is never read when only the bound block is used.
+      direct.source_modules = o.source_modules;
+      auto bound = ta_comp::compile_source(call, direct);
+      check(bound.ok() && stat(bound, "module bodies read from HIR") == 0,
+            "checking the contract must not decode unused bodies: " + bound.error);
+    }
+  }
+  check(later > 0, "no damaged body was refused when the client read it");
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -359,11 +539,16 @@ int main(int argc, char **argv) {
     return 2;
   }
   const fs::path fixtures = argv[1];
-  in_memory(fixtures / "tamod");
-  corpus(fixtures, argv[2]);
-  clients(fixtures, argv[2], argv[3]);
-  chosen_branches(fixtures);
-  refusals(fixtures / "tamod");
+  for (char repr : {'A', 'B'}) {
+    g_repr = repr;
+    in_memory(fixtures / "tamod");
+    dependency_contracts();
+    corpus(fixtures, argv[2]);
+    clients(fixtures, argv[2], argv[3]);
+    chosen_branches(fixtures);
+    refusals(fixtures / "tamod");
+  }
+  lazy_bodies(fixtures / "tamod", argv[2]);
   if (g_failures) {
     std::cerr << g_failures << " .tamod check(s) FAILED\n";
     return 1;

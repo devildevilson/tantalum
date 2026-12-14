@@ -216,9 +216,9 @@ void print_usage() {
         << "  ta compile     [--exe [--entry <function>]] <in.ta> -o <out.taobj> [--emit-exp <blk>=<out.taexp>]...\n"
         << "                 [--import-exp <lib>::<blk>=<file.taexp>]... [--import-mod <mod>=<file.ta|file.tamod>]...\n"
         << "                 [-I <dir>]... [--dep <lib_id>]... [--emit-llvm] [--emit-mir] [--target <triplet>]\n"
-        << "                 [--emit-import-map <file>] [--emit-selection <file>] [--emit-mod <out.tamod>] [--time-phases]\n"
-        << "  ta compile     <in.tamod> -o <out.taobj> [--for <client.taobj>]...  (a module from its HIR)\n"
-        << "  ta test        <in.ta> [-I <dir>]... [--import-mod <mod>=<file.ta>]...\n"
+        << "                 [--emit-import-map <file>] [--emit-selection <file>] [--emit-mod <out.tamod> [--mod-repr A|B]] [--time-phases]  (default B)\n"
+        << "  ta compile     <in.tamod> -o <out.taobj> [--for <client.taobj>]... [--import-exp <lib>::<blk>=<file.taexp>]...\n"
+        << "  ta test        <in.ta> [-I <dir>]... [--import-mod <mod>=<file.ta|file.tamod>]...\n"
         << "  ta run         <local.tadyn> <export-block> <function> <i32>  (child process, abi(C) i32 -> i32)\n"
         << "  ta inspect     <taexe | file.taexp | file.taobj | file.talib | file.tadyn | file.tatrust | file.tapkg>\n"
         << "  ta verify      <file.taexp | file.taobj | file.talib | file.tadyn | file.tatrust | file.tapkg>\n"
@@ -1494,6 +1494,14 @@ int cmd_compile(int argc, char **argv) {
             module_hir_path = argv[++i];
             opts.emit_module_hir = true;
         }
+        else if (arg == "--mod-repr" && i + 1 < argc) {
+            const std::string repr = argv[++i];
+            if (repr != "A" && repr != "B") {
+                std::cerr << "error: --mod-repr is A (a tree with resolved names) or B (tables and bodies read when needed)\n";
+                return 1;
+            }
+            opts.module_hir_repr = repr[0];
+        }
         else if (arg == "--for" && i + 1 < argc) {
             // The module is code of the link unit of this client: keep what the client leaves undefined.
             const std::string client = argv[++i];
@@ -1536,11 +1544,11 @@ int cmd_compile(int argc, char **argv) {
             opts.library_exports.push_back({std::move(lib), std::move(blk), std::move(raw)});
         }
         else if (arg == "--import-mod" && i + 1 < argc) {
-            // Format: <mod>=<path.ta>
+            // Format: <mod>=<file.ta|file.tamod>
             std::string spec = argv[++i];
             auto eq = spec.find('=');
             if (eq == std::string::npos) {
-                std::cerr << "error: --import-mod format is <mod>=<path.ta>\n";
+                std::cerr << "error: --import-mod format is <mod>=<file.ta|file.tamod>\n";
                 return 1;
             }
             std::string mname = spec.substr(0, eq);
@@ -1704,7 +1712,7 @@ int cmd_test(int argc, char **argv) {
             std::string spec = argv[++i];
             auto eq = spec.find('=');
             if (eq == std::string::npos) {
-                std::cerr << "error: --import-mod format is <mod>=<path.ta>\n";
+                std::cerr << "error: --import-mod format is <mod>=<file.ta|file.tamod>\n";
                 return 1;
             }
             std::vector<uint8_t> raw;
